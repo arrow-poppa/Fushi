@@ -69,7 +69,7 @@ jobs:
       - uses: actions/setup-java@v5
         with:
           distribution: zulu
-          java-version: '17'
+          java-version: '21'
 
       - uses: subosito/flutter-action@v2
         with:
@@ -102,6 +102,7 @@ jobs:
           dandanplay-app-secret: ${{ secrets.DANDANPLAY_APP_SECRET }}
           tmdb-api-key: ${{ secrets.TMDB_API_KEY }}
           opensubtitles-api-key: ${{ secrets.OPENSUBTITLES_API_KEY }}
+          acoustid-api-key: ${{ secrets.ACOUSTID_API_KEY }}
 
       # 刻意**不缓存 Gradle**：三条既有 workflow 的 cache path+key 必须逐字相同
       # （守卫 fushi/test/build/workflow_cache_quota_guard_test.dart，理由见

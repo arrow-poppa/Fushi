@@ -1,5 +1,19 @@
 # 本地 OCR：多文字 PaddleOCR 模型与截屏「本地」引擎
 
+> **Status after merging upstream v3.4.2 (2026-12-01).** The script models below
+> were ported onto upstream's model generations (`MangaOcrModelGeneration`, one
+> `const` generation per model in `manga_ocr_local_model.dart`); their keys and
+> cache signatures are unchanged, and the fork's old Korean key `ppocr_v5_korean`
+> now selects upstream's Korean model (`ppocrv5_korean`, folder `ppocrv5-korean`).
+> The fork's own screen OCR (`floating_ball.screen_ocr_*` preferences,
+> `screen_ocr_local.dart`, `screen_ocr_lens.dart`, `ppocr_screen_reader.dart`) was
+> **removed** in favour of upstream's screen OCR engine setting
+> (`screen_ocr.engine`, `lib/src/ocr/screen_ocr_engine.dart`), which runs the
+> globally selected local model through the same OCR service (script traits
+> included). Lens screen results keep the fork's visual-line boxes
+> (`google_lens_screen_ocr.dart`). The sections about the screen engine below
+> describe the removed implementation.
+
 ## 目标
 
 本地 OCR 原先只有漫画微调的逐列 CTC（Kellenok/PP-OCRv6_manga），只认日文。截屏 /

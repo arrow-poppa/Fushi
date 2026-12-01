@@ -39,7 +39,7 @@
 `floating_ball.system_open_app`（bool，默认开），经 `startSystemBall.showOpenApp` 下发，
 三端原生按它增删（位置固定在「关闭」之下，不进 `actions`）。
 
-截屏识字两个选项（设置 → 悬浮球）：
+截屏识字三个选项（设置 → 悬浮球）：
 
 - 「截屏识字制卡带截图」`screen_ocr.card_image`（默认开，反馈 Gz7z6Y6Mbr）：四条识字
   链路（Android MediaProjection、iOS 截自己窗口、拍照、桌面冻结层）制卡时把所点文字所在
@@ -47,6 +47,21 @@
   成块）留白后按制卡图片质量档裁成卡图，走 `AnkiMiningContext.coverPath`（与漫画卡图同
   一通道，`lib/src/floating_ball/screen_ocr_card_image.dart`）。Android 查词窗在 `:popup`
   进程：原生把定格帧写进 app 缓存 `screen_ocr_card/`，Intent 只带路径 + 块框 / 行框。
+  「高级制卡」对话框里可以像漫画那样手动调卡图（反馈 mOe5HjBtuG）：`DictionaryPageMixin`
+  默认的 `buildAdvancedMiningSections` 把这张截图交给漫画同款裁切分区（截图模式
+  `AdvancedMiningCropSource.screenshot`：无分镜，「整页」叫「整张截图」），预选框就是上面
+  的自动裁切框；确认后的框选 / 打码 / 不要图经 `MiningRequestOverrides` 回到制卡路径，
+  由 `resolveScreenOcrCardImagePlan` 出图。四条链路都已在 Flutter 侧拿到图（Android 读
+  缓存文件），所以不需要新的跨进程传图。
+- 「制卡时框选截图」`screen_ocr.card_frame_on_mine`（默认关，拍板 EuOLprw_dV 选 b；只在
+  「制卡带截图」开着时显示）：每次「+」先推出同一个全屏框选页（`MangaCropFullscreenPage`，
+  主按钮叫「制卡」），预选还是自动裁切框，用户可改整张截图 / 自定义 / 不要、可打码，好让卡图
+  带上发帖人、时间等上下文；「×」= 不制这张卡（`MinePopupResult.cancelled`，popup.js 把按钮
+  放回「+」、不报失败）。入口在 `lib/src/floating_ball/screen_ocr_card_frame.dart`：
+  手机 / 拍照 / iOS 走 `DictionaryPageMixin.onMineEntry`（框选期间查词弹窗停靠屏外）；
+  桌面冻结层的查词卡是原生浮窗、没有「高级制卡」，由 `screenOcrOverlayMiningHandler` 的
+  `pickFrame` 收起冻结层与浮窗、把主窗拉到前台再推框选页，结果在主窗 toast。高级制卡里
+  已经选过卡图的、覆盖已制卡片的不再弹。
 - 「保持截屏会话」`screen_ocr.keep_capture_session`（Android，默认关）：经
   `setScreenOcrOptions` 下发原生 `ScreenOcrOptions`。同意一次后 MediaProjection 常驻，截完帧
   只摘 VirtualDisplay 的 surface；下一次截屏识字直接挂回 surface 取帧，不弹确认框、不起
@@ -181,7 +196,7 @@ Dart → 原生：
 
 `labels` 把文案从 Dart i18n 传给原生（原生不维护 17 种语言），键为动作 id 加
 `open_app` / `close` / `notification` / `ocr_notification` / `ocr_hint` / `ocr_no_text` /
-`ocr_model_unavailable` / `ocr_failed` / `ocr_recognizing`；缺了原生用英文兜底。
+`ocr_model_unavailable` / `ocr_failed`；缺了原生用英文兜底。
 
 原生 → Dart：
 
@@ -193,8 +208,6 @@ Dart → 原生：
 | `openCameraOcr` | — | Android | 系统球「拍照查词」，Fushi 随后被拉到前台；Dart 就绪后开相机。主引擎不在时改为排队，由 `takePendingCameraOcr` 取 |
 | `openSync` | — | Android | 系统球「立即同步」，Fushi 随后被拉到前台；Dart 就绪后跑一轮手动同步。主引擎不在时改为排队，由 `takePendingSync` 取 |
 | `systemBallClosedByUser` | — | Android | 系统球 / 常驻通知上点了关闭；Dart 把「应用外」开关关掉 |
-| `screenOcrUsesDartEngine` | — → bool | Android | 截屏 OCR 截到帧、识别前问：设置「截屏识字引擎」选了「本地」（`floating_ball.screen_ocr_engine = local`），或选了 Google Lens 且本设备同意过上传截图（`screen_ocr_google_lens_disclosure_version`）时回 true。主引擎不在 / 报错按 false，走 ML Kit |
-| `recognizeScreenOcrInDart` | `{image: JPEG 字节}` → `{lines}` 或 null | Android | 上一条回 true 后发出。Lens：报给 Lens 的语言取 `floating_ball.screen_ocr_lens_language`（默认 `auto` = 设备语言；只是提示，空白按文字本身处理），段落按逐字区拆回视觉行。本地：`floating_ball.screen_ocr_local_model` 选的 PaddleOCR 模型（默认 `ppocr_v6_small`，与漫画 / 视频字幕 OCR 共用同一份下载），整屏缩到长边 1280 做行检测、挨着的行归成段、逐行 CTC 识别（`packages/fushi_engine/lib/ocr/ppocr_screen_reader.dart`）。两种都回同一形状：每行 `text` / `left` / `top` / `right` / `bottom`（截图像素）/ `vertical` / `blockText` / `blockOffset` / `glyphs`（扁平 `[start, end, l, t, r, b, …]`，相对行文本）。null、出错、本地模型没下或 20 秒没回话时原生退回 ML Kit |
 | `sensorHousingEdgeChanged` | String?（同 `sensorHousingEdge` 的回话） | iOS | 界面方向变化（SceneDelegate 的 `windowScene(_:didUpdate:interfaceOrientation:traitCollection:)`）时主动推。横屏左 ↔ 右翻转窗口尺寸与对称安全区都不变，Dart 没有可靠的重查时机，必须由原生推（BUG-2911） |
 
 Android 系统球的按钮：

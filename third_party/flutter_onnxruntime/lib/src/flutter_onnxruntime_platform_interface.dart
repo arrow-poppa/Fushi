@@ -44,9 +44,11 @@ abstract class FlutterOnnxruntimePlatform extends PlatformInterface {
     throw UnimplementedError('getAvailableProviders() has not been implemented.');
   }
 
-  /// Fushi fork: DXGI video-memory budget of adapter [deviceId] (Windows only).
-  /// Returns null where the platform has no such query.
-  Future<Map<String, dynamic>?> getDeviceMemoryInfo({int deviceId = 0}) async => null;
+  /// Fushi fork: DXGI video-memory budget (Windows only). With [deviceId] it
+  /// answers for that DXGI adapter; without it, for the adapter GPU sessions run
+  /// on (the CUDA device's adapter once the CUDA plugin EP is registered, DXGI
+  /// adapter 0 otherwise). Returns null where the platform has no such query.
+  Future<Map<String, dynamic>?> getDeviceMemoryInfo({int? deviceId}) async => null;
 
   /// Fushi fork: ask the NVIDIA driver (nvcuda.dll) for its CUDA version and
   /// devices, without needing the CUDA runtime libraries (Windows only).
@@ -59,6 +61,13 @@ abstract class FlutterOnnxruntimePlatform extends PlatformInterface {
   /// process (Windows only). `{ok: bool, error: String?, deviceCount: int}`;
   /// null where the platform has no plugin-EP path.
   Future<Map<String, dynamic>?> registerCudaRuntime(String dir) async => null;
+
+  /// Fushi fork: unload the CUDA plugin library (and its cuBLAS / cuDNN DLLs)
+  /// once no CUDA session is open, keeping the registration: the next CUDA
+  /// session loads it again (Windows only). [resetContext] also resets the
+  /// CUDA primary context. `{released: bool, contextReset: bool,
+  /// openCudaSessions: int, error: String?}`; null where there is no plugin EP.
+  Future<Map<String, dynamic>?> releaseCudaRuntime({bool resetContext = false}) async => null;
 
   /// Fushi fork: map the onnxruntime.dll at [path] (the downloaded DirectML
   /// core) before ONNX Runtime is first used in this process (Windows only).
@@ -150,5 +159,34 @@ abstract class FlutterOnnxruntimePlatform extends PlatformInterface {
   /// [valueId] is the ID of the OrtValue to release
   Future<void> releaseOrtValue(String valueId) {
     throw UnimplementedError('releaseOrtValue() has not been implemented.');
+  }
+
+  // Fushi fork (PATCHES.md delta 19, BUG-5508): tensor data crosses as an address.
+
+  /// Whether this platform takes tensor data as a process address
+  /// ([createOrtValueFromAddress] / [getOrtValueAddress]) instead of a list
+  /// copied through the message codec.
+  ///
+  /// Android only: its list path keeps several copies of every tensor in the
+  /// 256 MB Java heap and crashed with `OutOfMemoryError` under OCR / ASR load.
+  bool get supportsNativeTensorMemory => false;
+
+  /// Creates an OrtValue that reads its data straight from [byteLength] bytes at
+  /// [address]. The caller owns that memory and must keep it alive until
+  /// [releaseOrtValue] for the returned value has completed.
+  Future<Map<String, dynamic>> createOrtValueFromAddress(
+    String sourceType,
+    int address,
+    int byteLength,
+    List<int> shape,
+  ) {
+    throw UnimplementedError('createOrtValueFromAddress() has not been implemented.');
+  }
+
+  /// Address and byte length of an OrtValue's dense data
+  /// (`{address, byteLength, dataType, shape}`), valid until [releaseOrtValue];
+  /// null when its element type is not raw-readable (use [getOrtValueData]).
+  Future<Map<String, dynamic>?> getOrtValueAddress(String valueId) {
+    throw UnimplementedError('getOrtValueAddress() has not been implemented.');
   }
 }

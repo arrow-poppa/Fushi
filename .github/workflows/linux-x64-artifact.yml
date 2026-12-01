@@ -136,7 +136,7 @@ jobs:
           persist-credentials: false
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.6'
+          flutter-version: '3.50.0'
       - uses: ./.github/actions/fetch-vendored-binaries
         with:
           groups: android
@@ -159,8 +159,10 @@ jobs:
           test/utils/components/content_language_engine_coverage_test.dart
           test/lookup/ocr_block_sentence_test.dart
           test/ocr/ppocr_script_traits_test.dart
-          test/floating_ball/screen_ocr_lens_test.dart
-          test/floating_ball/screen_ocr_local_test.dart
+          test/ocr/google_lens_screen_ocr_test.dart
+          test/ocr/manga_ocr_local_model_test.dart
+          test/ocr/manga_ocr_model_manifest_test.dart
+          test/pages/popup_dictionary_source_line_test.dart
           test/media/manga/ocr/google_lens_protocol_test.dart
           test/ai/ai_explanation_controller_test.dart
           test/ai/ai_explanation_repository_test.dart

@@ -9,6 +9,11 @@
 #   /out/fushi-<version>-linux-x64.tar.gz
 #
 # Usage: build_bundle.sh [--skip-native]   (--skip-native reuses existing prebuilt/)
+#
+# FUSHI_BUILD_NAME / FUSHI_BUILD_NUMBER: the release channel's version name and
+# release sequence (release-desktop.yml passes them, as for Windows / macOS) so the
+# app reports e.g. 3.4.0-debug.7001 and the update check compares the right thing.
+# Default: the pubspec version.
 set -euo pipefail
 
 SKIP_NATIVE=0
@@ -54,10 +59,22 @@ else
 fi
 
 step "bootstrap (pub get, pub-cache patches, vendored binaries, required Rust libs)"
-bash tool/bootstrap.sh
+# FUSHI_RELEASE_NATIVE=1: build fushi_fsrs without its test-only raw SQL channel
+# (cargo feature raw_sql, which bootstrap.sh adds for dev / test libraries).
+# FUSHI_VENDORED_GROUPS=mihon: the bundle reads no other vendored binary (the jogamp jars
+# feed the Mihon build below). Without it bootstrap fetched every group, ~150 MB of iOS /
+# Android / Windows binaries this build never opens, and on 2026-11-27 an HTTP 500 on one
+# of those (the iOS libdvdread framework) failed the Linux release build.
+FUSHI_VENDORED_GROUPS="${FUSHI_VENDORED_GROUPS:-mihon}" FUSHI_RELEASE_NATIVE=1 bash tool/bootstrap.sh
+bash native/fushi_fsrs/verify_raw_sql.sh native/fushi_fsrs/prebuilt/linux-x64/libfushi_fsrs.so absent
 
 step "flutter build linux --release"
-(cd fushi && flutter build linux --release --no-pub)
+pubspec_version="$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' fushi/pubspec.yaml)"
+version="${FUSHI_BUILD_NAME:-$pubspec_version}"
+build_args=(--build-name "$version" --dart-define="FUSHI_BUILD_VERSION=$version")
+[[ -n "${FUSHI_BUILD_NUMBER:-}" ]] && build_args+=(--build-number "$FUSHI_BUILD_NUMBER")
+# build/linux was cleared before staging ONNX Runtime above; clearing it here would drop it.
+(cd fushi && flutter build linux --release --no-pub "${build_args[@]}")
 
 BUNDLE=/src/fushi/build/linux/x64/release/bundle
 
@@ -66,7 +83,18 @@ FUSHI_SOURCE_COMMIT="${FUSHI_SOURCE_COMMIT:-unknown}" \
   bash native/fushi_anki_sync/build.sh --install-dir "$BUNDLE"
 
 step "mihon_bridge runtime into bundle"
-bash tool/mihon/build_desktop_runtime.sh "$BUNDLE/mihon_bridge" /root/.cache/fushi/mihon-downloads
+# FUSHI_MIHON_RUNTIME_DIR (release-desktop.yml linux job): a directory the host restored from
+# the native artifact store. A complete runtime there is used as is; otherwise it is built into
+# that directory (offline, third_party/mihon_build) so the host can save it for later runs.
+if [[ -n "${FUSHI_MIHON_RUNTIME_DIR:-}" ]]; then
+  if [[ ! -f "$FUSHI_MIHON_RUNTIME_DIR/m-extension-server.jar" ]]; then
+    bash tool/mihon/build_desktop_runtime.sh "$FUSHI_MIHON_RUNTIME_DIR"
+  fi
+  rm -rf -- "$BUNDLE/mihon_bridge"
+  cp -a "$FUSHI_MIHON_RUNTIME_DIR" "$BUNDLE/mihon_bridge"
+else
+  bash tool/mihon/build_desktop_runtime.sh "$BUNDLE/mihon_bridge"
+fi
 
 step "fushi_cli into bundle"
 # Same as release-desktop.yml for Windows: the desktop CLI ships next to the app
@@ -94,7 +122,6 @@ find "$BUNDLE" -maxdepth 2 -type f \( -name 'fushi' -o -name '*.so*' \) -print0 
   | sort -u || true
 echo "required glibc: $(objdump -T "$BUNDLE/fushi" "$BUNDLE"/lib/*.so 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)"
 
-version="$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' fushi/pubspec.yaml)"
 mkdir -p /out
 tarball="/out/fushi-${version}-linux-x64.tar.gz"
 step "package $tarball"

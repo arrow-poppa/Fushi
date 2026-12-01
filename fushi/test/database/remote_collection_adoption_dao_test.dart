@@ -271,4 +271,151 @@ void main() {
       });
     },
   );
+
+  // BUG-5016：用户显式加入 / 下载 = 撤销合集删除；成员级墓碑仍拦。
+  test('userIntent clears the collection deletion tombstone and recreates '
+      'the collection', () async {
+    await db.upsertCollectionMemberTombstone(
+      collectionName: 'Series',
+      deletedAt: 1,
+      collectionType: 'collection',
+      mediaType: FushiDatabase.collectionTombstoneSentinel,
+      entryKey: FushiDatabase.collectionTombstoneSentinel,
+    );
+    expect(await adopt('wire', 0, local: 'local'), isNull);
+    final int? id = await db.adoptRemoteCollectionMember(
+      name: 'Series',
+      collectionType: 'collection',
+      mediaType: MediaKind.video,
+      remoteEntryKey: 'wire',
+      sortIndex: 0,
+      localEntryKey: 'local',
+      userIntent: true,
+    );
+    expect(id, isNotNull);
+    expect(
+      await db.hasCollectionDeletionTombstone('Series', 'collection'),
+      isFalse,
+    );
+    expect(
+      (await db.getCollectionItems(
+        id!,
+      )).map((MediaCollectionItemRow r) => r.entryKey),
+      <String>['local'],
+    );
+    // 墓碑清掉后被动收养也照常归进来。
+    expect(await adopt('other', 1, local: 'other'), id);
+  });
+
+  test('userIntent still respects a member removal tombstone', () async {
+    await db.upsertCollectionMemberTombstone(
+      collectionName: 'Series',
+      deletedAt: 1,
+      collectionType: 'collection',
+      mediaType: 'video',
+      entryKey: 'local',
+    );
+    final int? id = await db.adoptRemoteCollectionMember(
+      name: 'Series',
+      collectionType: 'collection',
+      mediaType: MediaKind.video,
+      remoteEntryKey: 'wire',
+      sortIndex: 0,
+      localEntryKey: 'local',
+      userIntent: true,
+    );
+    expect(id, isNull);
+    expect(await db.getAllMediaCollections(), isEmpty);
+  });
+
+  group('BUG-5518 organizerRemovedKeys', () {
+    Future<int?> adoptSeries(
+      String key, {
+      bool userIntent = false,
+      Map<String, int> organizerRemovedKeys = const <String, int>{},
+    }) => db.adoptRemoteCollectionMember(
+      name: 'Series',
+      collectionType: 'playlist',
+      mediaType: MediaKind.video,
+      remoteEntryKey: key,
+      sortIndex: 1,
+      localEntryKey: key,
+      userIntent: userIntent,
+      organizerRemovedKeys: organizerRemovedKeys,
+    );
+
+    test('只在 userIntent 时清，且只清列出的键', () async {
+      final int cid = (await adoptSeries('ep1'))!;
+      await adoptSeries('ep2');
+      await adoptSeries('ep3');
+      for (final String k in <String>['ep1', 'ep2']) {
+        await db.removeFromCollectionAutomatically(
+          cid,
+          MediaKind.video.dbValue,
+          k,
+        );
+      }
+      await db.removeFromCollection(cid, MediaKind.video, 'ep3');
+      final int runEnd = DateTime.now().millisecondsSinceEpoch;
+
+      // 被动收养：不清。
+      expect(
+        await adoptSeries(
+          'ep1',
+          organizerRemovedKeys: <String, int>{'ep1': runEnd},
+        ),
+        isNull,
+      );
+      // 用户意图：清列出的 AI 移出墓碑，用户自己移出的 ep3 仍拦。
+      for (final String k in <String>['ep1', 'ep2', 'ep3']) {
+        await adoptSeries(
+          k,
+          userIntent: true,
+          organizerRemovedKeys: <String, int>{'ep1': runEnd, 'ep2': runEnd},
+        );
+      }
+      final MediaCollectionRow c = (await db.getMediaCollectionByNaturalKey(
+        'Series',
+        'playlist',
+      ))!;
+      expect(
+        (await db.getCollectionItems(
+          c.id,
+        )).map((MediaCollectionItemRow r) => r.entryKey).toSet(),
+        <String>{'ep1', 'ep2'},
+      );
+      expect(
+        await db.collectionMemberTombstoneKeysFor('Series', 'playlist'),
+        contains(isA<String>().having((String k) => k, 'key', endsWith('ep3'))),
+      );
+    });
+
+    test('只清不晚于运行结束的墓碑：用户之后亲手移出的照常拦', () async {
+      final int cid = (await adoptSeries('ep1'))!;
+      await adoptSeries('ep2');
+      await db.removeFromCollectionAutomatically(
+        cid,
+        MediaKind.video.dbValue,
+        'ep2',
+      );
+      // AI 那次运行在用户亲手加回 + 移出之前结束。
+      final int runEnd = DateTime.now().millisecondsSinceEpoch;
+      await db.addToCollection(cid, MediaKind.video, 'ep2');
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await db.removeFromCollection(cid, MediaKind.video, 'ep2');
+
+      expect(
+        await adoptSeries(
+          'ep2',
+          userIntent: true,
+          organizerRemovedKeys: <String, int>{'ep2': runEnd},
+        ),
+        isNull,
+      );
+      expect(
+        await db.collectionMemberTombstoneKeysFor('Series', 'playlist'),
+        contains(isA<String>().having((String k) => k, 'key', endsWith('ep2'))),
+      );
+    });
+  });
 }

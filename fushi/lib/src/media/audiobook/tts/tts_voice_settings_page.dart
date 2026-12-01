@@ -26,14 +26,13 @@ import 'package:fushi_engine/tts/providers/voicevox_tts_provider.dart';
 import 'package:fushi_engine/tts/tts_audio_probe.dart';
 import 'package:fushi_engine/tts/tts_audio_cache.dart';
 import 'package:fushi_engine/tts/tts_provider.dart';
+import 'package:fushi_engine/tts/tts_reject_split.dart';
 import 'package:fushi_engine/tts/tts_types.dart';
 import 'package:fushi_engine/tts/tts_voice_preset.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
-import 'package:fushi/src/media/audiobook/tts/gpt_sovits_local_page.dart';
-import 'package:fushi/src/media/audiobook/tts/irodori_local_page.dart';
 import 'package:fushi/src/media/audiobook/tts/system_tts_provider.dart';
 import 'package:fushi/src/media/audiobook/tts/tts_services.dart';
 import 'package:fushi/src/media/audiobook/tts/tts_two_pane_layout.dart';
@@ -60,6 +59,9 @@ import 'package:fushi/src/utils/components/glass/fushi_glass_inputs.dart';
 import 'package:fushi/src/utils/components/settings_shared.dart';
 import 'package:fushi/src/utils/misc/fushi_toast.dart';
 
+import 'package:fushi/src/media/audiobook/tts/gpt_sovits_local_page.dart';
+import 'package:fushi/src/media/audiobook/tts/irodori_local_page.dart';
+
 const Duration _kSaveDebounce = Duration(milliseconds: 600);
 
 /// 声音参数旁边存显示名的键后缀（`voice` → `voice_name`）。
@@ -73,6 +75,22 @@ const Set<String> _kReferenceAudioExtensions = <String>{
   'ogg',
   'm4a',
 };
+
+/// 把 [TtsProviderDescriptor.paramsForPickedOption] 的结果并进预设参数 [params]：
+/// 值为 null 的键删掉，其余覆盖写入。
+void ttsApplyPickedOptionParams(
+  Map<String, String> params,
+  Map<String, String?> picked,
+) {
+  for (final MapEntry<String, String?> e in picked.entries) {
+    final String? value = e.value;
+    if (value == null) {
+      params.remove(e.key);
+    } else {
+      params[e.key] = value;
+    }
+  }
+}
 
 /// 服务地址是不是本机回环地址：是的话服务端看得到本机文件，参考音频可以直接
 /// 在本机选；局域网 / 远端服务只能填服务端那台机器上的路径。
@@ -197,12 +215,6 @@ Future<void> openTtsVoiceSettingsPage(
   );
 }
 
-/// 「添加声音」里「本机一键部署」那一项的值（其余项是 [TtsProviderCategory]）。
-const String _kAddLocalGptSovits = 'local_gpt_sovits';
-
-/// 「添加声音」里「本机一键部署 Irodori-TTS」那一项的值。
-const String _kAddLocalIrodori = 'local_irodori';
-
 class TtsVoiceSettingsPage extends StatefulWidget {
   const TtsVoiceSettingsPage({
     required this.services,
@@ -260,16 +272,29 @@ class _TtsVoiceSettingsPageState extends State<TtsVoiceSettingsPage> {
     VoicevoxLocalEngine? voicevox,
   }) async {
     // 那边直接读写预设仓：先把防抖中的编辑落盘，回来重读时才不丢。
-    if (_saveDebounce?.isActive ?? false) {
-      _saveDebounce!.cancel();
-      await _store.savePresets(_presets);
-      if (!mounted) return;
-    }
-    final String? created = voicevox != null
-        ? await openVoicevoxLocalPage(context, widget.services, voicevox)
-        : irodori
-        ? await openIrodoriLocalPage(context, widget.services)
-        : await openGptSovitsLocalPage(context, widget.services);
+    await _flushPendingSave();
+    if (!mounted) return;
+    _adopt(
+      await openTtsLocalDeployPage(
+        context,
+        widget.services,
+        irodori: irodori,
+        voicevox: voicevox,
+      ),
+      wide: wide,
+    );
+  }
+
+  /// 防抖中的清单编辑立刻落盘（之后要有别处直接读写预设仓）。
+  Future<void> _flushPendingSave() async {
+    if (!(_saveDebounce?.isActive ?? false)) return;
+    _saveDebounce!.cancel();
+    await _store.savePresets(_presets);
+  }
+
+  /// 别处（添加流程 / 本机部署页）新建了声音 [created]：重读清单、定位到它；窄屏
+  /// 推进它的编辑页（双栏下右侧已经显示它）。
+  void _adopt(String? created, {required bool wide}) {
     if (created == null || !mounted) return;
     setState(() {
       _presets = _store.loadPresets();
@@ -329,102 +354,19 @@ class _TtsVoiceSettingsPageState extends State<TtsVoiceSettingsPage> {
     _saveDebounce?.cancel();
     await _store.savePresets(_presets);
     await _store.setActivePresetId(_activeId);
+    await _store.forgetMediaVoicePreset(id);
     if (removed != null) {
       await deleteOrphanedTtsReferenceAudio(removed, _presets);
     }
   }
 
-  /// 「添加声音」只按大类选（外部服务 / 在线服务 / 系统语音）；具体是哪个引擎在
-  /// 编辑页的「服务类型」里选，默认取该类第一个。
+  /// 「添加声音」：流程与制作侧声音选择弹窗共用（[runTtsVoiceAddFlow]）。
   Future<void> _add({required bool wide}) async {
-    final List<TtsProviderCategory> categories = <TtsProviderCategory>[
-      for (final TtsProviderCategory c in TtsProviderCategory.values)
-        if (_registry.available.any(
-          (TtsProviderDescriptor d) => d.category == c,
-        ))
-          c,
-    ];
-    final Object? choice = await showFushiChoiceDialog<Object>(
-      context: context,
-      title: t.audiobook_tts_voice_add_title,
-      icon: FushiIcons.voice,
-      options: <FushiChoiceOption<Object>>[
-        // 自己没有服务的用户最该走的一条：放最前。
-        if (widget.services.localGptSovits.isSupported)
-          FushiChoiceOption<Object>(
-            value: _kAddLocalGptSovits,
-            label: t.audiobook_tts_local_add,
-            subtitle: t.audiobook_tts_local_add_hint,
-            icon: FushiIcons.download,
-          ),
-        if (widget.services.localIrodori.isSupported)
-          FushiChoiceOption<Object>(
-            value: _kAddLocalIrodori,
-            label: t.audiobook_tts_irodori_local_add,
-            subtitle: t.audiobook_tts_irodori_local_add_hint,
-            icon: FushiIcons.download,
-          ),
-        for (final VoicevoxLocalEngine engine in <VoicevoxLocalEngine>[
-          widget.services.localVoicevox,
-          widget.services.localAivisSpeech,
-        ])
-          if (engine.isSupported)
-            FushiChoiceOption<Object>(
-              value: engine,
-              label: t.audiobook_tts_voicevox_local_add(
-                engine: voicevoxLocalEngineName(engine),
-              ),
-              subtitle: voicevoxLocalAddHint(engine),
-              icon: FushiIcons.download,
-            ),
-        for (final TtsProviderCategory c in categories)
-          FushiChoiceOption<Object>(
-            value: c,
-            label: ttsCategoryLabel(c),
-            subtitle: ttsCategoryHint(c),
-            icon: _categoryIcon(c),
-          ),
-      ],
-    );
-    if (choice == null || !mounted) return;
-    if (choice == _kAddLocalGptSovits) {
-      await _openLocalDeploy(wide: wide);
-      return;
-    }
-    if (choice == _kAddLocalIrodori) {
-      await _openLocalDeploy(wide: wide, irodori: true);
-      return;
-    }
-    if (choice is VoicevoxLocalEngine) {
-      await _openLocalDeploy(wide: wide, voicevox: choice);
-      return;
-    }
-    final TtsProviderCategory picked = choice as TtsProviderCategory;
-    final TtsProviderDescriptor descriptor = _registry.available.firstWhere(
-      (TtsProviderDescriptor d) => d.category == picked,
-    );
-    final TtsVoicePreset preset = TtsVoicePreset(
-      id: newTtsPresetId(),
-      providerId: descriptor.id,
-      name: ttsProviderLabel(descriptor.id),
-      params: ttsDefaultParams(descriptor),
-    );
-    setState(() {
-      _presets = <TtsVoicePreset>[..._presets, preset];
-      _activeId ??= preset.id;
-      _selectedId = preset.id;
-    });
-    await _store.savePresets(_presets);
-    await _store.setActivePresetId(_activeId);
-    // 双栏下新声音已经在右侧打开，不再推页。
-    if (mounted && !wide) unawaited(_openEditor(preset.id));
+    // 添加流程直接读写预设仓：先把防抖中的编辑落盘，回来重读时才不丢。
+    await _flushPendingSave();
+    if (!mounted) return;
+    _adopt(await runTtsVoiceAddFlow(context, widget.services), wide: wide);
   }
-
-  static IconData _categoryIcon(TtsProviderCategory c) => switch (c) {
-    TtsProviderCategory.external => FushiIcons.devices,
-    TtsProviderCategory.online => FushiIcons.cloud,
-    TtsProviderCategory.system => FushiIcons.voice,
-  };
 
   Future<void> _clearCache() async {
     final TtsAudioCache cache = await widget.services.cache();
@@ -504,7 +446,9 @@ class _TtsVoiceSettingsPageState extends State<TtsVoiceSettingsPage> {
           ? ttsProviderLabel(preset.providerId)
           : '${ttsCategoryLabel(descriptor.category)} · '
                 '${ttsProviderLabel(preset.providerId)}',
-      icon: _categoryIcon(descriptor?.category ?? TtsProviderCategory.external),
+      icon: ttsCategoryIcon(
+        descriptor?.category ?? TtsProviderCategory.external,
+      ),
       incomplete: !usable,
     );
   }
@@ -849,8 +793,12 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
       );
       final TtsCachedAudio audio = await cache.obtain(
         key,
-        (String out) =>
-            provider.synthesize(text, outputPath: out, cancel: cancel),
+        (String out) => ttsSynthesizeSplittingOnReject(
+          provider,
+          text,
+          outputPath: out,
+          cancel: cancel,
+        ),
       );
       if (!mounted || cancel.isCancelled) return;
       // 播完才释放：just_audio 的 play() 在桌面 media_kit 下发出命令即返回，
@@ -938,6 +886,7 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
     final String? picked = await showFushiChoiceDialog<String>(
       context: context,
       title: ttsParamLabel(spec.key),
+      message: ttsParamHint(_preset.providerId, spec.key),
       selected: current,
       options: <FushiChoiceOption<String>>[
         // 非必填的声音类参数（系统语音的引擎 / 声音）可以不选：空 = 引擎默认行为。
@@ -959,18 +908,25 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
     );
     if (picked == null || !mounted) return;
     final Map<String, String> params = <String, String>{..._preset.params};
+    TtsVoice? chosen;
     if (picked.isEmpty) {
       params
         ..remove(spec.key)
         ..remove('${spec.key}$_kVoiceNameSuffix');
     } else {
-      final TtsVoice chosen = sorted.firstWhere((TtsVoice v) => v.id == picked);
+      final TtsVoice option = sorted.firstWhere((TtsVoice v) => v.id == picked);
+      chosen = option;
       // 显示名只给界面用（不在参数表里，不进缓存键）：Irodori 的声音 id 是不透明串。
       params[spec.key] = picked;
-      params['${spec.key}$_kVoiceNameSuffix'] = chosen.displayName;
+      params['${spec.key}$_kVoiceNameSuffix'] = option.displayName;
       // 声音带语言（Edge / Azure / 系统语音等）：试听文本换成该语言的示例句。
-      if (chosen.locale.isNotEmpty) _followTestLanguage(chosen.locale);
+      if (option.locale.isNotEmpty) _followTestLanguage(option.locale);
     }
+    // 引擎要一并快照的服务端属性（Unsloth Studio 声音的文字稿 / 参考语言，进缓存键）。
+    ttsApplyPickedOptionParams(
+      params,
+      descriptor.paramsForPickedOption(spec.key, chosen),
+    );
     // 系统语音的声音属于某个引擎：换了引擎，旧引擎的声音名在新引擎里没有意义。
     if (_preset.providerId == SystemTtsDescriptor.providerId &&
         spec.key == SystemTtsDescriptor.engineKey &&
@@ -1065,13 +1021,16 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
     final String? picked = await showFushiChoiceDialog<String>(
       context: context,
       title: ttsParamLabel(spec.key),
+      message: ttsParamHint(_preset.providerId, spec.key),
       selected: current,
       options: <FushiChoiceOption<String>>[
         for (final String c in spec.choices)
           FushiChoiceOption<String>(
             value: c,
-            label: ttsLanguageLabel(c),
-            subtitle: ttsLanguageLabel(c) == c ? null : c,
+            label: ttsChoiceLabel(_preset.providerId, spec.key, c),
+            subtitle: ttsChoiceLabel(_preset.providerId, spec.key, c) == c
+                ? null
+                : c,
           ),
       ],
     );
@@ -1094,10 +1053,15 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
     final double rowInset = tokens.spacing.rowHorizontal;
     final List<String> problems =
         descriptor?.validate(_preset) ?? const <String>[];
-    Widget field(Widget child) => Padding(
-      padding: EdgeInsets.fromLTRB(rowInset, 12, rowInset, 10),
-      child: child,
-    );
+    // Apple：直接是输入框的行交给分组排成表单行（[FushiAppleFormRowScope]），
+    // 不再自带内边距；其余组合行照旧按行内边距排。
+    final bool glass = isGlassDesign(context);
+    Widget field(Widget child) => glass && child is FushiAppleFormRowField
+        ? child
+        : Padding(
+            padding: EdgeInsets.fromLTRB(rowInset, 12, rowInset, 10),
+            child: child,
+          );
 
     List<Widget> children(BuildContext context) => <Widget>[
       if (descriptor != null && descriptor.capabilities.online)
@@ -1461,9 +1425,15 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
           key: ValueKey<String>('tts-voice-param-${spec.key}'),
           child: AdaptiveSettingsRow(
             title: label,
+            // 选择类参数没有输入框可挂说明：说明放副标题（声音类的副标题是当前值，
+            // 说明在选择对话框里）。
+            subtitle: ttsParamHint(_preset.providerId, spec.key),
+            subtitleMaxLines: 3,
             onTap: () => unawaited(_pickChoice(spec)),
             trailing: Text(
-              ttsLanguageLabel(
+              ttsChoiceLabel(
+                _preset.providerId,
+                spec.key,
                 _preset.param(spec.key, fallback: spec.defaultValue),
               ),
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
@@ -1501,6 +1471,7 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
       case TtsParamKind.url:
       case TtsParamKind.text:
       case TtsParamKind.secret:
+      case TtsParamKind.multiline:
         return field(
           _textField(
             key: ValueKey<String>('tts-voice-param-${spec.key}'),
@@ -1513,9 +1484,12 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
                 ? t.audiobook_tts_param_invalid
                 : _localReferenceProblem(spec),
             obscureText: spec.kind == TtsParamKind.secret,
-            keyboardType: spec.kind == TtsParamKind.url
-                ? TextInputType.url
-                : null,
+            multiline: spec.kind == TtsParamKind.multiline,
+            keyboardType: switch (spec.kind) {
+              TtsParamKind.url => TextInputType.url,
+              TtsParamKind.multiline => TextInputType.multiline,
+              _ => null,
+            },
             suffixIcon: _canPickReferenceAudio(spec)
                 ? FushiIconButton(
                     key: const ValueKey<String>('tts-voice-ref-audio-pick'),
@@ -1561,12 +1535,16 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
     String? hintText,
     String? errorText,
     bool obscureText = false,
+    bool multiline = false,
     TextInputType? keyboardType,
     Widget? suffixIcon,
   }) => FushiTextFormFieldControl(
     key: key,
     controller: controller,
     obscureText: obscureText,
+    // 多行（请求模板 / 请求头）：至少 3 行，随内容长到 10 行后滚动。
+    minLines: multiline ? 3 : null,
+    maxLines: multiline ? 10 : 1,
     enableSuggestions: !obscureText,
     autocorrect: !obscureText,
     keyboardType: keyboardType,
@@ -1581,4 +1559,197 @@ class _TtsVoiceEditorPageState extends State<_TtsVoiceEditorPage> {
     ),
     onChanged: onChanged,
   );
+}
+
+// ── 「添加声音」流程的唯一实现 ──
+// 朗读声音页的「添加声音」与制作侧（有声书制作台、漫画有声）各声音选择弹窗末尾的
+// 「添加声音」都走这里，加完回填并选中新声音。放在本文件而不是单独成文件：它要打开
+// 本机部署页（它们读 AppModel、在 lib/ 最大 import 环里），本页又要调它，单独成文件
+// 只会多一个环内节点（import_cycle_guard_test，BUG-5593 合并时）。
+
+/// 「添加声音」里「本机一键部署 GPT-SoVITS」那一项的值（其余项是
+/// [TtsProviderCategory] / [VoicevoxLocalEngine]）。
+const String _kAddLocalGptSovits = 'local_gpt_sovits';
+
+/// 「添加声音」里「本机一键部署 Irodori-TTS」那一项的值。
+const String _kAddLocalIrodori = 'local_irodori';
+
+/// 声音选择弹窗末尾「添加声音」那一项的值（不会与预设 id 撞：预设 id 不含 NUL）。
+const String kTtsVoicePickAddValue = '\u0000add_voice';
+
+/// 声音大类的图标（声音列表行、「添加声音」选项共用）。
+IconData ttsCategoryIcon(TtsProviderCategory c) => switch (c) {
+  TtsProviderCategory.external => FushiIcons.devices,
+  TtsProviderCategory.online => FushiIcons.cloud,
+  TtsProviderCategory.system => FushiIcons.voice,
+};
+
+/// 打开本机部署页（GPT-SoVITS / [irodori] 时 Irodori-TTS / 给了 [voicevox] 时该
+/// VOICEVOX 兼容引擎）；那边新建了声音时返回其 id（已落盘）。
+Future<String?> openTtsLocalDeployPage(
+  BuildContext context,
+  TtsServices services, {
+  bool irodori = false,
+  VoicevoxLocalEngine? voicevox,
+}) {
+  if (voicevox != null) {
+    return openVoicevoxLocalPage(context, services, voicevox);
+  }
+  return irodori
+      ? openIrodoriLocalPage(context, services)
+      : openGptSovitsLocalPage(context, services);
+}
+
+/// 按引擎默认参数新建一份声音并落盘（追加到清单末尾；原先没有使用中的声音时设为
+/// 使用中），返回其 id。
+Future<String> addTtsPresetFor(
+  TtsPresetStore store,
+  TtsProviderDescriptor descriptor,
+) async {
+  final TtsVoicePreset preset = TtsVoicePreset(
+    id: newTtsPresetId(),
+    providerId: descriptor.id,
+    name: ttsProviderLabel(descriptor.id),
+    params: ttsDefaultParams(descriptor),
+  );
+  final String? active = store.activePreset()?.id;
+  await store.savePresets(<TtsVoicePreset>[...store.loadPresets(), preset]);
+  await store.setActivePresetId(active ?? preset.id);
+  return preset.id;
+}
+
+/// 「添加声音」：只按大类选（外部服务 / 在线服务 / 系统语音），另加本机一键部署；
+/// 具体是哪个引擎在编辑页的「服务类型」里选，默认取该类第一个。新声音落盘后返回
+/// 其 id；取消返回 null。
+///
+/// 直接读写预设仓：调用方手里若有防抖中的清单编辑，调用前先落盘、回来后重读。
+Future<String?> runTtsVoiceAddFlow(
+  BuildContext context,
+  TtsServices services,
+) async {
+  // 与进朗读声音页同一前提：从没存过清单时先放进内置声音，免得新声音把它挤掉。
+  await services.seedBuiltinVoiceIfUnset();
+  if (!context.mounted) return null;
+  final TtsProviderRegistry registry = services.registry;
+  final List<TtsProviderCategory> categories = <TtsProviderCategory>[
+    for (final TtsProviderCategory c in TtsProviderCategory.values)
+      if (registry.available.any((TtsProviderDescriptor d) => d.category == c))
+        c,
+  ];
+  final Object? choice = await showFushiChoiceDialog<Object>(
+    context: context,
+    title: t.audiobook_tts_voice_add_title,
+    icon: FushiIcons.voice,
+    options: <FushiChoiceOption<Object>>[
+      // 自己没有服务的用户最该走的一条：放最前。
+      if (services.localGptSovits.isSupported)
+        FushiChoiceOption<Object>(
+          value: _kAddLocalGptSovits,
+          label: t.audiobook_tts_local_add,
+          subtitle: t.audiobook_tts_local_add_hint,
+          icon: FushiIcons.download,
+        ),
+      if (services.localIrodori.isSupported)
+        FushiChoiceOption<Object>(
+          value: _kAddLocalIrodori,
+          label: t.audiobook_tts_irodori_local_add,
+          subtitle: t.audiobook_tts_irodori_local_add_hint,
+          icon: FushiIcons.download,
+        ),
+      for (final VoicevoxLocalEngine engine in <VoicevoxLocalEngine>[
+        services.localVoicevox,
+        services.localAivisSpeech,
+      ])
+        if (engine.isSupported)
+          FushiChoiceOption<Object>(
+            value: engine,
+            label: t.audiobook_tts_voicevox_local_add(
+              engine: voicevoxLocalEngineName(engine),
+            ),
+            subtitle: voicevoxLocalAddHint(engine),
+            icon: FushiIcons.download,
+          ),
+      for (final TtsProviderCategory c in categories)
+        FushiChoiceOption<Object>(
+          value: c,
+          label: ttsCategoryLabel(c),
+          subtitle: ttsCategoryHint(c),
+          icon: ttsCategoryIcon(c),
+        ),
+    ],
+  );
+  if (choice == null || !context.mounted) return null;
+  if (choice == _kAddLocalGptSovits) {
+    return openTtsLocalDeployPage(context, services);
+  }
+  if (choice == _kAddLocalIrodori) {
+    return openTtsLocalDeployPage(context, services, irodori: true);
+  }
+  if (choice is VoicevoxLocalEngine) {
+    return openTtsLocalDeployPage(context, services, voicevox: choice);
+  }
+  final TtsProviderCategory picked = choice as TtsProviderCategory;
+  return addTtsPresetFor(
+    services.store,
+    registry.available.firstWhere(
+      (TtsProviderDescriptor d) => d.category == picked,
+    ),
+  );
+}
+
+/// 声音选择弹窗里的「添加声音」：走 [runTtsVoiceAddFlow]；新声音还用不了（按大类
+/// 新建的多半要填服务地址 / 密钥）时直接打开朗读声音页定位到它。返回新声音 id；
+/// 取消返回 null。调用方回来后重读自己的声音清单（用户可能在声音页里又删掉它）。
+Future<String?> addTtsVoiceFromPicker(
+  BuildContext context,
+  TtsServices services,
+) async {
+  final String? id = await runTtsVoiceAddFlow(context, services);
+  if (id == null || !context.mounted) return id;
+  final TtsVoicePreset? preset = services.store
+      .loadPresets()
+      .where((TtsVoicePreset p) => p.id == id)
+      .firstOrNull;
+  final TtsProviderDescriptor? descriptor = preset == null
+      ? null
+      : services.registry[preset.providerId];
+  final bool usable =
+      preset != null &&
+      descriptor != null &&
+      descriptor.isAvailable &&
+      descriptor.validate(preset).isEmpty;
+  if (!usable) {
+    await openTtsVoiceSettingsPage(context, services, openPresetId: id);
+  }
+  return id;
+}
+
+/// 选声音的单选弹窗：[options] 之后固定接一项「添加声音」，选它就跑 [onAdd]
+/// 并把新声音当作选中项返回（只有一个声音时也能从这里加第二个）。返回 null = 取消。
+Future<String?> showTtsVoicePickDialog({
+  required BuildContext context,
+  required String title,
+  required List<FushiChoiceOption<String>> options,
+  required Future<String?> Function() onAdd,
+  String? selected,
+  String? message,
+}) async {
+  final String? picked = await showFushiChoiceDialog<String>(
+    context: context,
+    title: title,
+    icon: FushiIcons.voice,
+    message: message,
+    selected: selected,
+    options: <FushiChoiceOption<String>>[
+      ...options,
+      FushiChoiceOption<String>(
+        value: kTtsVoicePickAddValue,
+        label: t.audiobook_tts_voice_add,
+        icon: FushiIcons.add,
+      ),
+    ],
+  );
+  if (picked != kTtsVoicePickAddValue) return picked;
+  if (!context.mounted) return null;
+  return onAdd();
 }

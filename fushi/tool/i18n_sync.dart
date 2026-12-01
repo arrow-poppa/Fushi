@@ -3,7 +3,9 @@
 /// Syncs i18n keys across all language files.
 ///
 /// Usage:
-///   dart tool/i18n_sync.dart                      # fill missing keys with zh-CN value (or base EN)
+///   dart tool/i18n_sync.dart                      # fill missing keys (Chinese files from
+///                                                  # zh-CN, every other file from base EN;
+///                                                  # see [missingKeyFillValue])
 ///   dart tool/i18n_sync.dart --add key en zh       # add a new key to all files, right
 ///                                                  # after its alphabetical predecessor
 ///                                                  # (see [insertKeyAfterPredecessor])
@@ -16,6 +18,10 @@
 ///                                                  # existing key (locale = file suffix:
 ///                                                  # en / ja / zh-CN / pt-BR ...), every
 ///                                                  # other language untouched
+///   dart tool/i18n_sync.dart --set-file locale f.json  # bulk --set: every entry of the
+///                                                  # JSON object {key: value} in f.json
+///                                                  # becomes one --set for that locale
+///                                                  # (bulk translation imports)
 ///   dart tool/i18n_sync.dart --sort                # sort keys alphabetically in all files
 ///                                                  # (stable, idempotent)
 ///   dart tool/i18n_sync.dart --dry-run             # show what would change without writing
@@ -44,11 +50,12 @@ const String _zhCnFile = 'strings_zh-CN.i18n.json';
 
 const String usage = '''
 Usage:
-  dart tool/i18n_sync.dart                      fill missing keys from zh-CN (or base EN)
+  dart tool/i18n_sync.dart                      fill missing keys (zh-* from zh-CN, others from EN)
   dart tool/i18n_sync.dart --add <key> <en> <zh>
   dart tool/i18n_sync.dart --remove <key>
   dart tool/i18n_sync.dart --rename <old_key> <new_key>
   dart tool/i18n_sync.dart --set <key> <locale> <value>   (locale: en / ja / zh-CN ...)
+  dart tool/i18n_sync.dart --set-file <locale> <file.json>  (bulk --set from {key: value})
   dart tool/i18n_sync.dart --sort
   dart tool/i18n_sync.dart --dry-run            preview without writing
 
@@ -162,6 +169,7 @@ const Set<String> _flags = <String>{
   '--remove',
   '--rename',
   '--set',
+  '--set-file',
   '--sort',
   '--dry-run',
 };
@@ -206,6 +214,16 @@ I18nCommand parseI18nCommand(List<String> args) {
           SetValueOp(key: operands[0], locale: operands[1], value: operands[2]),
         );
         i += 1 + operands.length;
+      case '--set-file':
+        final List<String> operands = _takeOperands(args, i + 1, 2, token);
+        ops.addAll(
+          setValueOpsFromJson(
+            locale: operands[0],
+            source: _readSetFile(operands[1]),
+            origin: operands[1],
+          ),
+        );
+        i += 1 + operands.length;
       default:
         throw I18nUsageError('Error: unknown argument "$token".\n\n$usage');
     }
@@ -220,6 +238,44 @@ I18nCommand parseI18nCommand(List<String> args) {
   }
 
   return I18nCommand(ops: ops, dryRun: dryRun);
+}
+
+/// Expand a `--set-file` payload into one [SetValueOp] per entry, in file
+/// order. The payload must be a JSON object of string values; anything else is
+/// a usage error, so a malformed import never half-applies.
+List<SetValueOp> setValueOpsFromJson({
+  required String locale,
+  required String source,
+  required String origin,
+}) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(source);
+  } on FormatException catch (e) {
+    throw I18nUsageError('Error: --set-file: $origin is not valid JSON ($e).');
+  }
+  if (decoded is! Map<String, dynamic>) {
+    throw I18nUsageError(
+      'Error: --set-file: $origin must be a JSON object {key: value}.',
+    );
+  }
+  return <SetValueOp>[
+    for (final MapEntry<String, dynamic> e in decoded.entries)
+      if (e.value is String)
+        SetValueOp(key: e.key, locale: locale, value: e.value as String)
+      else
+        throw I18nUsageError(
+          'Error: --set-file: value of "${e.key}" in $origin is not a string.',
+        ),
+  ];
+}
+
+String _readSetFile(String path) {
+  final File file = File(path);
+  if (!file.existsSync()) {
+    throw I18nUsageError('Error: --set-file: $path does not exist.');
+  }
+  return file.readAsStringSync();
 }
 
 /// Take exactly [count] operands for [flag]. A missing operand — or one that is
@@ -338,11 +394,10 @@ I18nApplyResult applyI18nOps({
             '(use --add for new keys).',
           );
         }
-        // In place: the key keeps its slot, only the value changes.
-        current = <String, dynamic>{
-          for (final MapEntry<String, dynamic> e in current.entries)
-            e.key: e.key == key ? value : e.value,
-        };
+        // In place: the key keeps its slot, only the value changes. `current`
+        // is always this run's own copy, so assigning is safe and keeps a
+        // bulk `--set-file` linear instead of rebuilding the map per key.
+        current[key] = value;
         hitsPerOp[i] = 1;
         log.add('  set "$key" = "$value" in $label');
       case SortKeysOp():
@@ -649,7 +704,28 @@ void _runOps(I18nCommand command) {
   );
 }
 
-/// Fill missing keys in translation files using zh-CN value, falling back to base EN.
+/// Placeholder value for [key] when the file of [locale] lacks it.
+///
+/// Only Chinese files (`zh-*`) may borrow the zh-CN text; every other language
+/// gets the English base. Borrowing zh-CN everywhere (the old behaviour) is how
+/// Simplified Chinese ended up on the Japanese / Korean / German ... Anime4K
+/// first-use prompt (BUG-4505): an untranslated key must read as English, not as
+/// a language the user never picked.
+String missingKeyFillValue(
+  String locale,
+  String key,
+  Map<String, dynamic> baseJson,
+  Map<String, dynamic> zhCnJson,
+) {
+  final String baseValue = baseJson[key] as String? ?? '';
+  if (locale.startsWith('zh')) {
+    return zhCnJson[key] as String? ?? baseValue;
+  }
+  return baseValue;
+}
+
+/// Fill missing keys in translation files: Chinese files from zh-CN, every
+/// other file from base EN ([missingKeyFillValue]).
 void _syncMissing(bool dryRun) {
   final File baseFile = File('$_i18nDir/$_baseFile');
   final File zhCnFile = File('$_i18nDir/$_zhCnFile');
@@ -671,8 +747,12 @@ void _syncMissing(bool dryRun) {
     final Map<String, dynamic> json = fillMissingKeysInBaseOrder(
       original,
       baseJson.keys.toList(),
-      (String key) =>
-          (zhCnJson[key] as String?) ?? (baseJson[key] as String? ?? ''),
+      (String key) => missingKeyFillValue(
+        i18nLocaleOfPath(file.path),
+        key,
+        baseJson,
+        zhCnJson,
+      ),
     );
     totalAdded += missing.length;
 

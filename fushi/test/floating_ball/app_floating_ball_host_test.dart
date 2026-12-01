@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' show base64Decode;
 import 'dart:io';
 
 import 'package:drift/drift.dart' show DatabaseConnection;
@@ -13,12 +14,22 @@ import 'package:fushi/src/floating_ball/app_floating_ball_host.dart';
 import 'package:fushi/src/floating_ball/floating_ball_channel.dart';
 import 'package:fushi/src/floating_ball/floating_ball_config.dart';
 import 'package:fushi/src/floating_ball/floating_ball_scene.dart';
+import 'package:fushi/src/lookup/global_lookup_channel.dart';
 import 'package:fushi/src/lookup/global_lookup_controller.dart';
+import 'package:fushi/src/lookup/main_window_excursion.dart'
+    show LookupCardSuspension, OverlayExcursionContext;
 import 'package:fushi/src/lookup/overlay_bridge_handlers.dart'
     show OverlayMiningHandler;
 import 'package:fushi/src/media/audiobook/floating_lyric_lookup_host.dart';
+import 'package:fushi/src/mining/cross_app_audio/cross_app_audio_clip.dart'
+    show CrossAppAudioSnapshot;
 import 'package:fushi/src/models/module_id.dart';
 import 'package:fushi/src/models/preferences_repository.dart';
+import 'package:fushi/src/media/manga/ocr/google_lens_disclosure.dart';
+import 'package:fushi/src/media/manga/ocr/manga_ocr_engine.dart';
+import 'package:fushi/src/ocr/google_lens_screen_ocr.dart';
+import 'package:fushi/src/ocr/local_screen_ocr.dart';
+import 'package:fushi/src/ocr/screen_ocr_engine.dart';
 import 'package:fushi/src/ocr/system_ocr_channel.dart';
 import 'package:fushi/src/pages/implementations/feedback/feedback_center_page.dart';
 import 'package:fushi/src/profile/profile_repository.dart';
@@ -29,6 +40,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:fushi/src/reader/reader_desktop_chrome.dart';
 import 'package:fushi/src/reader/reader_floating_ball.dart';
+import 'package:fushi/src/sync/desktop_lookup_service.dart'
+    show MainWindowPlacement, MainWindowPresentation;
 import 'package:fushi/src/sync/sync_auto_trigger.dart';
 import 'package:fushi/src/utils/misc/error_log_service.dart';
 import 'package:fushi_core/fushi_core.dart';
@@ -893,7 +906,7 @@ void main() {
       expect(calls.last.method, 'stopSystemBall');
     });
 
-    testWidgets('查词模块关着：应用外球不下发「查词」「应用外查词」「截屏识字」，模块打开后重新同步补上', (
+    testWidgets('查词模块关着：应用外球只不下发「查词」（打开查词页），应用外查词与截屏识字照常；模块打开后重新同步补上', (
       WidgetTester tester,
     ) async {
       mockNative(tester);
@@ -910,7 +923,12 @@ void main() {
         await waitFor(() => starts().isNotEmpty);
       });
       await tester.pump();
-      expect(startedActions(starts().last), <String>['clipboard']);
+      // BUG-4846：查词模块只关查词页入口，覆盖窗上的查词能力不跟着消失。
+      expect(startedActions(starts().last), <String>[
+        'popup_lookup',
+        'clipboard',
+        'screen_ocr',
+      ]);
 
       await tester.runAsync(() async {
         await prefs.setModuleEnabled(ModuleId.lookup, true);
@@ -1528,6 +1546,9 @@ void main() {
           call.physicalPlacement?.anchorScreenRect,
           const Rect.fromLTRB(1800, 900, 1896, 996),
         );
+        // 拍板 design-cross-app-audio-desktop：应用外的剪贴板文字，查词这一刻钉住
+        // 其他应用刚播的声音，默认制卡路径据此带句子音频。
+        expect(call.sentenceAudio, isNotNull);
       });
 
       testWidgets('剪贴板：覆盖窗不可用时退回主窗查词弹窗', (WidgetTester tester) async {
@@ -1678,7 +1699,7 @@ void main() {
             await askDart(tester, 'switchProfileTo', <String, Object?>{
               'id': 99,
             }),
-            t.floating_ball_profile_switch_failed,
+            t.profile_switch_failed,
             reason: '菜单给出后配置被删掉了',
           );
           expect(profileVm.switched, <int>[2]);
@@ -1947,9 +1968,333 @@ void main() {
               );
           expect(
             tap.error,
+            // BUG-4323 起再带词框数、截图里的字框与换算到屏幕的查词卡锚点
+            // （这块显示器左上角在 (1920,0)，所以锚点 = 字框右移 1920）。
             'point=(350,220) line=[100,200,500,250] vertical=false '
-            'charIndex=2 text="吾輩は猫"',
+            'charIndex=2 segments=0 char=[300,200,400,250] '
+            'anchor=[2220,200,2320,250] text="吾輩は猫"',
           );
+        });
+
+        testWidgets('反馈 Eemf0HOZhj：引擎跟随全局（出厂本机模型）而模型没下载 → 设备自带、按屏幕截图识别', (
+          WidgetTester tester,
+        ) async {
+          target.modelReady = false;
+          await startOcr(tester);
+          final SystemOcrPlatform? engine = target.recognizeEngines.single;
+          expect(engine, isA<MethodChannelSystemOcr>());
+          expect(
+            (engine! as MethodChannelSystemOcr).screenText,
+            isTrue,
+            reason: 'Apple 据此走行识别 + 逐字框，不对整屏做文档版面分析',
+          );
+          expect(
+            ErrorLogService.instance.diagnosticEntries
+                .lastWhere(
+                  (ErrorLogEntry e) =>
+                      e.source == 'floating_ball.screen_ocr_timing',
+                )
+                .error,
+            startsWith('engine=systemOcr '),
+          );
+        }, skip: !screenOcrHasSystemEngine);
+
+        testWidgets('反馈 Eemf0HOZhj：截屏识字单独选了 Google Lens → 交给 Lens 识别器', (
+          WidgetTester tester,
+        ) async {
+          await prefs.setScreenOcrEngine(ScreenOcrEngineSetting.googleLens);
+          await startOcr(tester);
+          expect(target.recognizeEngines.single, isA<GoogleLensScreenOcr>());
+        });
+
+        testWidgets('反馈 Eemf0HOZhj：全局 OCR 引擎选了 Google Lens、截屏识字跟随全局 → Lens', (
+          WidgetTester tester,
+        ) async {
+          await prefs.setMangaOcrEnginePreference(
+            MangaOcrEnginePreference.googleLens.key,
+          );
+          await startOcr(tester);
+          expect(target.recognizeEngines.single, isA<GoogleLensScreenOcr>());
+        });
+
+        group('决定 4BBSaB12zj：Android 截屏识字跟随引擎设置', () {
+          /// 原生发一条带回话的消息，返回 Dart 的回话。
+          Future<Object?> askNative(
+            WidgetTester tester,
+            String method, [
+            Object? args,
+          ]) async {
+            Object? reply;
+            await tester.runAsync(() async {
+              final ByteData message = const StandardMethodCodec()
+                  .encodeMethodCall(MethodCall(method, args));
+              final Completer<ByteData?> done = Completer<ByteData?>();
+              await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+                FloatingBallChannel.channel.name,
+                message,
+                done.complete,
+              );
+              final ByteData? data = await done.future;
+              reply = data == null
+                  ? null
+                  : const StandardMethodCodec().decodeEnvelope(data);
+            });
+            return reply;
+          }
+
+          testWidgets('全局引擎是本机模型且已就绪 → 回 localModel，帧交给本机模型识别、行按原生形状回去', (
+            WidgetTester tester,
+          ) async {
+            await prefs.setMangaOcrEnginePreference(
+              MangaOcrEnginePreference.localOnnx.key,
+            );
+            target.modelReady = true;
+            target.onRecognize = (Uint8List bytes) async =>
+                const SystemOcrPageResult(
+                  lines: <SystemOcrTextLine>[
+                    SystemOcrTextLine(
+                      text: '吾輩は猫',
+                      rect: Rect.fromLTRB(100.4, 200, 500, 250.6),
+                      isVertical: false,
+                      segments: <SystemOcrTextSegment>[
+                        SystemOcrTextSegment(
+                          start: 0,
+                          length: 2,
+                          rect: Rect.fromLTRB(100, 200, 300, 250),
+                        ),
+                        SystemOcrTextSegment(
+                          start: 2,
+                          length: 2,
+                          rect: Rect.fromLTRB(300, 200, 500, 250),
+                        ),
+                      ],
+                    ),
+                    // 无面积的行不交给原生。
+                    SystemOcrTextLine(
+                      text: 'x',
+                      rect: Rect.fromLTRB(10, 10, 10, 20),
+                      isVertical: false,
+                    ),
+                  ],
+                  imageWidth: 1080,
+                  imageHeight: 2400,
+                );
+            await pumpHost(tester);
+            expect(
+              await askNative(tester, 'screenOcrEngine'),
+              <String, Object?>{'engine': 'localModel'},
+            );
+            final Object? reply = await askNative(
+              tester,
+              'recognizeScreenOcrFrame',
+              <String, Object?>{
+                'png': png,
+                'engine': 'localModel',
+                'fallback': false,
+              },
+            );
+            expect(target.recognizeEngines.single, isA<LocalScreenOcr>());
+            expect(reply, <String, Object?>{
+              'lines': <Object?>[
+                <String, Object?>{
+                  'text': '吾輩は猫',
+                  'rect': <int>[100, 200, 500, 251],
+                  'vertical': false,
+                  'segments': <Object?>[
+                    <int>[0, 2, 100, 200, 300, 250],
+                    <int>[2, 2, 300, 200, 500, 250],
+                  ],
+                  // BUG-5494：随行下发所在文本块（查词跨 OCR 折行接续文）。
+                  'blockText': '吾輩は猫',
+                  'blockOffset': 0,
+                  'blockRect': <int>[100, 200, 500, 251],
+                },
+              ],
+            });
+          });
+
+          testWidgets('截屏识字单独选了 Lens 但没同意上传 → 回提示并让原生拉起 Fushi，同意框在那里问', (
+            WidgetTester tester,
+          ) async {
+            await prefs.setScreenOcrEngine(ScreenOcrEngineSetting.googleLens);
+            target.lensConsent = false;
+            await pumpHost(tester);
+            final Object? reply = await askNative(tester, 'screenOcrEngine');
+            expect(reply, <String, Object?>{
+              'message': t.floating_ball_ocr_lens_consent_needed,
+              'openApp': true,
+            });
+            expect(target.log, contains('askLensConsent'));
+            expect(target.log, isNot(contains('recognize')));
+            // 手机上的同意框不说「整块显示器」。
+            expect(target.askedLensScenes, <GoogleLensDisclosureScene>[
+              GoogleLensDisclosureScene.mobileScreens,
+            ]);
+            // 反馈 zkQylCmcKq：同意框得用带 Navigator 的 context 弹，否则真机上抛
+            // 「context that does not include a Navigator」，框弹不出来。
+            expect(target.lensConsentContextHasNavigator, <bool>[true]);
+          });
+
+          testWidgets('BUG-4508：ML Kit 报不可用后的本机模型重试，模型也没就绪 → unavailable、不识别', (
+            WidgetTester tester,
+          ) async {
+            target.modelReady = false;
+            await pumpHost(tester);
+            final Object? reply = await askNative(
+              tester,
+              'recognizeScreenOcrFrame',
+              <String, Object?>{
+                'png': png,
+                'engine': 'localModel',
+                'fallback': true,
+              },
+            );
+            expect(reply, <String, Object?>{'unavailable': true});
+            expect(target.recognizeEngines, isEmpty);
+          });
+
+          testWidgets('BUG-4508：ML Kit 报不可用后的本机模型重试，模型已就绪 → 交给本机模型识别、行回原生', (
+            WidgetTester tester,
+          ) async {
+            // 全局 / 截屏识字引擎都留默认：重试走的是原生点名的 localModel，不看设置。
+            target.modelReady = true;
+            target.onRecognize = (Uint8List bytes) async =>
+                const SystemOcrPageResult(
+                  lines: <SystemOcrTextLine>[
+                    SystemOcrTextLine(
+                      text: '猫',
+                      rect: Rect.fromLTRB(10, 20, 60, 70),
+                      isVertical: true,
+                    ),
+                  ],
+                  imageWidth: 720,
+                  imageHeight: 1600,
+                );
+            await pumpHost(tester);
+            final Object? reply = await askNative(
+              tester,
+              'recognizeScreenOcrFrame',
+              <String, Object?>{
+                'png': png,
+                'engine': 'localModel',
+                'fallback': true,
+              },
+            );
+            expect(target.recognizeEngines.single, isA<LocalScreenOcr>());
+            expect(reply, <String, Object?>{
+              'lines': <Object?>[
+                <String, Object?>{
+                  'text': '猫',
+                  'rect': <int>[10, 20, 60, 70],
+                  'vertical': true,
+                  'segments': <Object?>[],
+                  'blockText': '猫',
+                  'blockOffset': 0,
+                  'blockRect': <int>[10, 20, 60, 70],
+                },
+              ],
+            });
+          });
+
+          testWidgets('识别器报本机模型没下载（非重试）→ 回「请下载模型」文案', (
+            WidgetTester tester,
+          ) async {
+            target.onRecognize = (Uint8List bytes) async =>
+                throw const SystemOcrUnavailableException(
+                  kSystemOcrModelUnavailableReason,
+                );
+            await pumpHost(tester);
+            final Object? reply = await askNative(
+              tester,
+              'recognizeScreenOcrFrame',
+              <String, Object?>{
+                'png': png,
+                'engine': 'localModel',
+                'fallback': false,
+              },
+            );
+            expect(reply, <String, Object?>{
+              'message': t.floating_ball_ocr_model_missing,
+            });
+          });
+
+          testWidgets('BUG-4790：识别中原生按流程编号取消 → 立刻回 cancelled；别的编号的取消不碰它', (
+            WidgetTester tester,
+          ) async {
+            final Completer<void> started = Completer<void>();
+            final Completer<SystemOcrPageResult> slow =
+                Completer<SystemOcrPageResult>();
+            target.onRecognize = (Uint8List bytes) {
+              started.complete();
+              return slow.future;
+            };
+            await pumpHost(tester);
+
+            Future<Object?> send(String method, Object? args) async {
+              final Completer<ByteData?> done = Completer<ByteData?>();
+              await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+                FloatingBallChannel.channel.name,
+                const StandardMethodCodec().encodeMethodCall(
+                  MethodCall(method, args),
+                ),
+                done.complete,
+              );
+              final ByteData? data = await done.future;
+              return data == null
+                  ? null
+                  : const StandardMethodCodec().decodeEnvelope(data);
+            }
+
+            Object? reply;
+            bool replied = false;
+            await tester.runAsync(() async {
+              final Future<Object?> pending =
+                  send('recognizeScreenOcrFrame', <String, Object?>{
+                    'png': png,
+                    'engine': 'localModel',
+                    'fallback': false,
+                    'flow': 7,
+                  }).then((Object? value) {
+                    replied = true;
+                    return value;
+                  });
+              await started.future;
+              // 上一次流程残留的取消：不碰这一次。
+              await send('cancelScreenOcrRecognition', <String, Object?>{
+                'flow': 6,
+              });
+              await Future<void>.delayed(Duration.zero);
+              expect(replied, isFalse);
+              await send('cancelScreenOcrRecognition', <String, Object?>{
+                'flow': 7,
+              });
+              reply = await pending;
+              // 被抛下的识别晚到的结果不再回给原生（也不报错）。
+              slow.complete(
+                const SystemOcrPageResult(
+                  lines: <SystemOcrTextLine>[],
+                  imageWidth: 1,
+                  imageHeight: 1,
+                ),
+              );
+              await Future<void>.delayed(Duration.zero);
+            });
+            expect(reply, <String, Object?>{'cancelled': true});
+            expect(target.recognizeEngines.single, isA<LocalScreenOcr>());
+          });
+        });
+
+        testWidgets('Lens 还没同意上传：先在主窗里问，这次不截屏', (WidgetTester tester) async {
+          await prefs.setScreenOcrEngine(ScreenOcrEngineSetting.googleLens);
+          target.lensConsent = false;
+          await startOcr(tester);
+          expect(target.log, <String>['front', 'askLensConsent']);
+          expect(target.askedLensScenes, <GoogleLensDisclosureScene>[
+            GoogleLensDisclosureScene.desktopScreens,
+          ]);
+          expect(target.lensConsentContextHasNavigator, <bool>[true]);
+          expect(called('startScreenOcrCapture'), isFalse);
+          expect(target.recognizeEngines, isEmpty);
         });
 
         testWidgets('点在字外：关冻结层并收起查词卡；之后的点击不再查词', (WidgetTester tester) async {
@@ -1978,6 +2323,141 @@ void main() {
           );
           expect(target.log, <String>['dismiss']);
           expect(called('stopScreenOcr'), isFalse);
+        });
+
+        group('反馈 6RETmKY1TH：框选截图结束后不把主窗留在前台', () {
+          /// 1×1 透明 PNG：框选页要真解码卡图，[png] 那三个字节解不出来。
+          final Uint8List tinyPng = base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhf'
+            'DwAChwGA60e6kgAAAABJRU5ErkJggg==',
+          );
+
+          /// 开「制卡时框选截图」→ 截屏识字 → 点字 → 在卡上点「+」：委托推出框选页。
+          /// 返回委托的回包 Future（框选页关掉才完成；包一层 record，免得 async 把它压平）。
+          Future<({Future<Map<String, Object?>> reply})> mineWithFramePicker(
+            WidgetTester tester,
+          ) async {
+            await prefs.setScreenOcrCardFrameOnMine(true);
+            mockCapture(tester, <String, Object?>{
+              'png': tinyPng,
+              'screen': <double>[0, 0, 1920, 1080],
+            });
+            target.onRecognize = (Uint8List bytes) async =>
+                const SystemOcrPageResult(
+                  lines: <SystemOcrTextLine>[line],
+                  imageWidth: 1920,
+                  imageHeight: 1080,
+                );
+            await pumpHost(tester);
+            await tapAction(tester, 'screen_ocr');
+            expect(
+              target.presentationCaptures,
+              1,
+              reason: '冻结层抢前台之前就要记下主窗位置与用户前台',
+            );
+            await fromNative(tester, 'screenOcrTap', <String, Object?>{
+              'x': 350.0,
+              'y': 220.0,
+            });
+            final OverlayMiningHandler handler =
+                target.lookups.single.miningHandler!;
+            target.log.clear();
+            final Future<Map<String, Object?>> reply = handler(
+              fields: <String, String>{'expression': '猫'},
+            );
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 500));
+            return (reply: reply);
+          }
+
+          testWidgets('框选页放弃：主窗放回最小化、前台还给原程序、查词卡放回原位', (
+            WidgetTester tester,
+          ) async {
+            target.presentation = const MainWindowPresentation(
+              placement: MainWindowPlacement.minimized,
+              foregroundApp: 0x2468,
+            );
+            final Future<Map<String, Object?>> reply =
+                (await mineWithFramePicker(tester)).reply;
+            expect(called('stopScreenOcr'), isTrue);
+            // 查词卡是收起（留着 WebView 与 route）而不是关掉；主窗这时才拉到前台。
+            expect(target.log, <String>['suspend', 'front']);
+            appModel.navigatorKey.currentState!.pop(false);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 500));
+            final Map<String, Object?> result = await reply;
+            expect(result['cancelled'], isTrue);
+            expect(target.log, <String>[
+              'suspend',
+              'front',
+              'settle:minimized',
+              'restore:${target.suspendedGeneration}:${0x2468}',
+            ]);
+          });
+
+          testWidgets('反馈 uEnwXmBIR0：点字查词带上借主窗的上下文——冻结层之前记的主窗状态、先收冻结层', (
+            WidgetTester tester,
+          ) async {
+            const MainWindowPresentation before = MainWindowPresentation(
+              placement: MainWindowPlacement.minimized,
+              foregroundApp: 99,
+            );
+            target.presentation = before;
+            await prefs.setScreenOcrCardFrameOnMine(false);
+            mockCapture(tester, <String, Object?>{
+              'png': tinyPng,
+              'screen': <double>[0, 0, 1920, 1080],
+            });
+            target.onRecognize = (Uint8List bytes) async =>
+                const SystemOcrPageResult(
+                  lines: <SystemOcrTextLine>[line],
+                  imageWidth: 1920,
+                  imageHeight: 1080,
+                );
+            await pumpHost(tester);
+            await tapAction(tester, 'screen_ocr');
+            await fromNative(tester, 'screenOcrTap', <String, Object?>{
+              'x': 350.0,
+              'y': 220.0,
+            });
+            final OverlayExcursionContext excursion =
+                target.lookups.single.excursion!;
+            expect(excursion.presentation, same(before));
+            expect(called('stopScreenOcr'), isFalse);
+            await tester.runAsync(() async => excursion.prepare!());
+            expect(called('stopScreenOcr'), isTrue, reason: '冻结层盖满屏幕，会挡住主窗');
+          });
+
+          testWidgets('主窗原来收在托盘：框完再藏回托盘', (WidgetTester tester) async {
+            target.presentation = const MainWindowPresentation(
+              placement: MainWindowPlacement.hidden,
+              foregroundApp: 77,
+            );
+            final Future<Map<String, Object?>> reply =
+                (await mineWithFramePicker(tester)).reply;
+            appModel.navigatorKey.currentState!.pop(false);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 500));
+            await reply;
+            expect(target.log.sublist(2), <String>[
+              'settle:hidden',
+              'restore:${target.suspendedGeneration}:77',
+            ]);
+          });
+
+          testWidgets('查词卡收不起来：退回关卡，主窗留在前台说结果（不放回）', (
+            WidgetTester tester,
+          ) async {
+            target.suspendSucceeds = false;
+            final Future<Map<String, Object?>> reply =
+                (await mineWithFramePicker(tester)).reply;
+            expect(target.log, <String>['suspend', 'dismiss', 'front']);
+            appModel.navigatorKey.currentState!.pop(false);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 500));
+            await reply;
+            expect(target.log, <String>['suspend', 'dismiss', 'front']);
+          });
         });
 
         testWidgets('没装对应语言的识别器（默认日语）：冻结层提示去装语言，点任意处退出', (
@@ -2192,11 +2672,15 @@ class _LookupTextCall {
     this.physicalPlacement, {
     this.sentence = '',
     this.miningHandler,
+    this.sentenceAudio,
+    this.excursion,
   });
 
+  final OverlayExcursionContext? excursion;
   final String text;
   final String sentence;
   final OverlayMiningHandler? miningHandler;
+  final Future<CrossAppAudioSnapshot?>? sentenceAudio;
   final Rect? anchorScreenRect;
   final GlobalLookupPhysicalPlacement? physicalPlacement;
 }
@@ -2220,6 +2704,8 @@ class _RecordingActionTarget extends DesktopSystemBallActionTarget {
     Rect? anchorScreenRect,
     GlobalLookupPhysicalPlacement? physicalPlacement,
     OverlayMiningHandler? miningHandler,
+    Future<CrossAppAudioSnapshot?>? sentenceAudio,
+    OverlayExcursionContext? excursion,
   }) async {
     log.add('lookupText');
     lookups.add(
@@ -2229,6 +2715,8 @@ class _RecordingActionTarget extends DesktopSystemBallActionTarget {
         physicalPlacement,
         sentence: sentence,
         miningHandler: miningHandler,
+        sentenceAudio: sentenceAudio,
+        excursion: excursion,
       ),
     );
     return true;
@@ -2245,6 +2733,47 @@ class _RecordingActionTarget extends DesktopSystemBallActionTarget {
   /// 每次截屏识字交给系统 OCR 的语言（按调用顺序）。
   final List<String> recognizeLanguages = <String>[];
 
+  /// 每次截屏识字宿主交来的识别器（按调用顺序）。
+  final List<SystemOcrPlatform?> recognizeEngines = <SystemOcrPlatform?>[];
+
+  /// 本机 OCR 模型是否就绪（截屏识字引擎「跟随全局」解析用）。默认没下载：不碰
+  /// 真实模型目录。
+  bool modelReady = false;
+
+  @override
+  Future<bool> localModelReady(SystemOcrPlatform Function() localModel) async =>
+      modelReady;
+
+  /// 本设备是否已同意把截屏发给 Google Lens。
+  bool lensConsent = true;
+
+  @override
+  Future<bool> hasLensConsent({
+    required GoogleLensDisclosureScene scene,
+  }) async => lensConsent;
+
+  /// 每次弹 Lens 同意框用的场景（文案）。
+  final List<GoogleLensDisclosureScene> askedLensScenes =
+      <GoogleLensDisclosureScene>[];
+
+  /// 每次弹 Lens 同意框时传进来的 context 之上有没有根 Navigator。
+  final List<bool> lensConsentContextHasNavigator = <bool>[];
+
+  @override
+  Future<bool> askLensConsent(
+    BuildContext context, {
+    required GoogleLensDisclosureScene scene,
+  }) async {
+    log.add('askLensConsent');
+    askedLensScenes.add(scene);
+    // 真实实现（showFushiConfirmDialog）要从这个 context 找根 Navigator；宿主自己的
+    // context 在 Navigator 平级、找不到（反馈 zkQylCmcKq）。
+    lensConsentContextHasNavigator.add(
+      Navigator.maybeOf(context, rootNavigator: true) != null,
+    );
+    return false;
+  }
+
   @override
   Future<SystemOcrPageResult> recognize(
     Uint8List png, {
@@ -2253,6 +2782,7 @@ class _RecordingActionTarget extends DesktopSystemBallActionTarget {
   }) async {
     log.add('recognize');
     recognizeLanguages.add(language);
+    recognizeEngines.add(engine);
     return onRecognize(png);
   }
 
@@ -2261,4 +2791,49 @@ class _RecordingActionTarget extends DesktopSystemBallActionTarget {
 
   @override
   Future<void> bringMainWindowToFront() async => log.add('front');
+
+  /// [captureMainWindowPresentation] 回的呈现状态（反馈 6RETmKY1TH）。
+  MainWindowPresentation? presentation = const MainWindowPresentation(
+    placement: MainWindowPlacement.onScreen,
+  );
+
+  /// [captureMainWindowPresentation] 被调了几次（不进 [log]：既有截屏用例按 log 断言）。
+  int presentationCaptures = 0;
+
+  @override
+  Future<MainWindowPresentation?> captureMainWindowPresentation() async {
+    presentationCaptures++;
+    return presentation;
+  }
+
+  @override
+  Future<void> settleMainWindowPresentation(
+    MainWindowPresentation presentation,
+  ) async => log.add('settle:${presentation.placement.name}');
+
+  /// 查词卡收不收得起来。
+  bool suspendSucceeds = true;
+
+  /// [suspendLookup] 发出去的 generation。
+  final int suspendedGeneration = 4242;
+
+  @override
+  Future<LookupCardSuspension?> suspendLookup() async {
+    log.add('suspend');
+    return suspendSucceeds
+        ? LookupCardSuspension(
+            route: GlobalLookupChannel.currentRoute,
+            generation: suspendedGeneration,
+          )
+        : null;
+  }
+
+  @override
+  Future<bool> restoreLookup(
+    LookupCardSuspension suspension, {
+    int? returnForeground,
+  }) async {
+    log.add('restore:${suspension.generation}:$returnForeground');
+    return true;
+  }
 }

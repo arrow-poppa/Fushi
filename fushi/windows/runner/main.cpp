@@ -6,6 +6,8 @@
 #include <mmdeviceapi.h>
 #include <wrl/client.h>
 
+#include <cstdio>
+#include <cwctype>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +17,9 @@
 #include "flutter_window.h"
 #include "hang_watchdog.h"
 #include "single_instance_mutex.h"
+#include "startup_reveal_policy.h"
+#include "tray_icon.h"
+#include "startup_trace.h"
 #include "utils.h"
 #include "window_capture.h"
 
@@ -246,10 +251,85 @@ void EnsureWritableWebView2UserDataFolder() {
                             fallback.c_str());
 }
 
+// 着色器程序磁盘缓存的目录（引擎补丁 engine-program-binary-cache.patch，
+// ci/patches/flutter-engine/<版本>/README.md）。Impeller 每次冷启动都在
+// ContentContext 构造里把全部管线经 ANGLE→d3dcompiler 重编一遍（约 1 秒，主线程
+// 在 NotifyCreated 上干等）；引擎把 ANGLE 链好的程序落盘后，第二次起直接取回。
+// 目录跟 WebView2 userDataFolder 同一套「由 exe 决定、按测试根隔离」的思路：
+// - FUSHI_TEST_ROOT（itest harness / 测速脚本）→ <测试根>\cache\shader-programs，
+//   与 crash_dump.cpp 的测试根分流同一判据，测试进程绝不碰别处；
+// - exe 旁可写 → <exe>.ShaderCache（与默认的 <exe>.WebView2 并排）。安装版与各个
+//   开发构建天然各用各的，开发构建（含编进 FUSHI_TEST_ROOT dart-define 的
+//   Release）只写在自己的构建目录里，不会落进生产数据根 %APPDATA%\Fushi\Fushi；
+// - exe 旁不可写（装进 Program Files）→ %LOCALAPPDATA%\Fushi\ShaderCache\<exe 路径哈希>。
+// 这只是缓存：引擎把内容放进以「本引擎构建」命名的子目录、总量封顶、坏文件 / 写不进
+// 一律退回照常编译。目录算不出来就不开缓存，行为与原版引擎相同。
+std::wstring ResolveProgramBinaryCacheDirectory() {
+  wchar_t test_root[MAX_PATH];
+  const DWORD test_root_len =
+      ::GetEnvironmentVariableW(L"FUSHI_TEST_ROOT", test_root, MAX_PATH);
+  if (test_root_len > 0 && test_root_len < MAX_PATH) {
+    return std::wstring(test_root, test_root_len) + L"\\cache\\shader-programs";
+  }
+  wchar_t exe_path[MAX_PATH];
+  const DWORD len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) {
+    return std::wstring();
+  }
+  const std::wstring exe(exe_path, len);
+  const size_t slash = exe.find_last_of(L'\\');
+  if (slash == std::wstring::npos) {
+    return std::wstring();
+  }
+  const std::wstring beside_exe = exe + L".ShaderCache";
+  const DWORD attrs = ::GetFileAttributesW(beside_exe.c_str());
+  const bool has_dir = attrs != INVALID_FILE_ATTRIBUTES &&
+                       (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  if (DirectoryWritable(has_dir ? beside_exe : exe.substr(0, slash))) {
+    return beside_exe;
+  }
+  wchar_t local_appdata[MAX_PATH];
+  const DWORD n =
+      ::GetEnvironmentVariableW(L"LOCALAPPDATA", local_appdata, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) {
+    return std::wstring();
+  }
+  // 不区分大小写的 exe 路径哈希（FNV-1a 64）：同一安装位置稳定，不同安装互不相扰。
+  unsigned long long hash = 0xcbf29ce484222325ull;
+  for (wchar_t c : exe) {
+    const wchar_t lower = static_cast<wchar_t>(::towlower(c));
+    hash ^= static_cast<unsigned long long>(lower);
+    hash *= 0x100000001b3ull;
+  }
+  wchar_t hex[17];
+  ::swprintf_s(hex, L"%016llx", hash);
+  return std::wstring(local_appdata, n) + L"\\Fushi\\ShaderCache\\" + hex;
+}
+
+// 引擎起来之前把目录交给补丁引擎。原版引擎没有这个导出：GetProcAddress 落空就
+// 什么都不做（照常每次编译）。
+void ConfigureProgramBinaryCache() {
+  using SetProgramBinaryCacheDirectoryFn = bool (*)(const wchar_t *);
+  HMODULE engine = ::GetModuleHandleW(L"flutter_windows.dll");
+  if (engine == nullptr) {
+    return;
+  }
+  const auto set_directory = reinterpret_cast<SetProgramBinaryCacheDirectoryFn>(
+      ::GetProcAddress(engine, "FlutterDesktopSetProgramBinaryCacheDirectory"));
+  if (set_directory == nullptr) {
+    return;
+  }
+  const std::wstring directory = ResolveProgramBinaryCacheDirectory();
+  if (directory.empty() || !set_directory(directory.c_str())) {
+    ::OutputDebugStringW(L"Fushi: program binary cache not configured.\n");
+  }
+}
+
 }  // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+  ::fushi::StartupTraceMark("winmain");
   // PrintWindow can synchronously enter an unresponsive target window. Keep
   // that call in a killable helper process before any Flutter, WebView2, or
   // single-instance initialization so a timeout cannot strand the app's
@@ -301,17 +381,33 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // = 用户双击视频「点了没反应」（TODO-904 修过的正是这个形态）。
   //
   // 窗口已销毁或尚未创建时也必须等待所有权，不能凭窗口不存在放行。
-  // 判据用「主窗口不可见」：本 app 没有托盘，`windowManager.hide()` 全仓只有退出链
-  // 那一个调用点，所以不可见 ⇔ 正在退出。等它释放互斥量再按首实例正常启动——复用
-  // 重启标志那条路已经在用的等待机械，新实例自己就能打开那个视频。
+  // 「主窗不可见」有两种含义，必须分开（startup_reveal_policy.h）：普通启动隐藏建窗、
+  // 等 Dart 首帧才显窗，所以**启动中**的首实例同样不可见。区分靠首实例看门狗在主窗
+  // 第一次可见时挂的 kMainWindowShownProp；主窗被「关闭到托盘」藏着时另挂
+  // kTrayHiddenWindowProp（kInTray，照常转交并显窗，退出链隐藏主窗前会先摘掉它）。
+  // 除此之外显示过又不可见 ⇔ 正在退出（`windowManager.hide()` 全仓只有退出链那一个
+  // 调用点）→ 等它释放互斥量再按首实例
+  // 正常启动，新实例自己就能打开那个视频；从没显示过 ⇔ 启动中 → 直接走下面的转交
+  // （窗口过程已在收 WM_COPYDATA；卡在启动里的首实例由它自己的启动期限显窗），
+  // 不再白等 kPreviousInstanceWaitMs。
   if (another_instance && !test_runner) {
-    const HWND exiting = ::FindWindowW(nullptr, L"Fushi");
-    if (exiting != nullptr && !::IsWindowVisible(exiting)) {
-      // 窗口存在但不可见 ⇔ 正在退出：等它释放所有权即可按首实例启动。
+    const HWND existing_window = ::FindWindowW(nullptr, L"Fushi");
+    const ::fushi::ExistingInstanceState existing_state =
+        ::fushi::ClassifyExistingInstance(
+            existing_window != nullptr,
+            existing_window != nullptr && ::IsWindowVisible(existing_window),
+            existing_window != nullptr &&
+                ::GetPropW(existing_window, ::fushi::kMainWindowShownProp) !=
+                    nullptr,
+            existing_window != nullptr &&
+                ::GetPropW(existing_window, ::fushi::kTrayHiddenWindowProp) !=
+                    nullptr);
+    if (existing_state == ::fushi::ExistingInstanceState::kExiting) {
+      // 显示过、现在不可见 ⇔ 正在退出：等它释放所有权即可按首实例启动。
       if (single_instance_mutex.Wait(kPreviousInstanceWaitMs)) {
         another_instance = false;
       }
-    } else if (exiting == nullptr) {
+    } else if (existing_state == ::fushi::ExistingInstanceState::kNoWindow) {
       // 窗口还没出现，两种可能分不开：①首实例正在启动（它这辈子都不会释放互斥量，
       // 裸 Wait(kPreviousInstanceWaitMs) 必然跑满上界——资源管理器多选两个视频「用 Fushi
       // 打开」就是这个形状，第二个进程白卡满上界才转交）；②上一个进程已经走干净、只剩别人手里
@@ -342,6 +438,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       if (!file_arg.empty()) {
         ::fushi::SendExternalVideoPath(existing, file_arg);
       }
+      // 主窗口被「关闭到托盘」藏着：再次启动 = 用户要把它找回来。
+      if (::GetPropW(existing, ::fushi::kTrayHiddenWindowProp) != nullptr) {
+        ::ShowWindow(existing, SW_SHOW);
+      }
       if (::IsIconic(existing)) {
         ::ShowWindow(existing, SW_RESTORE);
       }
@@ -360,7 +460,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   // BUG-1483：必须在 Flutter engine（进而 WebView2 环境）创建之前决定用户数据
   // 目录，见函数注释。
+  ::fushi::StartupTraceMark("single-instance");
   EnsureWritableWebView2UserDataFolder();
+  ::fushi::StartupTraceMark("webview2-folder");
+
+  // 同理必须在引擎（进而 ANGLE 显示）创建之前：第一个管线链接就要走缓存。
+  ConfigureProgramBinaryCache();
 
   // BUG-209 / TODO-398：在 Flutter engine / COM 初始化之前安装进程级 minidump
   // 写出（写进 %LOCALAPPDATA%\Fushi\crashdumps\，链回引擎既有 filter），让
@@ -383,6 +488,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     test_audio_mute = std::make_unique<TestRunnerAudioMute>();
   }
 
+  ::fushi::StartupTraceMark("crash-handler+com");
   flutter::DartProject project(L"data");
   // 全线 Impeller，不留 Skia 回退（docs/specs/2026-10-23-music-module-design.md
   // D13）。显式钉住而不是依赖引擎默认：环境变量 FLUTTER_ENGINE_SWITCHES 的
@@ -390,6 +496,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // ci/patches/flutter-engine/<版本>/engine-impeller-hdr.patch 接上；没有它的
   // 引擎产物会让 HDR 视频静默退回 SDR（守卫 compositor_hdr_engine_guard_test）。
   project.set_impeller_switch(flutter::ImpellerSwitch::Enabled);
+  // Flutter GPU（package:flutter_gpu）：全屏歌词「镜台」的真 3D 渲染器。只是放开 Dart 侧
+  // 拿 GpuContext，不改 Impeller 后端；拿不到时样式自己退回 Canvas 实现
+  // （lib/src/media/music/lyrics/visualizer/modes/diorama/diorama_gpu.dart）。
+  project.set_enable_flutter_gpu(true);
 
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
@@ -406,6 +516,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
+  ::fushi::StartupTraceMark("window-ready");
 
   // BUG-2588：主线程停泵看门狗——卡死（非崩溃）时从旁路线程抓一份全线程栈
   // minidump 到 crashdumps 目录，让「查词后整机卡死、只能强杀」的报告有可分析

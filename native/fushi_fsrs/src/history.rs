@@ -14,10 +14,14 @@
 //! - 同一份历史里同 ID 的日志只留最后一条（Dart `Map` 去重语义）；
 //! - 同一事件的多份副本只算一份（[EventKey]，BUG-4218）：同卡、同 kind、同 HLC（physical, counter, writerId）、
 //!   同发生时刻 / 来源 / 评分 / Anki revlog 时刻的日志是同一次真实事件换了 ID 的副本（profile 合并在 BUG-4217
-//!   修好前会把一次复习写成两个 ID，事件只追加、永远删不掉）。组里 ID 最小（UTF-16 序）的一条是代表，其余标
+//!   修好前会把一次复习写成两个 ID，事件只追加、永远删不掉）。组里原始 ID 最小（UTF-16 序）的一条是代表，其余标
 //!   [STATUS_DUPLICATE]、不算有效；组里任何一份被撤销，整组（每一份）算撤销。undo 与不认识的 kind 不成组。依据：HLC 每次写日志都由写入者时钟
 //!   tick 出来，同写入者内唯一；Anki 导入的 HLC 由 revlog id / 锚点时刻派生；合并 / 跨 profile 导入原样保留 HLC；
 //!   恢复备份的重放副本取新 HLC，不与原日志成组；
+//!   **Anki 来源的日志不比卡**（BUG-4254）：同一次 Anki 复习的导入日志 ID 由本机卡 ID 派生（`SrsIds.importedRevlogs`），
+//!   来源笔记换过模板 / 笔记类型（Lapis 迁到 Fushi 卡片、删光重导时按来源类型恢复）后再导入，同一条 revlog 会落成
+//!   血统里另一张卡上的另一条日志。HLC 与发生时刻都由 revlog id 派生、写入者固定，所以在一份历史（一张逻辑卡的
+//!   血统）里，HLC / 时刻 / 评分 / 种类都相同的 Anki 日志就是同一次复习，按卡区分只会让它算两遍；
 //! - 排序键见 ordering.rs（与字段寄存器共用一份）：(钳位后的物理时间, 计数器, writerId, eventId)，
 //!   字符串按 UTF-16 码元比较；
 //! - 撤销：undo 日志的 revokes 目标不算有效；不级联；
@@ -28,6 +32,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 pub use crate::ordering::{CLOCK_TOLERANCE_MS, cmp_utf16};
 use crate::ordering::{SortKey, is_clamped};
@@ -52,7 +57,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn parse(wire: &str) -> Self {
+    pub(crate) fn parse(wire: &str) -> Self {
         match wire {
             "review" => Kind::Review,
             "manual" => Kind::Manual,
@@ -85,10 +90,39 @@ pub enum Origin {
     Other,
 }
 
+impl Origin {
+    /// 线格式 / 列里的 `origin` 原文：缺省 = fushi（Dart `SrsReviewLog.fromJson` 同缺省）。
+    pub fn of_wire(origin: Option<&str>) -> Origin {
+        match origin {
+            None | Some("fushi") => Origin::Fushi,
+            Some("anki") => Origin::Anki,
+            Some(_) => Origin::Other,
+        }
+    }
+}
+
+/// 单次作答计入学习用时的上限（毫秒，与 Anki「最长作答秒数」默认 60 秒同口径；Dart `kSrsMaxAnswerDurationMs` 同值）。
+/// 日志里存**真实**用时（2026-11-26 起；之前的版本在记日志时就封到这个值），封顶只在把用时拿去聚合 / 当输入的地方做
+/// （[counted_answer_ms]），走神、切出去之类的长停顿不把统计撑爆，用户看到的数与以前一样。
+pub const MAX_COUNTED_ANSWER_MS: i64 = 60_000;
+
+/// 一条日志计入学习用时（复习统计投影、今天的「按分钟」每日上限、RWKV 输入行）的作答用时：负数按 0；不是 Anki 来源的
+/// （Fushi 自己记的）封到 [MAX_COUNTED_ANSWER_MS]。Anki 导入的照 Anki 记的值算——它已按那份集合的 `maxTaken` 封过，
+/// 以前也是原值进统计，这里不改它。
+pub fn counted_answer_ms(origin: Origin, dur: i64) -> i64 {
+    match origin {
+        Origin::Anki => dur.max(0),
+        Origin::Fushi | Origin::Other => dur.clamp(0, MAX_COUNTED_ANSWER_MS),
+    }
+}
+
 /// 选取规则需要的一条日志（两条入口各自解出这一形状）。
 #[derive(Debug, Clone)]
 pub struct Log<'a> {
     pub id: Cow<'a, str>,
+    /// Immutable ID recorded on the event before alias resolution. The canonical
+    /// ID is used for references and undo, while ordering keeps this original key.
+    pub(crate) order_id: Option<Cow<'a, str>>,
     /// 日志所属的卡（一份历史可以是血统里几张卡的日志之和；同一事件只在同一张卡上成组）。
     pub card: Cow<'a, str>,
     pub writer: Cow<'a, str>,
@@ -117,7 +151,12 @@ impl Log<'_> {
             return None;
         }
         Some(EventKey {
-            card: &self.card,
+            // Anki 来源：同一条 revlog 落在血统里不同的卡上也是同一事件（见文件头）。
+            card: if self.origin == Origin::Anki {
+                None
+            } else {
+                Some(&self.card)
+            },
             kind: self.kind,
             physical: self.physical,
             counter: self.counter,
@@ -130,12 +169,16 @@ impl Log<'_> {
         })
     }
 
+    fn ordering_id(&self) -> &str {
+        self.order_id.as_deref().unwrap_or(&self.id)
+    }
+
     fn sort_key(&self) -> SortKey<'_> {
         SortKey::new(
             self.physical,
             self.counter,
             &self.writer,
-            &self.id,
+            self.ordering_id(),
             self.server_time,
         )
     }
@@ -146,7 +189,8 @@ impl Log<'_> {
 /// 导入都原样保留；其余字段是副本照抄的内容，只用来再收紧（两条不同事件撞同一 HLC 时不被误并）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct EventKey<'a> {
-    card: &'a str,
+    /// 日志所属的卡；Anki 来源的日志为 None（同一条 revlog 换卡导入的副本也成组，见文件头）。
+    card: Option<&'a str>,
     kind: Kind,
     physical: i64,
     counter: i64,
@@ -252,7 +296,8 @@ pub fn select(logs: &[Log<'_>]) -> Selection {
         if is_revoked(l) {
             group_revoked[r] = true;
         }
-        if r != k && cmp_utf16(&l.id, &logs[kept[best[r]]].id) == Ordering::Less {
+        if r != k && cmp_utf16(l.ordering_id(), logs[kept[best[r]]].ordering_id()) == Ordering::Less
+        {
             best[r] = k;
         }
     }
@@ -313,6 +358,34 @@ pub fn select(logs: &[Log<'_>]) -> Selection {
         last_effective,
         scheduler_from,
     }
+}
+
+/// 被撤销的事件里还没被任何 undo 直接点名的那几份副本（输入下标，按排序键升序）。
+///
+/// 新规则（[select]）下组里任何一份被撤销整组就算撤销，这几份已经不算有效；但只按 ID 认撤销的旧版本客户端（BUG-4218
+/// 之前）仍把它们当有效复习——用户在旧客户端上撤销一份、另一份还在，表现为「撤销没生效」。给每一份补一条点名它的
+/// undo（srs.db v27，store/sync2/mod.rs `revoke_copies_of_revoked_events`）之后，新旧规则选出的有效集合相同。只取
+/// 「整组已撤销」的组：补的 undo 在新规则下不改变任何选取结果，在旧规则下只撤销本来就该撤销的副本。
+pub fn unnamed_revoked_copies(logs: &[Log<'_>]) -> Vec<usize> {
+    let sel = select(logs);
+    let named: Vec<&str> = sel
+        .order
+        .iter()
+        .filter_map(|&i| {
+            let l = &logs[i];
+            if l.kind == Kind::Undo {
+                l.revokes.as_deref()
+            } else {
+                None
+            }
+        })
+        .collect();
+    sel.order
+        .iter()
+        .zip(&sel.status)
+        .filter(|&(&i, &s)| s & STATUS_REVOKED != 0 && !named.iter().any(|r| *r == logs[i].id))
+        .map(|(&i, _)| i)
+        .collect()
 }
 
 /// [kept]（输入下标）里每条日志所在事件组的根：组里第一个成员在 [kept] 里的位置；不成组的日志是自己。
@@ -492,17 +565,13 @@ pub type Parsed<'a> = (Log<'a>, Option<Outcome>, Extra<'a>);
 
 /// 一条落库日志解成 [Parsed]（与 [state_from_json] 同一套坏数据判据）。
 pub fn parse_full(json: &str, server_time: Option<i64>) -> Result<Parsed<'_>, String> {
-    parse_stored(json, server_time, None)
+    parse_stored((json, server_time, None, None))
 }
 
 /// [parse_full]，日志可以是瘦存 + 列（[StoredLog]，store/slim.rs `log_row`）：读 `jslim` 与列的读者不经生成列
 /// `json`（逐行拼回原文）。
-pub fn parse_stored<'a>(
-    stored: &'a str,
-    server_time: Option<i64>,
-    cols: Option<&'a LogCols>,
-) -> Result<Parsed<'a>, String> {
-    let (log, res, extra) = parse_wire(stored, server_time, cols)?;
+pub fn parse_stored(stored: StoredLog<'_>) -> Result<Parsed<'_>, String> {
+    let (log, res, extra) = parse_wire(stored)?;
     Ok((log, res.as_ref().map(Outcome::of), extra))
 }
 
@@ -531,14 +600,12 @@ pub struct LogCols {
     pub dur: i64,
 }
 
-/// (落库 JSON 或瘦存 `jslim`, 服务器时刻, 瘦存时同一行的列)。
-pub type StoredLog<'a> = (&'a str, Option<i64>, Option<&'a LogCols>);
+/// (落库 JSON 或瘦存 `jslim`, 服务器时刻, 瘦存时同一行的列, 别名归一前的排序 ID)。
+pub type StoredLog<'a> = (&'a str, Option<i64>, Option<&'a LogCols>, Option<&'a str>);
 
 /// 一条落库日志解成 [Log]，连同解好的结果（与 Dart 一样每条都解：哪条的结果是坏数据都判错）。
 fn parse_wire<'a>(
-    stored: &'a str,
-    server_time: Option<i64>,
-    cols: Option<&'a LogCols>,
+    (stored, server_time, cols, order_id): StoredLog<'a>,
 ) -> Result<(Log<'a>, Option<WireResult<'a>>, Extra<'a>), String> {
     // 瘦存 `~<原文没有的键>{…}`：去掉的键从列补，记为原文没有的不补（与 slim::expand 拼回的原文同义）。
     let (json, absent, cols) = match (stored.strip_prefix('~'), cols) {
@@ -599,11 +666,7 @@ fn parse_wire<'a>(
         Some(r) if r.get().starts_with('{') => Some(parse_result(r)?),
         _ => None,
     };
-    let origin = match w.origin.as_deref() {
-        None | Some("fushi") => Origin::Fushi,
-        Some("anki") => Origin::Anki,
-        Some(_) => Origin::Other,
-    };
+    let origin = Origin::of_wire(w.origin.as_deref());
     // reviewType 缺省 manual（不是评分类）。
     let rtype = RType::parse(w.rtype.as_deref());
     let rating_type = rtype.is_rating();
@@ -619,6 +682,7 @@ fn parse_wire<'a>(
     Ok((
         Log {
             id,
+            order_id: order_id.map(Cow::Borrowed),
             card,
             writer,
             physical,
@@ -712,7 +776,7 @@ pub fn state_from_json(jsons: &[&str], server_times: &[Option<i64>]) -> Result<S
     let stored: Vec<StoredLog<'_>> = jsons
         .iter()
         .zip(server_times)
-        .map(|(j, s)| (*j, *s, None))
+        .map(|(j, s)| (*j, *s, None, None))
         .collect();
     state_from_stored(&stored)
 }
@@ -724,25 +788,45 @@ pub fn state_from_stored(stored: &[StoredLog<'_>]) -> Result<State, String> {
     state_of(sel, logs, results)
 }
 
-/// 「成熟」的间隔下限（Dart `kSrsMatureIntervalDays`）。
+/// 「成熟」的间隔下限（统计页的「成熟」口径，stats.rs 同用）。
 pub const MATURE_INTERVAL_DAYS: i64 = 21;
 
-/// 有效复习投影的一行（`srs_stat_reviews`；Dart `SrsStatProjection`）。与日界无关：日序号、小时、
+/// 有效复习投影的一行（`srs_stat_reviews`；统计聚合在 store/stats.rs）。与日界无关：日序号、小时、
 /// 提前复习由读方按自己的日界从 [occurred_at] / [utc_off] / [prev_due_day] 算。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatRow {
     pub log_id: String,
+    pub(crate) order_id: Option<String>,
     pub occurred_at: i64,
     pub utc_off: i64,
     /// 1..4；None = 不是统计复习，只是成熟状态变化（[maturity_delta] ≠ 0）。
     pub rating: Option<i64>,
     /// `SrsStatReviewKind` 下标：0 新卡 / 1 学习 / 2 年轻 / 3 成熟 / 4 重学 / 5 筛选。
     pub kind: i64,
+    /// 计入学习用时的作答用时（[counted_answer_ms]：Fushi 记的封顶 60 秒；日志里存的是真实用时）。
     pub dur: i64,
     /// 按到期日排的复习卡复习：上一条有效结果的到期日（> 当天 = 提前复习）；其余 None。
     pub prev_due_day: Option<i64>,
     /// +1 = 这条之后变成熟，−1 = 掉出成熟，0 = 不变。
     pub maturity_delta: i64,
+    /// Anki 导入日志的事件身份（不是 Anki 来源 / 没有 revlog id 时 None）：不在同一份历史里的两张卡（没有血统链接，
+    /// 例如删光重导后按来源类型恢复的笔记：旧卡隐藏、新卡可见）各自投影时，统计按它判同一次复习（BUG-4254，
+    /// store/caches.rs `refresh_stats`）。不落库。
+    pub anki_event: Option<AnkiEvent>,
+}
+
+/// 一条 Anki 导入日志的事件身份（[StatRow::anki_event]）：同一条 revlog 不论导入到哪张卡，这些字段都相同
+/// （HLC / 发生时刻由 revlog id 派生；评分、复习类型、用时照抄 revlog）。用时一起比，是为了把两个不同 Anki 集合
+/// 恰好在同一毫秒有一次同评分复习的情况分开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnkiEvent {
+    pub anki_id: i64,
+    pub physical: i64,
+    pub counter: i64,
+    pub kind: i64,
+    pub rating_type: bool,
+    pub rating: Option<i64>,
+    pub dur: i64,
 }
 
 /// 一份归属组（归属卡 + 归它的前身卡，日志合在一起）的有效复习投影：每条有效日志在分类 / 成熟变化
@@ -754,7 +838,7 @@ pub fn stats_from_json(
     let stored: Vec<StoredLog<'_>> = jsons
         .iter()
         .zip(server_times)
-        .map(|(j, s)| (*j, *s, None))
+        .map(|(j, s)| (*j, *s, None, None))
         .collect();
     stats_from_stored(&stored)
 }
@@ -766,14 +850,96 @@ pub fn stats_from_stored(stored: &[StoredLog<'_>]) -> Result<Vec<StatRow>, Strin
     Ok(stat_rows(&sel, &logs, &results, &extras))
 }
 
+/// 一条日志在一份归属组的选取与投影里的去向（诊断用：迁移报告的 `statsTrace`，store/gen4/dryrun.rs）。只有 ID、
+/// 时刻与规则字段，不含内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFate {
+    pub id: String,
+    pub card: String,
+    pub writer: String,
+    pub physical: i64,
+    pub counter: i64,
+    pub kind: Kind,
+    pub origin: Origin,
+    pub rating_type: bool,
+    pub rating: Option<i64>,
+    pub anki_id: Option<i64>,
+    pub occurred_at: i64,
+    pub revokes: Option<String>,
+    pub has_result: bool,
+    /// 选取的 `STATUS_*` 位；None = 同 ID 有更晚的一条，这条在选取前就被去掉了。
+    pub status: Option<u8>,
+    /// 投影出了统计行（[stats_from_stored] 的输出里有它）。
+    pub produced: bool,
+    /// 投影出的统计行的 Anki 事件身份（[StatRow::anki_event]）。
+    pub anki_event: Option<AnkiEvent>,
+}
+
+/// [stats_from_stored] 同一份输入，逐条给出 [LogFate]（输入顺序）。
+pub fn log_fates(stored: &[StoredLog<'_>]) -> Result<Vec<LogFate>, String> {
+    let (logs, results, extras) = parse_all(stored)?;
+    let sel = select(&logs);
+    let rows = stat_rows(&sel, &logs, &results, &extras);
+    let mut status: Vec<Option<u8>> = vec![None; logs.len()];
+    for (k, &i) in sel.order.iter().enumerate() {
+        status[i] = Some(sel.status[k]);
+    }
+    let produced: HashMap<&str, Option<AnkiEvent>> = rows
+        .iter()
+        .map(|r| (r.log_id.as_str(), r.anki_event))
+        .collect();
+    Ok(logs
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            // 同 ID 的几条里只有留下的那条（有 status 的）算投影了。
+            let row = status[i].and_then(|_| produced.get(l.id.as_ref()));
+            LogFate {
+                id: l.id.clone().into_owned(),
+                card: l.card.clone().into_owned(),
+                writer: l.writer.clone().into_owned(),
+                physical: l.physical,
+                counter: l.counter,
+                kind: l.kind,
+                origin: l.origin,
+                rating_type: l.rating_type,
+                rating: l.rating,
+                anki_id: l.anki_id,
+                occurred_at: l.occurred_at,
+                revokes: l.revokes.as_deref().map(str::to_owned),
+                has_result: l.has_result,
+                status: status[i],
+                produced: row.is_some(),
+                anki_event: row.copied().flatten(),
+            }
+        })
+        .collect())
+}
+
+/// `STATUS_*` 位的名字（诊断用）。
+pub fn status_names(status: u8) -> Vec<&'static str> {
+    [
+        (STATUS_EFFECTIVE, "effective"),
+        (STATUS_REVOKED, "revoked"),
+        (STATUS_EQUIVALENT_IMPORT, "equivalentImport"),
+        (STATUS_REVOKER, "revoker"),
+        (STATUS_CLAMPED, "clamped"),
+        (STATUS_DUPLICATE, "duplicate"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| status & bit != 0)
+    .map(|(_, name)| name)
+    .collect()
+}
+
 type ParsedAll<'a> = (Vec<Log<'a>>, Vec<Option<WireResult<'a>>>, Vec<Extra<'a>>);
 
 fn parse_all<'a>(stored: &[StoredLog<'a>]) -> Result<ParsedAll<'a>, String> {
     let mut logs = Vec::with_capacity(stored.len());
     let mut results = Vec::with_capacity(stored.len());
     let mut extras = Vec::with_capacity(stored.len());
-    for (j, s, c) in stored {
-        let (log, res, extra) = parse_wire(j, *s, *c)?;
+    for &row in stored {
+        let (log, res, extra) = parse_wire(row)?;
         logs.push(log);
         results.push(res);
         extras.push(extra);
@@ -823,11 +989,12 @@ fn stat_rows(
         if kind.is_some() || delta != 0 {
             out.push(StatRow {
                 log_id: log.id.clone().into_owned(),
+                order_id: log.order_id.as_deref().map(str::to_owned),
                 occurred_at: log.occurred_at,
                 utc_off: extra.utc_off,
                 rating: kind.and(log.rating),
                 kind: kind.unwrap_or(0),
-                dur: extra.dur.max(0),
+                dur: counted_answer_ms(log.origin, extra.dur),
                 // 按回忆率排的复习（日志 alg = rwkv）不看到期日，无所谓「提前」。
                 prev_due_day: if kind.is_some()
                     && !extra.alg_rwkv
@@ -839,6 +1006,18 @@ fn stat_rows(
                     None
                 },
                 maturity_delta: delta,
+                anki_event: match (log.origin, log.anki_id) {
+                    (Origin::Anki, Some(anki_id)) => Some(AnkiEvent {
+                        anki_id,
+                        physical: log.physical,
+                        counter: log.counter,
+                        kind: log.kind as i64,
+                        rating_type: log.rating_type,
+                        rating: log.rating,
+                        dur: extra.dur,
+                    }),
+                    _ => None,
+                },
             });
         }
         if let Some(r) = res {
@@ -1009,11 +1188,12 @@ pub fn encode_states(states: &[State]) -> Vec<u8> {
 /// 2 其它）、`1<<5` 评分类 reviewType、`1<<6` 有结果、`1<<7` 有 revokes。
 pub const COLUMN_WORDS: usize = 7;
 
-/// 列模式每条日志带几个串（[select_columns]：id、writerId、revokes、cardId）。
-pub const COLUMN_STRINGS: usize = 4;
+/// 列模式每条日志带几个串（[select_columns]：id、writerId、revokes、cardId、排序 ID）。
+pub const COLUMN_STRINGS: usize = 5;
 
-/// 列模式批量：第 i 条日志的四个串 = `text[offs[4i]..offs[4i+1]]`（id）、`[4i+1..4i+2]`（writerId）、
-/// `[4i+2..4i+3]`（revokes，无则空串且 bits 不带 `1<<7`）、`[4i+3..4i+4]`（cardId）。
+/// 列模式批量：第 i 条日志的五个串 = `text[offs[5i]..offs[5i+1]]`（id）、`[5i+1..5i+2]`（writerId）、
+/// `[5i+2..5i+3]`（revokes，无则空串且 bits 不带 `1<<7`）、`[5i+3..5i+4]`（cardId）、`[5i+4..5i+5]`（别名归一前的
+/// 排序 ID [Log::order_id]，与 id 相同时为空串；BUG-5476：新代 `read logs` 的 `oid` 列，Dart 侧选取与内核同序）。
 ///
 /// 输出布局（小端）：`[u32 组边界 × (n_groups + 1)][u32 输入下标 × 去重后总数][i32 lastEffective × n_groups]
 /// [i32 schedulerFrom × n_groups][u8 STATUS_* × 去重后总数]`；下标都是全局输入下标，-1 = 无。
@@ -1045,7 +1225,9 @@ pub fn select_columns(
     for i in 0..n_logs {
         let c = &ints[i * COLUMN_WORDS..(i + 1) * COLUMN_WORDS];
         let bits = c[6];
+        let order_id = slice(COLUMN_STRINGS * i + 4)?;
         logs.push(Log {
+            order_id: (!order_id.is_empty()).then_some(Cow::Borrowed(order_id)),
             id: Cow::Borrowed(slice(COLUMN_STRINGS * i)?),
             card: Cow::Borrowed(slice(COLUMN_STRINGS * i + 3)?),
             writer: Cow::Borrowed(slice(COLUMN_STRINGS * i + 1)?),
@@ -1119,7 +1301,7 @@ pub fn import_equivalent_any(text: &[u8], offs: &[u32], groups: &[u32]) -> Resul
         if a > b || b > text.len() || !text.is_char_boundary(a) || !text.is_char_boundary(b) {
             return Err("bad import batch offsets".to_owned());
         }
-        logs.push(parse_wire(&text[a..b], None, None)?.0);
+        logs.push(parse_wire((&text[a..b], None, None, None))?.0);
     }
     let mut out = Vec::with_capacity(groups.len() - 1);
     for g in groups.windows(2) {
@@ -1337,6 +1519,79 @@ mod tests {
     }
 
     #[test]
+    fn counted_answer_ms_caps_native_durations_only() {
+        assert_eq!(
+            counted_answer_ms(Origin::Fushi, 600_000),
+            MAX_COUNTED_ANSWER_MS
+        );
+        assert_eq!(counted_answer_ms(Origin::Fushi, 59_000), 59_000);
+        assert_eq!(counted_answer_ms(Origin::Fushi, -5), 0);
+        assert_eq!(
+            counted_answer_ms(Origin::Other, 600_000),
+            MAX_COUNTED_ANSWER_MS
+        );
+        assert_eq!(counted_answer_ms(Origin::Anki, 90_000), 90_000);
+        assert_eq!(counted_answer_ms(Origin::Anki, -1), 0);
+    }
+
+    #[test]
+    fn stat_rows_cap_native_durations_but_keep_anki_ones() {
+        // 日志存真实用时（2026-11-26 起）：统计投影里 Fushi 记的单次封顶 60 秒，与以前记录时就封顶的数一样；Anki 导入的
+        // 照 Anki 记的值（以前也是原值进统计）。Anki 事件身份里的用时保持原值（判同一次复习用）。
+        let native = r#"{"id":"n","p":"p","card":"c","kind":"review","hlc":"10:0:A","at":10,"origin":"fushi","rtype":"review","rating":3,"dur":600000,"res":{"queue":"review","dueDay":3}}"#;
+        let anki = r#"{"id":"a","p":"p","card":"c","kind":"review","hlc":"900000:0:anki","at":900000,"origin":"anki","ankiId":900000,"rtype":"review","rating":3,"dur":90000,"res":{"queue":"review","dueDay":5}}"#;
+        let rows = stats_from_json(&[native, anki], &[None, None]).unwrap();
+        let dur_of = |id: &str| rows.iter().find(|r| r.log_id == id).unwrap().dur;
+        assert_eq!(dur_of("n"), MAX_COUNTED_ANSWER_MS);
+        assert_eq!(dur_of("a"), 90_000);
+        let ev = rows
+            .iter()
+            .find(|r| r.log_id == "a")
+            .unwrap()
+            .anki_event
+            .unwrap();
+        assert_eq!(ev.dur, 90_000);
+        // 日志本身（选取 / 线格式）仍是原值。
+        let (log, _, extra) = parse_full(native, None).unwrap();
+        assert_eq!(log.origin, Origin::Fushi);
+        assert_eq!(extra.dur, 600_000);
+    }
+
+    /// 卡 [card] 上一条 Anki 导入的评分复习（HLC / 时刻都由 revlog id [rid] 派生，与导入器同形）。
+    fn anki_on(card: &str, id: &str, rid: i64, rating: i64, due: i64) -> String {
+        format!(
+            r#"{{"id":"{id}","p":"p","card":"{card}","kind":"review","hlc":"{rid}:0:anki","at":{rid},"origin":"anki","ankiId":{rid},"rtype":"review","rating":{rating},"res":{{"queue":"review","dueDay":{due}}}}}"#
+        )
+    }
+
+    #[test]
+    fn anki_revlog_imported_onto_two_cards_of_one_lineage_counts_once() {
+        // BUG-4254：Lapis 迁到 Fushi 卡片（新卡继承旧卡历史）后再从 Anki 迁一次，同一条 revlog 落在新卡上又写一份
+        // （日志 ID 由卡派生，不同）。血统里两份是同一次复习：只算一份，状态 / 统计 / 重放都只推进一次。
+        let on_old = anki_on("lapis", "b-old", 1000, 3, 5);
+        let on_new = anki_on("fushi", "a-new", 1000, 3, 5);
+        let later = anki_on("lapis", "c-later", 2000, 3, 9);
+        let jsons = [on_old.as_str(), on_new.as_str(), later.as_str()];
+        assert_eq!(effective_ids(&jsons), ["a-new", "c-later"]);
+        assert_eq!(status_of(&jsons, "b-old"), Some(STATUS_DUPLICATE));
+        let rows = stats_from_json(&jsons, &[None, None, None]).unwrap();
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn anki_logs_with_other_rating_or_revlog_or_native_origin_are_not_grouped_across_cards() {
+        // 不同 revlog / 评分不同的 Anki 日志照旧各算各的；原生（fushi）日志仍按卡区分（前身卡上同 HLC 的原生日志不是副本）。
+        let a = anki_on("lapis", "a", 1000, 3, 5);
+        let other_rid = anki_on("fushi", "b", 1001, 3, 5);
+        let other_rating = anki_on("fushi", "c", 1000, 2, 5);
+        assert_eq!(effective_ids(&[&a, &other_rid]), ["a", "b"]);
+        assert_eq!(effective_ids(&[&a, &other_rating]), ["a", "c"]);
+        let mine = review("b", "10:0:A", 10, 10);
+        let pred = review_on("pred", "a", "10:0:A", 10, 20, "");
+        assert_eq!(effective_ids(&[&mine, &pred]), ["a", "b"]);
+    }
+
+    #[test]
     fn undo_logs_are_never_grouped() {
         // 两条 undo 撞同一 HLC（不会发生，但 undo 的效果只看 revokes）：各撤各的。
         let l1 = review("l1", "10:0:A", 10, 10);
@@ -1387,25 +1642,30 @@ mod tests {
         assert_eq!(s.last_log_id.as_deref(), Some("l38"));
     }
 
-    #[test]
-    fn column_mode_reads_card_and_groups_copies() {
-        // 列模式（Dart SrsCardHistory）：每条日志四个串 id / writerId / revokes / cardId。
-        let rows: [(&str, &str, i64, &str); 3] = [
-            ("b-orig", "c", 10, ""),
-            ("a-copy", "c", 10, ""),
-            ("p1", "pred", 10, ""),
-        ];
+    /// 列模式输入：(id, cardId, physical, revokes, 排序 ID)。每条日志五个串 id / writerId / revokes / cardId / 排序 ID。
+    fn column_input(rows: &[(&str, &str, i64, &str, &str)]) -> (Vec<i64>, String, Vec<u32>) {
         let mut ints: Vec<i64> = Vec::new();
         let mut text = String::new();
         let mut offs: Vec<u32> = vec![0];
-        for (id, card, phys, revokes) in rows {
+        for &(id, card, phys, revokes, order_id) in rows {
             // kind review(0) | 评分类 1<<5 | 有结果 1<<6。
             ints.extend_from_slice(&[phys, 0, NONE_I64, phys, NONE_I64, 3, (1 << 5) | (1 << 6)]);
-            for part in [id, "A", revokes, card] {
+            for part in [id, "A", revokes, card, order_id] {
                 text.push_str(part);
                 offs.push(text.len() as u32);
             }
         }
+        (ints, text, offs)
+    }
+
+    #[test]
+    fn column_mode_reads_card_and_groups_copies() {
+        // 列模式（Dart SrsCardHistory）。
+        let (ints, text, offs) = column_input(&[
+            ("b-orig", "c", 10, "", ""),
+            ("a-copy", "c", 10, "", ""),
+            ("p1", "pred", 10, "", ""),
+        ]);
         let out = select_columns(&ints, text.as_bytes(), &offs, &[0, 3]).unwrap();
         let u32_at = |k: usize| u32::from_le_bytes(out[k * 4..k * 4 + 4].try_into().unwrap());
         // [bounds × 2][order × 3][last][sched][status × 3]：排序 a-copy < b-orig < p1（同 HLC 按 ID）；
@@ -1418,7 +1678,34 @@ mod tests {
             &out[out.len() - 3..],
             [STATUS_EFFECTIVE, STATUS_DUPLICATE, STATUS_EFFECTIVE]
         );
-        // 旧布局（三个串）判坏。
-        assert!(select_columns(&ints, text.as_bytes(), &offs[..10], &[0, 3]).is_err());
+        // 旧布局（四个串）判坏。
+        assert!(select_columns(&ints, text.as_bytes(), &offs[..13], &[0, 3]).is_err());
+    }
+
+    /// BUG-5476：新代 `read logs` 交回的是规范 ID，排序 ID 是别名归一前的原值。列模式按排序 ID 排序、选副本，
+    /// 与内核重放（[Log::order_id]）同一结果；规范 ID 的先后与原值相反时也不换代表。
+    #[test]
+    fn column_mode_orders_and_picks_copies_by_the_original_id() {
+        // 规范 ID a-canon < b-canon，原值 z-raw > m-raw：代表应是 b-canon（原值 m-raw 最小）。
+        let (ints, text, offs) = column_input(&[
+            ("a-canon", "c", 10, "", "z-raw"),
+            ("b-canon", "c", 10, "", "m-raw"),
+        ]);
+        let out = select_columns(&ints, text.as_bytes(), &offs, &[0, 2]).unwrap();
+        let u32_at = |k: usize| u32::from_le_bytes(out[k * 4..k * 4 + 4].try_into().unwrap());
+        assert_eq!([u32_at(2), u32_at(3)], [1, 0], "sorted by the original ID");
+        assert_eq!(u32_at(4), 1, "last effective = b-canon");
+        assert_eq!(&out[out.len() - 2..], [STATUS_EFFECTIVE, STATUS_DUPLICATE]);
+        // 同一份历史按 JSON 解析并带上排序 ID（重放走的路径）选出同一个代表。
+        let jsons = [
+            review("a-canon", "10:0:A", 10, 3),
+            review("b-canon", "10:0:A", 10, 3),
+        ];
+        let stored: Vec<StoredLog<'_>> = vec![
+            (jsons[0].as_str(), None, None, Some("z-raw")),
+            (jsons[1].as_str(), None, None, Some("m-raw")),
+        ];
+        let s = state_from_stored(&stored).unwrap();
+        assert_eq!(s.last_log_id.as_deref(), Some("b-canon"));
     }
 }

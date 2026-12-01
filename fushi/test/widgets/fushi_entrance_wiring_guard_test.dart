@@ -21,15 +21,37 @@ void main() {
           '三个分区共用一个 State，切分区必须重开进场窗口；首屏骨架换成真墙'
           '也要重开（BUG-3235），否则映射晚于窗口到达时真卡没有进场',
     );
+    // PR #2922（桌面直拖重排）起格子先包 [LibraryReorderCell]（经
+    // `_videoDragReorderCell`）再进场：进场包装仍在最外层，重排单元在其内。
+    // 折掉换行/缩进后比对，免得 dart format 的换行位置成为守卫的隐形前提。
+    final String flat = src.replaceAll(RegExp(r'\s+'), ' ');
     for (final String orientation in <String>['portrait', 'landscape']) {
       expect(
-        src,
+        flat,
         contains(
-          'child: cells[index].build(VideoCardOrientation.$orientation)',
+          'FushiStaggeredEntrance( index: index, '
+          'child: _videoDragReorderCell( dragReorderKeys, index, '
+          'cells[index].build(VideoCardOrientation.$orientation, null), ), ),',
         ),
         reason: '$orientation 网格格子应包在 FushiStaggeredEntrance 里',
       );
     }
+    // PR #3397：库页布局为拼贴 / 规整色块时墙改走 [SliverFushiCoverBlocks]，
+    // 逐格错峰进场由该组件统一包（同一个 FushiEntranceScope 窗口）。
+    expect(
+      flat,
+      contains(
+        'SliverFushiCoverBlocks( layout: layout, itemCount: cells.length,',
+      ),
+      reason: '色块布局的墙必须走 SliverFushiCoverBlocks（自带逐格进场）',
+    );
+    expect(
+      read(
+        'lib/src/utils/components/fushi_cover_block_layout.dart',
+      ).replaceAll(RegExp(r'\s+'), ' '),
+      contains('FushiStaggeredEntrance(index: index, child: child)'),
+      reason: 'SliverFushiCoverBlocks 的每格必须包 FushiStaggeredEntrance',
+    );
     // 横滚行版式本体 [_buildHorizontalRowFrame]（真实行与首屏骨架行共用）。
     expect(src, contains('child: itemBuilder(i)'));
     expect(
@@ -118,6 +140,8 @@ void main() {
       'lib/src/pages/implementations/discovery/video_work_acquisition_section.dart',
       // 2026-10-31 AI 助手多会话：会话列表（整页侧栏 / 弹出列表共用）。
       'lib/src/pages/implementations/ai_agent_sessions.dart',
+      // 2026-11-16 书 / 漫画 / 字幕书元数据详情页（视频作品详情同款海报面板）。
+      'lib/src/pages/implementations/book_detail_page.dart',
     ]) {
       final String src = read(path);
       expect(src, contains('FushiEntranceScope('), reason: path);

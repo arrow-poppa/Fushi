@@ -1,26 +1,34 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:drift/drift.dart' show Value;
 import 'package:fushi_engine/media/video/disc/disc_format.dart'
     show discRootForMemberPath;
 import 'package:fushi_engine/models/dictionary_directory.dart';
 import 'package:fushi_engine/models/local_audio_db_entry.dart';
+import 'package:fushi_engine/models/local_audio_content_id.dart';
 import 'package:fushi_engine/media/video/video_library_import.dart'
     show parseSubtitleCues;
 import 'package:fushi_engine/media/video/video_sidecar.dart'
     show
+        SidecarAudioTrackFile,
         defaultSidecarSubtitleSuffix,
+        discoverSidecarAudioTrackFiles,
         findSidecarSubtitle,
         isSidecarSubtitleSuffix,
         listSidecarSubtitles,
+        ownedSidecarSuffix,
         pickSidecar,
-        sidecarSuffixesDisplacedBy;
+        sidecarNamesDisplacedBy;
+import 'package:fushi_engine/media/video/subtitle/video_subtitle_language_resolver.dart'
+    show VideoSubtitleLanguageEvidence;
 import 'package:fushi_audio/fushi_audio_core.dart'
     show AudioCue, AudiobookStorage, readTextWithEncoding;
 import 'package:fushi_engine/media/audiobook/standalone_subtitle_book.dart'
     show isStandaloneSubtitleBook, srtBookHasGeneratedBody;
 import 'package:fushi_engine/media/media_pref_keys.dart';
+import 'package:fushi_engine/privacy/media_lock.dart';
 import 'package:fushi_engine/media/video/anime_source_video_path.dart';
 import 'package:fushi_engine/media/video/media_server_video_path.dart';
 import 'package:fushi_engine/media/video/m3u8_playlist.dart' show PlaylistEntry;
@@ -45,6 +53,7 @@ import 'package:fushi_engine/media/video/metadata/video_source_scrape_task.dart'
         SourceScrapeReport,
         VideoSourceScrapeConfirmationCandidate,
         VideoSourceScrapeTaskController;
+import 'package:fushi_engine/media/video/metadata/video_scrape_scope.dart';
 import 'package:fushi_engine/media/video/metadata/video_source_work_planner.dart';
 import 'package:fushi_engine/media/source_library/source_library_row.dart'
     show SourceLibraryRow;
@@ -53,6 +62,11 @@ import 'package:fushi_engine/sync/video_metadata_work_target.dart';
 import 'package:fushi_engine/media/video/scraper/cover_meta_store.dart';
 import 'package:fushi_engine/media/video/video_book_repository.dart';
 import 'package:fushi_engine/media/video/video_storage.dart';
+import 'package:fushi_engine/media/video/stream_video_sync.dart';
+import 'package:fushi_engine/media/video/video_local_files.dart'
+    show videoBookDiscTitlePath, videoBookEpisodePath;
+import 'package:fushi_engine/media/video/video_member_file.dart'
+    show hasLocalMediaFile;
 import 'package:fushi_engine/media/video/series_playback_prefs.dart'
     show
         effectiveSeriesAudioTrackId,
@@ -61,21 +75,28 @@ import 'package:fushi_engine/media/video/series_playback_prefs.dart'
 import 'package:fushi_engine/sync/online_novel_book.dart';
 import 'package:fushi_engine/sync/ttu_filename.dart' show sanitizeTtuFilename;
 import 'package:fushi_engine/sync/online_manga_host_reader.dart';
+import 'package:fushi_engine/sync/manga_chapter_progress_sync.dart';
 import 'package:fushi_engine/sync/manga_sync_package.dart'
     show hasExportableMangaContent, kMangaPackageMarker, repackageMangaBook;
+import 'package:fushi_engine/sync/pdf_sync_package.dart'
+    show hasExportablePdfContentAsync, isPdfFile, pdfBookFilePath;
 import 'package:fushi_engine/stats/stat_facts.dart';
-import 'package:fushi_engine/sync/aggregate_snapshot.dart';
 import 'package:fushi_engine/sync/override_title_lookup.dart';
+import 'package:fushi_engine/sync/aggregate_sync_owner.dart';
 import 'package:fushi_engine/sync/aggregate_sync_service.dart';
+import 'package:fushi_engine/sync/host_background_io.dart';
+import 'package:fushi_engine/sync/host_manifest_bodies.dart';
 import 'package:fushi_engine/sync/collection_manifest.dart';
 import 'package:fushi_engine/sync/collection_sync_engine.dart';
 import 'package:fushi_engine/sync/media_link_sync.dart';
+import 'package:fushi_engine/sync/online_library_sync.dart';
 import 'package:fushi_engine/sync/tag_sync.dart';
 import 'package:fushi_engine/sync/fushi_library_host_service.dart';
 import 'package:fushi_engine/sync/interconnect_service_config.dart';
 import 'package:fushi_engine/sync/interconnect_profile_transfer.dart';
 import 'package:fushi_engine/sync/deletion_propagation.dart';
 import 'package:fushi_engine/sync/sync_asset_package_service.dart';
+import 'package:fushi_engine/sync/audiobook_content_revision.dart';
 import 'package:fushi_engine/sync/collection_sync_baseline.dart';
 import 'package:fushi_engine/sync/sync_channel_scope.dart';
 import 'package:fushi_engine/sync/epub_repackage.dart';
@@ -87,19 +108,26 @@ import 'package:fushi_core/fushi_core.dart';
 import 'package:path/path.dart' as p;
 import 'package:fushi_engine/foundation/engine_log.dart';
 import 'package:fushi_engine/media/collections/book_series_grouper.dart';
+import 'package:fushi_engine/media/collections/collection_season_groups.dart'
+    show CollectionSectionResolution, collectionGroupKeysForPaths;
+import 'package:fushi_engine/media/collections/collection_section_loader.dart';
 import 'package:fushi_engine/dictionary/dictionary_engine_hooks.dart';
 import 'package:fushi_engine/sync/override_title_db.dart';
 import 'package:fushi_engine/media/manga/manga_chapter_storage.dart'
     show
-        hasAnyChapterDirSync,
         isMangaChapterDigest,
         mangaChapterDigest,
         mangaChapterDirectoryByDigest,
         mangaChapterImagesDirectory,
-        readDownloadedChapterPayload;
+        mangaChapterJsonFile,
+        mangaChapterSourcePageKey,
+        mangaChapterSourcePagesFile,
+        readDownloadedChapterPayload,
+        readMangaChapterSourcePages,
+        MangaChapterSourcePage;
 import 'package:fushi_engine/media/manga/manga_storage.dart' show MangaStorage;
 import 'package:fushi_engine/media/manga/mokuro_payload.dart'
-    show MokuroPayload, parseMangaJson;
+    show MokuroImage, MokuroPayload;
 
 part 'local_library_host_service/dictionaries.part.dart';
 part 'local_library_host_service/books.part.dart';
@@ -109,6 +137,9 @@ part 'local_library_host_service/audiobooks.part.dart';
 part 'local_library_host_service/videos.part.dart';
 part 'local_library_host_service/video_metadata.part.dart';
 part 'local_library_host_service/sync_state.part.dart';
+
+/// 没接全局语言时的读数（空串 = 没设）。
+String _noVideoSubtitleLanguage() => '';
 
 // ── 跨域共享的顶层 helper（原 LocalLibraryHostService 的 private static；mixin 体内看不到宿主类
 //    的 static，故提到库顶层——对包外零可见性变化）。
@@ -143,7 +174,11 @@ Future<String?> _existingFilePathAsync(String? path) async {
 abstract class _LocalLibraryHostBase
     implements
         FushiLibraryHostService,
+        BookProgressBatchHost,
         MangaLibraryHost,
+        MangaChapterProgressHost,
+        LivePositionWriteHost,
+        PdfBookImportHost,
         DeletionTombstoneHost,
         PeerPushDeletionGate,
         VideoDeletionHost,
@@ -151,16 +186,23 @@ abstract class _LocalLibraryHostBase
         VideoDanmakuKeyHost,
         VideoDiscShareHost,
         VideoClipExportHost,
+        VideoDiscTitleAudioHost,
         AudiobookDelayHost,
         AudiobookSubtitleHost,
+        AudiobookContentRevisionHost,
         VideoSubtitleDefaultHost,
         VideoSubtitleClearHost,
+        VideoSidecarSubtitleListHost,
+        VideoSidecarAudioListHost,
         InterconnectServiceConfigHost,
         InterconnectProfileHost,
         VideoMetadataHost,
         VideoMetadataOrderingHost,
         TagSyncHost,
-        MediaLinkSyncHost {
+        MediaLinkSyncHost,
+        HostManifestBodyHost,
+        StreamVideoSyncHost,
+        OnlineLibrarySyncHost {
   FushiDatabase get _db;
   Directory get _dictionaryResourceRoot;
   SyncAssetPackageService get _packages;
@@ -178,13 +220,17 @@ abstract class _LocalLibraryHostBase
   })?
   get _adoptOverrideTitle;
   Future<String?> Function(File epubFile)? get _importBookFromFile;
-  Future<void> Function(EpubBookRow row)? get _cleanupBookOnDisk;
+  Future<String?> Function(File pdfFile, String title)?
+  get _importPdfBookFromFile;
+  Future<void> Function(EpubBookRow row, String? pairedSrtUid)?
+  get _cleanupBookOnDisk;
   List<LocalAudioDbEntry> get _localAudioEntries;
   Directory? get _localAudioStagingDir;
   Future<void> Function(LocalAudioPackageContents)? get _onLocalAudioImported;
   Directory? get _audioDatabaseRoot;
-  Future<void> Function(String displayName)? get _removeLocalAudioEntry;
-  String get _videoSubtitleLangCode;
+  Future<void> Function(String contentId)? get _removeLocalAudioEntry;
+  String Function() get _videoSubtitleExplicitLanguage;
+  String Function() get _videoDefaultContentLanguage;
   Directory? get _uploadedVideoRoot;
   Directory? get _videoCoversDirectory;
   Future<String?> Function({
@@ -194,6 +240,7 @@ abstract class _LocalLibraryHostBase
   get _extractVideoCover;
   Future<VideoSourceScrapeTaskController?> Function()? get _scrapeController;
   OnlineMangaHostReader? get _onlineMangaReader;
+  OnlineLibraryHostEndpoint get _onlineLibrary;
 }
 
 /// 用真实 Fushi 库（Drift DB + [SyncAssetPackageService]）实现 host 库服务。
@@ -207,12 +254,14 @@ abstract class _LocalLibraryHostBase
 /// | 参数 | 用途 | 生产传值 |
 /// |---|---|---|
 /// | [importBookFromFile] | 把 .epub 导入书库的真实逻辑 | `EpubImporter.importFromPath` |
-/// | [cleanupBookOnDisk] | deleteBook 时清理 DB 行以外的磁盘资源（Audiobook persist dir 等） | `ReaderFushiSource.instance.deleteBook` 磁盘部分 |
+/// | [importPdfBookFromFile] | 把对端推来的 PDF 原件导入书库（null = 本 host 收不了 PDF，能力位 `liveLibrary.pdfBooks=false`）| app：`PdfImporter.importFromPath`；无头服务端不传 |
+/// | [cleanupBookOnDisk] | deleteBook 删行**成功后**清理 DB 行以外的资源（有声书 / 配对字幕书 persist dir、override 书名与封面）；配对字幕书 uid 由服务在删行前取好传入 | `ReaderFushiSource.instance.cleanupBookFilesForHostDelete`；无头服务端不传 |
 /// | [localAudioEntriesProvider] | 现读已注册的本地音频来源列表（T3.1 / BUG-2815；[localAudioEntries] 是旧的快照形态）| `() => AppModel.localAudioDbs` / 服务端 `LocalAudioLibraryStore.entries` |
 /// | [localAudioStagingDir] | importLocalAudio 解包用临时目录（T3.1）| `Directory.systemTemp` 或应用 temp |
 /// | [onLocalAudioImported] | 注册已解包的本地音频包（T3.1）| `AppModel.importSyncedLocalAudioDb` |
 /// | [audioDatabaseRoot] | importAudiobook 音频文件落盘根目录（T3.1）| AppModel 的 audiobook root |
-/// | [videoSubtitleLangCode] | 视频 sidecar 字幕匹配语言代码（P4-1）| AppModel 目标学习语言 |
+/// | [videoSubtitleExplicitLanguage] | 全局显式字幕语言（挑 sidecar 时排在合集系列字幕语言之后，见 `resolveVideoSubtitleLanguageTarget`）| app：字幕工作台默认语言；服务端：配置 `subtitleLanguage` |
+/// | [videoDefaultContentLanguage] | 全局默认内容语言（同一条链的末档）| app：默认内容语言；服务端不接 |
 ///
 /// T2/T3 后续接线任务会在 AppModel 初始化时传入真实值。
 class LocalLibraryHostService extends _LocalLibraryHostBase
@@ -234,13 +283,15 @@ class LocalLibraryHostService extends _LocalLibraryHostBase
     required Future<void> Function(Future<void> Function() body) runExclusive,
     Future<void> Function(Future<void> Function() body)? runSyncStateExclusive,
     Future<String?> Function(File epubFile)? importBookFromFile,
-    Future<void> Function(EpubBookRow row)? cleanupBookOnDisk,
+    Future<String?> Function(File pdfFile, String title)? importPdfBookFromFile,
+    Future<void> Function(EpubBookRow row, String? pairedSrtUid)?
+    cleanupBookOnDisk,
     List<LocalAudioDbEntry> localAudioEntries = const <LocalAudioDbEntry>[],
     List<LocalAudioDbEntry> Function()? localAudioEntriesProvider,
     Directory? localAudioStagingDir,
     Future<void> Function(LocalAudioPackageContents)? onLocalAudioImported,
     Directory? audioDatabaseRoot,
-    Future<void> Function(String displayName)? removeLocalAudioEntry,
+    Future<void> Function(String contentId)? removeLocalAudioEntry,
     Future<bool> Function()? isProfileTransferEnabled,
     Future<String> Function()? exportActiveProfileJson,
     Future<String> Function(String json)? importProfileJson,
@@ -250,7 +301,8 @@ class LocalLibraryHostService extends _LocalLibraryHostBase
       required int updatedAt,
     })?
     adoptOverrideTitle,
-    String videoSubtitleLangCode = 'ja',
+    String Function()? videoSubtitleExplicitLanguage,
+    String Function()? videoDefaultContentLanguage,
     Directory? uploadedVideoRoot,
     Directory? videoCoversDirectory,
     Future<String?> Function({
@@ -260,6 +312,7 @@ class LocalLibraryHostService extends _LocalLibraryHostBase
     extractVideoCover,
     Future<VideoSourceScrapeTaskController?> Function()? scrapeController,
     OnlineMangaHostReader? onlineMangaReader,
+    OnlineLibraryParticipant? onlineLibraryParticipant,
   }) : _db = db,
        _dictionaryResourceRoot = dictionaryResourceRoot,
        _packages = packages,
@@ -267,6 +320,7 @@ class LocalLibraryHostService extends _LocalLibraryHostBase
        _runExclusive = runExclusive,
        _runSyncStateExclusive = runSyncStateExclusive ?? runExclusive,
        _importBookFromFile = importBookFromFile,
+       _importPdfBookFromFile = importPdfBookFromFile,
        _cleanupBookOnDisk = cleanupBookOnDisk,
        _localAudioEntriesSnapshot = localAudioEntries,
        _localAudioEntriesProvider = localAudioEntriesProvider,
@@ -278,12 +332,20 @@ class LocalLibraryHostService extends _LocalLibraryHostBase
        _exportActiveProfileJson = exportActiveProfileJson,
        _importProfileJson = importProfileJson,
        _adoptOverrideTitle = adoptOverrideTitle,
-       _videoSubtitleLangCode = videoSubtitleLangCode,
+       _videoSubtitleExplicitLanguage =
+           videoSubtitleExplicitLanguage ?? _noVideoSubtitleLanguage,
+       _videoDefaultContentLanguage =
+           videoDefaultContentLanguage ?? _noVideoSubtitleLanguage,
        _uploadedVideoRoot = uploadedVideoRoot,
        _videoCoversDirectory = videoCoversDirectory,
        _extractVideoCover = extractVideoCover,
        _scrapeController = scrapeController,
-       _onlineMangaReader = onlineMangaReader;
+       _onlineMangaReader = onlineMangaReader,
+       _onlineLibrary = OnlineLibraryHostEndpoint(
+         db: db,
+         runExclusive: runSyncStateExclusive ?? runExclusive,
+         participant: onlineLibraryParticipant,
+       );
 
   @override
   final FushiDatabase _db;
@@ -339,10 +401,23 @@ class LocalLibraryHostService extends _LocalLibraryHostBase
   @override
   final Future<String?> Function(File epubFile)? _importBookFromFile;
 
-  /// 书籍磁盘清理回调（可选；null 时只执行 DB 删除，跳过 AudiobookStorage/SrtBook 清理）。
-  /// 生产传 ReaderFushiSource 实例的磁盘清理部分。
+  /// PDF 书导入回调（反馈 Jq1_ujHa4t；可选）。[importBook] 嗅探到 PDF 原件时调用，
+  /// `title` = 推送方 URL 里的书名（host 端 bookKey 由它派生，与 EPUB / 漫画同口径）。
+  /// null = 本 host 没有 PDF 引擎（无头服务端）：[acceptsPdfBooks] 为 false，能力位
+  /// 据此不对外宣称，推来的 PDF 如实抛 [UnsupportedError]。
   @override
-  final Future<void> Function(EpubBookRow row)? _cleanupBookOnDisk;
+  final Future<String?> Function(File pdfFile, String title)?
+  _importPdfBookFromFile;
+
+  @override
+  bool get acceptsPdfBooks => _importPdfBookFromFile != null;
+
+  /// 书籍磁盘清理回调（可选；null 时只执行 DB 删除，跳过 AudiobookStorage/SrtBook 清理）。
+  /// 删行成功后才调；`pairedSrtUid` 是删行前取到的配对字幕书 uid（没有为 null）。
+  /// 生产传 `ReaderFushiSource.cleanupBookFilesForHostDelete`。
+  @override
+  final Future<void> Function(EpubBookRow row, String? pairedSrtUid)?
+  _cleanupBookOnDisk;
 
   // ── 本地音频（T3.1）──────────────────────────────────────────────────────
 
@@ -373,16 +448,22 @@ class LocalLibraryHostService extends _LocalLibraryHostBase
   final Directory? _audioDatabaseRoot;
 
   /// deleteLocalAudio 回调（可选；null 时 deleteLocalAudio 仅做名称校验，静默跳过删除）。
-  /// 生产传按 displayName 从 LocalAudioManager 移除条目的回调（T3.4 接线）。
+  /// 参数是要删的库的**内容身份**（HBK-AUDIT-022：不再按显示名删），回调删掉所有
+  /// 身份等于它的登记。生产传 AppModel / 服务端 `LocalAudioLibraryStore.remove`。
   @override
-  final Future<void> Function(String displayName)? _removeLocalAudioEntry;
+  final Future<void> Function(String contentId)? _removeLocalAudioEntry;
 
   // ── 视频（P4-1）──────────────────────────────────────────────────────────────
 
-  /// 视频 sidecar 字幕匹配的目标语言代码（默认 'ja'）。
-  /// 生产传 JapaneseLanguage.instance.languageCode（P4 接线任务完成后注入真实值）。
+  /// 全局显式字幕语言（现读，空串 = 没设）。每个视频挑 sidecar 的目标语言按
+  /// `resolveVideoSubtitleLanguageTarget` 逐个解析（合集系列字幕语言 > 本项 > 本视频
+  /// 语言 > 刮削原语言 > [_videoDefaultContentLanguage]），不再是一个全库固定的码。
   @override
-  final String _videoSubtitleLangCode;
+  final String Function() _videoSubtitleExplicitLanguage;
+
+  /// 全局默认内容语言（现读，空串 = 没设）。
+  @override
+  final String Function() _videoDefaultContentLanguage;
 
   /// client→host 上传视频的落盘根目录（可选；null 时 [importVideo] 抛 [UnsupportedError]）。
   /// 生产传 `<documents>/remote_videos`（[AppPaths.remoteVideosDirectory] 同目录，与
@@ -411,6 +492,11 @@ class LocalLibraryHostService extends _LocalLibraryHostBase
   /// 在线漫画按需取页（app 装配；null = 只供 host 已下载的章，无头服务端即此）。
   @override
   final OnlineMangaHostReader? _onlineMangaReader;
+
+  /// 在线源条目清单（拍板台 mY5VWg1nD-）：信箱恒有；app 装配传参与方
+  /// （`onlineLibraryParticipant`），无头服务端不传、只当信箱。
+  @override
+  final OnlineLibraryHostEndpoint _onlineLibrary;
 }
 
 /// 跨域共享的查询 helper（书 / 视频 / 有声书都用）：主合集归属一趟映射、可导出有声书键集。

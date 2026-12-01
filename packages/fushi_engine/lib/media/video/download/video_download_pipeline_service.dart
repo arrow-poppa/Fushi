@@ -16,6 +16,8 @@ import 'package:fushi_engine/media/discovery/discovery_models.dart'
 import 'package:fushi_engine/media/discovery/import/discovery_import_plan.dart'
     show DiscoveryImportBlockedException;
 import 'package:fushi_engine/media/external_provider.dart';
+import 'package:fushi_engine/media/media_extensions.dart'
+    show isAudioOnlyMediaPath;
 import 'package:fushi_engine/media/metadata/credential_redaction.dart';
 import 'package:fushi_engine/media/torrent/anime_download_config.dart';
 import 'package:fushi_engine/media/torrent/download_save_root.dart'
@@ -31,7 +33,12 @@ import 'package:fushi_engine/media/torrent/torrent_backend.dart';
 import 'package:fushi_engine/media/torrent/torrent_metainfo.dart';
 import 'package:fushi_engine/media/torrent/video_resource_provider.dart';
 import 'package:fushi_engine/media/video/discovery/video_discovery_provider.dart';
+import 'package:fushi_engine/media/video/disc/disc_format.dart'
+    show discMemberBackingFilePath, discRootForMemberPath;
+import 'package:fushi_engine/media/video/disc/disc_library_import.dart';
 import 'package:fushi_engine/media/video/download/download_confirmed_identity.dart';
+import 'package:fushi_engine/media/video/download/video_download_disc_payload.dart'
+    show expandDownloadSelectionToWholeDiscs;
 import 'package:fushi_engine/media/video/download/video_download_backend_identity.dart';
 import 'package:fushi_engine/media/video/download/video_download_organizer.dart';
 import 'package:fushi_engine/media/video/download/video_media_reference_codec.dart';
@@ -39,6 +46,7 @@ import 'package:fushi_engine/media/video/download/video_download_path_mapping.da
 import 'package:fushi_engine/media/video/download/video_download_subtitle_language.dart';
 import 'package:fushi_engine/media/video/download/video_resource_registry.dart';
 import 'package:fushi_engine/media/video/download/video_subtitle_registry.dart';
+import 'package:fushi_engine/media/video/download/video_subtitle_registry_source.dart';
 import 'package:fushi_engine/media/video/external_video.dart'
     show normalizeVideoPath;
 import 'package:fushi_engine/media/video/m3u8_playlist.dart';
@@ -73,6 +81,24 @@ enum VideoDownloadSubtitlePolicy { none, bestEffort, required }
 const int kSubtitleVerifyMaxCandidates = 4;
 
 /// 已通过校验的候选 + 它那一次下载的字节（避免落盘前再下一遍）。
+/// 任务原盘入库的结果（BUG-4245）。
+class _DiscImportOutcome {
+  const _DiscImportOutcome({
+    this.anyImported = false,
+    this.failed = const <String>[],
+    this.unreadable = const <String>[],
+  });
+
+  /// 至少一张盘进了库（新建或对齐既有盘合集）。
+  final bool anyImported;
+
+  /// IFO 损坏读不出的 DVD。
+  final List<String> failed;
+
+  /// 不入库的盘根（BD 镜像、数据镜像、选不出标题的半张盘）。
+  final List<String> unreadable;
+}
+
 class _VerifiedSubtitleBytes {
   const _VerifiedSubtitleBytes({
     required this.candidate,
@@ -424,6 +450,28 @@ String? resolveManagedPathWithinRoot({
   return resolved;
 }
 
+/// 一条已整理任务里随发布的纯音频（BD 附带的 CD / OST / 特典 CD）在本机的绝对路径。
+///
+/// 整理只搬视频和原盘（种子 moveStorage 到受管来源根 [sourceRoot]），其余文件的
+/// `currentRelativePath` 是来源根下的相对路径。取选中、没被跳过、扩展名是纯音频
+/// （[isAudioOnlyMediaPath]）的文件行；视频 / 盘内文件不算。路径越出来源根的丢弃。
+/// 纯函数，不碰文件系统（存在性由调用方查）。
+List<String> videoDownloadJobReleaseAudioPaths({
+  required String sourceRoot,
+  required Iterable<VideoDownloadJobFileRow> files,
+}) => <String>[
+  for (final VideoDownloadJobFileRow row in files)
+    if (row.selected &&
+        row.kind == 'other' &&
+        row.status != VideoDownloadJobFileStatus.skipped &&
+        row.status != VideoDownloadJobFileStatus.failed &&
+        isAudioOnlyMediaPath(row.currentRelativePath))
+      ?resolveManagedPathWithinRoot(
+        root: sourceRoot,
+        relativePath: row.currentRelativePath,
+      ),
+];
+
 /// Thrown when a delete request removed the durable job but could not remove
 /// every managed file: on Windows an open player or the download engine still
 /// holds a handle. The job row and the library rows of the files that really
@@ -589,9 +637,14 @@ Future<void> deletePersistedVideoDownloadJob({
         .map(normalizeVideoPath)
         .toSet();
     final VideoBookRepository repository = VideoBookRepository(database);
+    // 原盘标题（BUG-4245）按它背后的真实文件判：蓝光就是 `.mpls` 本身，DVD 是盘的
+    // `VIDEO_TS.IFO`（镜像是 `.iso`）——DVD title 路径是虚拟的，从不在删除清单里。
     final List<String> deletedBookUids = <String>[
       for (final VideoBookRow book in await repository.listAll())
-        if (removedNormalized.contains(normalizeVideoPath(book.videoPath)))
+        if (removedNormalized.contains(normalizeVideoPath(book.videoPath)) ||
+            removedNormalized.contains(
+              normalizeVideoPath(discMemberBackingFilePath(book.videoPath)),
+            ))
           book.bookUid,
     ];
     // 整个任务的入库行一次批量删（BUG-2949）：逐行调单条入口时，每集都要
@@ -677,9 +730,12 @@ Future<void> prepareVideoDownloadJobsForLocalDelete({
     for (final String path in candidatePaths) platformPathKey(path),
   };
   if (keys.isEmpty) return;
+  // 文件表一次读完按任务分组，不逐任务查（BUG-4748）。
+  final Map<String, List<VideoDownloadJobFileRow>> filesByJob = await database
+      .getAllVideoDownloadJobFilesByJob();
   for (final VideoDownloadJobRow job in await database.getVideoDownloadJobs()) {
     final List<VideoDownloadJobFileRow> hit = _jobFilesMatching(
-      await database.getVideoDownloadJobFiles(job.jobId),
+      filesByJob[job.jobId] ?? const <VideoDownloadJobFileRow>[],
       keys,
     );
     for (final VideoDownloadJobFileRow file in hit) {
@@ -694,7 +750,8 @@ Future<void> prepareVideoDownloadJobsForLocalDelete({
 /// 的反方向。
 ///
 /// 命中的任务分两档，判据是**归属**而不是存在性检查：
-/// - **这个任务记录过的 kind=video 文件被本次删除全部覆盖**（且任务已终态）→ 任务
+/// - **这个任务记录过的视频产物（kind=video 文件 + 已落位原盘）被本次删除全部覆盖**
+///   （且任务已终态）→ 任务
 ///   已经没有任何视频产物，删任务行 + 删本任务显式记录过的其余文件（字幕/附件），
 ///   并**只摘种子、不让下载引擎删数据**（`deleteBackendPayload: false`）：引擎删的
 ///   是它自己记账的整个 save_path，范围远超本任务记录过的文件。
@@ -716,9 +773,13 @@ Future<void> reconcileVideoDownloadJobsAfterLocalDelete({
   final Set<String> deletedKeys = <String>{
     for (final String path in deletedPaths) platformPathKey(path),
   };
+  // 文件表一次读完按任务分组，不逐任务查（BUG-4748）。快照在循环前取足够：
+  // 每个任务的整删 / 标 skipped 只动它自己的文件行，不影响别的任务的判定。
+  final Map<String, List<VideoDownloadJobFileRow>> filesByJob = await database
+      .getAllVideoDownloadJobFilesByJob();
   for (final VideoDownloadJobRow job in await database.getVideoDownloadJobs()) {
-    final List<VideoDownloadJobFileRow> files = await database
-        .getVideoDownloadJobFiles(job.jobId);
+    final List<VideoDownloadJobFileRow> files =
+        filesByJob[job.jobId] ?? const <VideoDownloadJobFileRow>[];
     final List<VideoDownloadJobFileRow> hit = _jobFilesMatching(
       files,
       deletedKeys,
@@ -735,17 +796,24 @@ Future<void> reconcileVideoDownloadJobsAfterLocalDelete({
         job.lifecycle == VideoDownloadJobLifecycle.failed ||
         job.lifecycle == VideoDownloadJobLifecycle.needsAttention;
     final Set<int> hitIds = <int>{for (final f in hit) f.id};
-    final List<VideoDownloadJobFileRow> videoRows = <VideoDownloadJobFileRow>[
+    // 任务的视频产物 = 每条 kind=video 行各算一件，加上每张已落位的原盘各算一件
+    // （盘内文件行是 kind=other，靠 [videoDownloadJobDiscs] 从路径认回盘，
+    // BUG-4245）。只数 video 行的话，纯原盘任务的产物清单永远是空的，库里把它的
+    // 内容全删了任务也不会整删（gfaUPNp-EI）。
+    final List<Set<int>> products = <Set<int>>[
       for (final VideoDownloadJobFileRow file in files)
-        if (file.kind == 'video') file,
+        if (file.kind == 'video') <int>{file.id},
+      for (final VideoDownloadJobDisc disc in videoDownloadJobDiscs(files))
+        disc.fileIds,
     ];
-    // 「这个任务的视频产物全没了」= 它记过的每一条 video 行都在本次删除里。没记
-    // 路径的 video 行不算被覆盖——判不出它指向哪，就不能拿它当整删的依据。
-    final bool allVideoRowsDeleted =
-        videoRows.isNotEmpty &&
-        videoRows.every((VideoDownloadJobFileRow f) => hitIds.contains(f.id));
+    // 「这个任务的视频产物全没了」= 至少有一件产物，且每件都被本次删除覆盖：
+    // video 行要在命中里，原盘要整张盘的文件行都在命中里。没记路径的 video 行
+    // 不算被覆盖——判不出它指向哪，就不能拿它当整删的依据。
+    final bool allVideoProductsDeleted =
+        products.isNotEmpty &&
+        products.every((Set<int> ids) => hitIds.containsAll(ids));
     try {
-      if (terminal && allVideoRowsDeleted) {
+      if (terminal && allVideoProductsDeleted) {
         if (pipeline != null) {
           await pipeline.deleteJob(
             job.jobId,
@@ -877,10 +945,20 @@ class VideoDownloadScrapeProviderUnavailable implements Exception {
   String toString() => message;
 }
 
-/// 要下载的文件已经被同一颗 torrent 的另一个未完成任务选中（例如同一卷点了
-/// 两次）。与别的「需要处理」区分开，调用方据此提示「已在队列」而不是「失败」。
+/// 要下载的内容已经有任务管着：同一后端 fingerprint 下同一颗 torrent 已有任务
+/// （[VideoDownloadPipelineService.enqueue]），或同一卷的文件已被另一个未完成
+/// 手动任务选中。与别的「需要处理」区分开，调用方据此提示「已在队列」、按已入队
+/// 计数，而不是当成失败（BUG-4270）。[existingJobId] / [existingLifecycle] 指向
+/// 管着它的那条任务，调用方可据此挂接（订阅）或提示去下载页处理。
 class VideoDownloadAlreadyQueued extends VideoDownloadPipelineActionRequired {
-  const VideoDownloadAlreadyQueued(super.message);
+  const VideoDownloadAlreadyQueued(
+    super.message, {
+    this.existingJobId,
+    this.existingLifecycle,
+  });
+
+  final String? existingJobId;
+  final String? existingLifecycle;
 }
 
 class VideoDownloadLeaseLost implements Exception {
@@ -983,14 +1061,16 @@ class VideoDownloadPipelineService {
     required this.backendResolver,
     required this.scrapeCoordinator,
     this.onBackendTaskAdded,
-    this.subtitleRegistry,
+    VideoSubtitleRegistry? subtitleRegistry,
+    VideoSubtitleRegistrySource? subtitleRegistrySource,
     this.subtitleAligner,
-    this.defaultContentLanguage,
+    String? defaultContentLanguage,
+    VideoDownloadSubtitleLanguagesReader? subtitleLanguages,
     this.subtitleLanguageResolver,
     this.discoveryImporter,
     this.onDownloadOnlyCompleted,
     this.manualTorrentDirectory,
-    Iterable<String> preferredSubtitleLanguages = const <String>[],
+    Iterable<String>? preferredSubtitleLanguages,
     String? workerId,
     this.pollInterval = const Duration(seconds: 5),
     this.leaseDuration = const Duration(minutes: 2),
@@ -999,10 +1079,33 @@ class VideoDownloadPipelineService {
     this.videoCoversDirectory,
     this.skipDownloadExtras,
     this.defaultTargetSourceId,
+    this.onDiscCollectionImported,
+    this.onReleaseAudioImported,
+    this.onReleaseCompanionsRelocated,
     DateTime Function()? now,
-  }) : preferredSubtitleLanguages = List<String>.unmodifiable(
-         preferredSubtitleLanguages,
+  }) : assert(
+         subtitleRegistry == null || subtitleRegistrySource == null,
+         'pass either subtitleRegistry or subtitleRegistrySource, not both',
        ),
+       subtitleRegistrySource =
+           subtitleRegistrySource ??
+           (subtitleRegistry == null
+               ? null
+               : FixedVideoSubtitleRegistrySource(subtitleRegistry)),
+       assert(
+         subtitleLanguages == null ||
+             (preferredSubtitleLanguages == null &&
+                 defaultContentLanguage == null),
+         'pass either fixed subtitle languages or a subtitleLanguages reader',
+       ),
+       _subtitleLanguages =
+           subtitleLanguages ??
+           _fixedSubtitleLanguages(
+             VideoDownloadSubtitleLanguages(
+               preferred: preferredSubtitleLanguages ?? const <String>[],
+               defaultContentLanguage: defaultContentLanguage,
+             ),
+           ),
        workerId = workerId ?? 'video-${generateVideoDownloadInstallationId()}',
        _coverExtractor = coverExtractor ?? extractVideoCover,
        _videoRepository = VideoBookRepository(database),
@@ -1010,23 +1113,30 @@ class VideoDownloadPipelineService {
 
   final FushiDatabase database;
   final VideoResourceRegistry resourceRegistry;
-  final VideoSubtitleRegistry? subtitleRegistry;
+
+  /// 字幕阶段的来源入口：每进一次字幕阶段借一份、阶段结束归还（见
+  /// video_subtitle_registry_source.dart）。构造时传 `subtitleRegistry` 等于固定一份
+  /// （[FixedVideoSubtitleRegistrySource]）；null = 本机没配字幕。
+  final VideoSubtitleRegistrySource? subtitleRegistrySource;
 
   /// 装 sidecar 前按视频内嵌字幕轨对时间轴（见 embedded_reference_subtitle_sync.dart）；
   /// null = 不对齐。算法是确定性的，所以续跑时按内容认领已落盘文件照样成立。
   final AutomaticSubtitleAligner? subtitleAligner;
 
-  /// 用户在设置里**显式**选的字幕语言（`jimakuDefaultLanguage`）。非空即硬过滤
-  /// （进 `VideoSubtitleSearchRequest.languages`）——他自己说的。
-  final List<String> preferredSubtitleLanguages;
+  /// 全局字幕语言设置（显式字幕语言 `jimakuDefaultLanguage` + 默认内容语言），每轮
+  /// 字幕阶段开头读一次、整轮共用：构造时传固定值（app：设置改了整套重建管线），
+  /// 或传 `subtitleLanguages` 读取器（服务端：WebUI 改了下一轮即生效，在飞的那一轮
+  /// 不受影响）。见 [VideoDownloadSubtitleLanguages]。
+  final VideoDownloadSubtitleLanguagesReader _subtitleLanguages;
 
-  /// 设置·外观·排版里的默认内容语言。没有显式字幕语言、视频也没有可读语言时的
-  /// 最后一档；空/null = 不表态（**不猜**，见 subtitle_language_preference.dart）。
-  final String? defaultContentLanguage;
+  static VideoDownloadSubtitleLanguagesReader _fixedSubtitleLanguages(
+    VideoDownloadSubtitleLanguages value,
+  ) =>
+      () => value;
 
   /// 按作品的字幕语言（见 video_download_subtitle_language.dart）。字幕阶段先问它：
   /// 拿到语言码就当作用户对**这部作品**的显式选择（硬过滤 + 排序首选），压过
-  /// [preferredSubtitleLanguages]；null = 不表态，走原来的全局链。解析器抛异常
+  /// 全局的显式字幕语言；null = 不表态，走原来的全局链。解析器抛异常
   /// 与本阶段其它异常同等处理（任务按可重试 / needsAttention 落库），**不吞**：
   /// 它读的是本进程内的偏好，抛了就是偏好层坏了，不能伪装成「没记过语言」。
   final VideoDownloadSubtitleLanguageResolver? subtitleLanguageResolver;
@@ -1050,6 +1160,28 @@ class VideoDownloadPipelineService {
   /// 手动任务 .torrent 元数据的落盘目录（`<jobId>.torrent`）。null 时手动
   /// 任务只接受磁力链接。
   final Directory? manualTorrentDirectory;
+
+  /// 下载的原盘入库后、盘合集就绪时调用（BUG-4245）：app 在这里补盘面图（封面
+  /// 写入走 app 层服务，与扫描器同一份）。null（服务端 / 测试）= 不补，合集照常
+  /// 回落刮削图。
+  final DiscCollectionReadyHook? onDiscCollectionImported;
+
+  /// 任务入库后，种子里随发布的纯音频（BD 附带的 CD / OST / 特典 CD）交给音乐库：参数是
+  /// 任务的受管视频来源和这些音频在本机的绝对路径（[videoDownloadJobReleaseAudioPaths]）。
+  ///
+  /// 视频来源扫描会把纯音频交给音乐库，但下载入库不走来源扫描——视频来源没开自动扫描
+  /// 时，新下载的发布里的 CD 永远进不了音乐库。null（服务端 / 测试）= 不交接。
+  /// 端口抛的异常只记日志，不回滚入库（视频已经进库，下次 [replayReleaseAudioHandOff]
+  /// 还会再交一次）。
+  final Future<void> Function(MediaSourceRow source, List<String> audioPaths)?
+  onReleaseAudioImported;
+
+  /// 存量补搬（[relocateStrandedReleaseCompanions]）把外挂件从原发布目录搬走后调用，
+  /// 参数是它们**搬走前**的本机绝对路径。早先滞留在原位、旁边没有视频的整片外挂音轨
+  /// 被视频来源扫描当纯音频收进了音乐库，app 据此重扫那些曲目所在的音乐来源，把
+  /// 已不在的曲目对账掉。抛错只记日志。
+  final Future<void> Function(List<String> movedFromPaths)?
+  onReleaseCompanionsRelocated;
 
   /// 订阅新集提醒的配图抽取（默认 [extractVideoCover]，ffmpeg 抽帧）；测试注入。
   final VideoCoverExtractor _coverExtractor;
@@ -1112,81 +1244,97 @@ class VideoDownloadPipelineService {
     if (request.maxAttempts <= 0) {
       throw ArgumentError.value(request.maxAttempts, 'maxAttempts');
     }
-    final String? revivedJobId = await _reviveOrphanedJobForRequest(request);
-    if (revivedJobId != null) return revivedJobId;
-    final int now = _now().millisecondsSinceEpoch;
-    final String jobId = generateVideoDownloadInstallationId();
-    await database.upsertVideoDownloadJob(
-      VideoDownloadJobsCompanion(
-        jobId: Value<String>(jobId),
-        resourceProvider: Value<String>(
-          persistedVideoResourceProviderId(request.resource),
-        ),
-        selectedResourceId: Value<String>(request.resource.remoteId),
-        resourceTitle: Value<String?>(request.resource.title),
-        torrentHash: Value<String?>(request.resource.infoHash?.toLowerCase()),
-        // 候选自带的持久磁链随任务落库（BUG-1784）：重启/重试直接用它物化
-        // payload，不再依赖回索引器重搜发布名——搜不回条目会把还活着的资源
-        // 误报成 notFound。
-        magnetUri: Value<String?>(_persistableMagnetOf(request.resource)),
-        metadataProvider: Value<String?>(request.media.providerId),
-        externalId: Value<String?>(request.media.mediaId),
-        mediaKind: Value<String>(request.media.mediaKind.name),
-        discoveryCategory: Value<String?>(request.media.discoveryCategory.name),
-        // v94（BUG-2003）：发现页完整身份随任务落库。原名/别名/全部外部 id 是
-        // subtitle 阶段与 scrape 阶段的输入，不能在入队这一刻降维成显示名。
-        identityJson: Value<String?>(encodeVideoMediaReference(request.media)),
-        title: Value<String>(request.media.title),
-        year: Value<int?>(request.media.year),
-        season: Value<int?>(request.media.season),
-        coverUrl: Value<String?>(request.coverUrl),
-        backendKind: Value<String>(request.backendTarget.kind),
-        backendProfileId: Value<String?>(request.backendTarget.profileId),
-        fingerprint: Value<String>(request.backendTarget.fingerprint),
-        category: Value<String?>(request.backendTarget.category),
-        targetSourceId: Value<int?>(request.targetSourceId),
-        organizationPolicy: const Value<String>('library'),
-        subtitlePolicy: Value<String>(request.subtitlePolicy.name),
-        lifecycle: const Value<String>(VideoDownloadJobLifecycle.active),
-        stage: const Value<String>(VideoDownloadJobStage.enqueue),
-        priority: Value<int>(request.priority),
-        maxAttempts: Value<int>(request.maxAttempts),
-        createdAt: Value<int>(now),
-        updatedAt: Value<int>(now),
-      ),
-    );
-    wake();
-    return jobId;
-  }
-
-  /// 同一 torrent 的旧任务停在 failed / needsAttention、目标来源又已失效时，
-  /// 把它改绑到本次请求的来源并按用户重试恢复，返回它的 jobId（BUG-2755）。
-  ///
-  /// `(fingerprint, torrent_hash)` 唯一：不这样做，新任务行一插就撞唯一索引，
-  /// 这一集改了来源也永远下不回来。旧任务的来源还可用、还在跑或文件已落进来源
-  /// 时返回 null，照常新建（撞索引的老行为不变）。
-  Future<String?> _reviveOrphanedJobForRequest(
-    VideoDownloadEnqueueRequest request,
-  ) async {
-    final String? hash = request.resource.infoHash?.trim().toLowerCase();
-    if (hash == null || hash.isEmpty) return null;
-    final VideoDownloadJobRow? existing = await database
-        .findVideoDownloadJobByFingerprintAndTorrentHash(
-          request.backendTarget.fingerprint,
-          hash,
+    final String? rawHash = request.resource.infoHash?.trim().toLowerCase();
+    final String? hash = rawHash == null || rawHash.isEmpty ? null : rawHash;
+    final String fingerprint = request.backendTarget.fingerprint;
+    // 查重与插入同一事务：`(fingerprint, torrent_hash)` 部分唯一索引只当最后一道
+    // 一致性护栏，重复入队在这里变成领域结果（BUG-4270），并发提交也不会在查完
+    // 与插入之间撞索引冒出原始 SqliteException / DriftRemoteException。
+    final ({String jobId, bool revived}) claim = await database.transaction(
+      () async {
+        if (hash != null) {
+          final VideoDownloadJobRow? existing = await database
+              .findVideoDownloadJobByFingerprintAndTorrentHash(
+                fingerprint,
+                hash,
+              );
+          if (existing != null) {
+            if (await _isOrphanedFromSource(existing)) {
+              // BUG-2755：旧任务停在 failed / needsAttention、目标来源又已失效
+              // —— 改绑到本次请求的来源，事务提交后按用户重试恢复。
+              await database.updateVideoDownloadJob(
+                existing.jobId,
+                VideoDownloadJobsCompanion(
+                  targetSourceId: Value<int?>(request.targetSourceId),
+                  updatedAt: Value<int>(_now().millisecondsSinceEpoch),
+                ),
+              );
+              return (jobId: existing.jobId, revived: true);
+            }
+            // 还在跑 / 已完成 / 失败但来源可用：已有任务管着这颗种子。不偷偷
+            // 复活失败任务（用户应在下载页知情地重试），交给调用方按「已在队列」处理。
+            throw VideoDownloadAlreadyQueued(
+              'This torrent is already queued by job ${existing.jobId} '
+              '(${existing.lifecycle})',
+              existingJobId: existing.jobId,
+              existingLifecycle: existing.lifecycle,
+            );
+          }
+        }
+        final int now = _now().millisecondsSinceEpoch;
+        final String jobId = generateVideoDownloadInstallationId();
+        await database.upsertVideoDownloadJob(
+          VideoDownloadJobsCompanion(
+            jobId: Value<String>(jobId),
+            resourceProvider: Value<String>(
+              persistedVideoResourceProviderId(request.resource),
+            ),
+            selectedResourceId: Value<String>(request.resource.remoteId),
+            resourceTitle: Value<String?>(request.resource.title),
+            torrentHash: Value<String?>(hash),
+            // 候选自带的持久磁链随任务落库（BUG-1784）：重启/重试直接用它物化
+            // payload，不再依赖回索引器重搜发布名——搜不回条目会把还活着的资源
+            // 误报成 notFound。
+            magnetUri: Value<String?>(_persistableMagnetOf(request.resource)),
+            metadataProvider: Value<String?>(request.media.providerId),
+            externalId: Value<String?>(request.media.mediaId),
+            mediaKind: Value<String>(request.media.mediaKind.name),
+            discoveryCategory: Value<String?>(
+              request.media.discoveryCategory.name,
+            ),
+            // v94（BUG-2003）：发现页完整身份随任务落库。原名/别名/全部外部 id 是
+            // subtitle 阶段与 scrape 阶段的输入，不能在入队这一刻降维成显示名。
+            identityJson: Value<String?>(
+              encodeVideoMediaReference(request.media),
+            ),
+            title: Value<String>(request.media.title),
+            year: Value<int?>(request.media.year),
+            season: Value<int?>(request.media.season),
+            coverUrl: Value<String?>(request.coverUrl),
+            backendKind: Value<String>(request.backendTarget.kind),
+            backendProfileId: Value<String?>(request.backendTarget.profileId),
+            fingerprint: Value<String>(request.backendTarget.fingerprint),
+            category: Value<String?>(request.backendTarget.category),
+            targetSourceId: Value<int?>(request.targetSourceId),
+            organizationPolicy: const Value<String>('library'),
+            subtitlePolicy: Value<String>(request.subtitlePolicy.name),
+            lifecycle: const Value<String>(VideoDownloadJobLifecycle.active),
+            stage: const Value<String>(VideoDownloadJobStage.enqueue),
+            priority: Value<int>(request.priority),
+            maxAttempts: Value<int>(request.maxAttempts),
+            createdAt: Value<int>(now),
+            updatedAt: Value<int>(now),
+          ),
         );
-    if (existing == null || !await _isOrphanedFromSource(existing)) {
-      return null;
-    }
-    await database.updateVideoDownloadJob(
-      existing.jobId,
-      VideoDownloadJobsCompanion(
-        targetSourceId: Value<int?>(request.targetSourceId),
-        updatedAt: Value<int>(_now().millisecondsSinceEpoch),
-      ),
+        return (jobId: jobId, revived: false);
+      },
     );
-    await retryJob(existing.jobId);
-    return existing.jobId;
+    if (claim.revived) {
+      await retryJob(claim.jobId);
+    } else {
+      wake();
+    }
+    return claim.jobId;
   }
 
   /// 任务停在 failed / needsAttention、文件还没落进来源、而目标来源已失效。
@@ -1241,6 +1389,15 @@ class VideoDownloadPipelineService {
           'selection contains an index absent from metainfo',
         );
       }
+      // 原盘只能整张下（BUG-4245）：选了盘里任何一个文件就补齐整张盘，半张盘既
+      // 播不了也入不了库。
+      selectedFileIndexes = expandDownloadSelectionToWholeDiscs(
+        selectedFileIndexes,
+        <int, String>{
+          for (final InspectedTorrentFile file in metainfo.files)
+            file.index: file.path,
+        },
+      );
       // 选中了全部文件 = 整颗 torrent：按普通任务建。否则落库的「选择」没有
       // 一个跳过项，add 阶段 [_applyPersistedFileSelection] 会判它不完整而卡死。
       if (selectedFileIndexes.containsAll(available)) {
@@ -1277,9 +1434,11 @@ class VideoDownloadPipelineService {
         !request.importAfterDownload &&
         _releasesPackSlot(duplicate);
     if (duplicate != null && !waitsForPackHolder) {
-      throw VideoDownloadPipelineActionRequired(
+      throw VideoDownloadAlreadyQueued(
         'This torrent is already managed by job ${duplicate.jobId}; '
         'remove that task before selecting another volume from the same pack',
+        existingJobId: duplicate.jobId,
+        existingLifecycle: duplicate.lifecycle,
       );
     }
     await _rejectOverlappingPackSelection(
@@ -1427,6 +1586,8 @@ class VideoDownloadPipelineService {
       if (overlaps) {
         throw VideoDownloadAlreadyQueued(
           'The selected files are already queued by job ${sibling.jobId}',
+          existingJobId: sibling.jobId,
+          existingLifecycle: sibling.lifecycle,
         );
       }
     }
@@ -1522,8 +1683,9 @@ class VideoDownloadPipelineService {
         'The selected download job no longer exists',
       );
     }
+    // 用户显式重试：种子从原后端消失（任何后端）就回 enqueue 在同一后端重建，
+    // 语义同 [resumeJob]；enqueue 的 _binding 会校验后端身份。
     final bool rewindToEnqueue =
-        job.backendKind == QbConnectionConfig.backendEmbedded &&
         job.stage == VideoDownloadJobStage.download &&
         (job.lastError ?? '').contains(videoDownloadMissingBackendTaskError);
     if (job.lifecycle == VideoDownloadJobLifecycle.failed ||
@@ -1575,11 +1737,28 @@ class VideoDownloadPipelineService {
 
   /// Resumes a user-paused durable job and its exact backend task.
   ///
-  /// Embedded tasks whose fast-resume entry disappeared are rewound to the
-  /// enqueue stage so the original selected resource is recreated. Other
-  /// backends must still expose the recorded task; silently switching backend
-  /// instances would resume or create the wrong torrent.
+  /// A download-stage task missing from its backend (embedded fast-resume
+  /// loss, a paused task never migrated to a `fushi_host`, a torrent removed
+  /// in qBittorrent) is rewound to the enqueue stage so the original selected
+  /// resource is recreated on the **same** validated backend instance; the
+  /// backend identity check still refuses to act on a different downloader.
   Future<void> resumeJob(String jobId) async {
+    await _resumeJob(jobId, _BackendTorrentLookup());
+    wake();
+  }
+
+  /// 批量版 [resumeJob]：整批共用一次后端枚举（HBK-AUDIT-025——逐条调
+  /// [resumeJob] 时每条都要把整个后端的种子列一遍，N 条 × M 颗）。单条失败不
+  /// 中断整批；返回失败的 jobId → 错误（成功的不在表里）。整批结束才唤醒一次
+  /// 调度（逐条唤醒会让 drain 与批内后续恢复交错，各自再列一遍后端）。
+  Future<Map<String, Object>> resumeJobs(Iterable<String> jobIds) async {
+    final List<String> ids = jobIds.toList(growable: false);
+    final Map<String, Object> failures = await _runJobBatch(ids, _resumeJob);
+    if (failures.length < ids.length) wake();
+    return failures;
+  }
+
+  Future<void> _resumeJob(String jobId, _BackendTorrentLookup lookup) async {
     final VideoDownloadJobRow? job = await database.getVideoDownloadJob(jobId);
     if (job == null) {
       throw const VideoDownloadPipelineActionRequired(
@@ -1599,8 +1778,7 @@ class VideoDownloadPipelineService {
       final VideoDownloadBackendBinding? binding = await backendResolver(job);
       _validateBackendBinding(job, binding);
       final TorrentBackend backend = binding!.backend;
-      final bool backendTaskExists =
-          await _findBackendTorrent(backend, torrentId) != null;
+      final bool backendTaskExists = await lookup.contains(backend, torrentId);
       if (backendTaskExists) {
         if (backend is TorrentPauseBackend && backend.pauseControlAvailable) {
           final bool resumed = await backend.resumeTorrent(torrentId);
@@ -1610,16 +1788,15 @@ class VideoDownloadPipelineService {
             );
           }
         }
-      } else if (job.backendKind == QbConnectionConfig.backendEmbedded &&
-          job.stage == VideoDownloadJobStage.download) {
-        rewindToEnqueue = true;
       } else if (job.stage == VideoDownloadJobStage.download) {
-        throw const VideoDownloadPipelineActionRequired(
-          'The torrent is no longer available in the original backend',
-        );
+        // 用户显式「继续」，原后端上却没有这颗种子（内置引擎 fast-resume 丢失、
+        // 迁到 fushi_host 前就暂停而没移植、外接 qB 里被删）：回到 enqueue 在
+        // **同一个**后端上按任务原选的资源重建。上面的 _validateBackendBinding
+        // 与 enqueue 的 _binding 都按 kind/profile/fingerprint 校验，不会换到
+        // 另一台下载器；自动观察路径（_observeDownload）仍只对内置引擎重建。
+        rewindToEnqueue = true;
       }
-    } else if (job.backendKind == QbConnectionConfig.backendEmbedded &&
-        job.stage == VideoDownloadJobStage.download) {
+    } else if (job.stage == VideoDownloadJobStage.download) {
       rewindToEnqueue = true;
     }
 
@@ -1637,7 +1814,6 @@ class VideoDownloadPipelineService {
         'The download job changed while it was being resumed',
       );
     }
-    wake();
   }
 
   /// Cancels Fushi's durable workflow without deleting downloaded data.
@@ -1682,6 +1858,113 @@ class VideoDownloadPipelineService {
       if (current?.lifecycle == VideoDownloadJobLifecycle.cancelled) return;
       throw const VideoDownloadPipelineActionRequired(
         'The download job changed while it was being cancelled',
+      );
+    }
+  }
+
+  /// 停止一个**已完成**任务的做种（BUG-5072）：在它自己绑定的后端上把那颗
+  /// 种子按用户显式暂停（内置引擎 = `pauseTorrentByUser`，记进跨会话持久的
+  /// user_paused 集，上传策略下一轮不会把它恢复；外接 qb 是 stop；`fushi_host`
+  /// 由对端引擎执行同一原语）。
+  ///
+  /// 任务生命周期保持 `completed` 不动：做种与否只是后端种子的状态，真相在
+  /// 后端（快照的 paused 态），持久任务行不存镜像。后端按任务行的
+  /// kind/profile/fingerprint 校验（[_validateBackendBinding]），设置已切到别的
+  /// 后端时拒绝，不会去另一台下载器上暂停同 hash 的种子。
+  Future<void> pauseSeedingJob(String jobId) => _setCompletedJobSeedingPaused(
+    jobId,
+    _BackendTorrentLookup(),
+    paused: true,
+  );
+
+  /// 恢复 [pauseSeedingJob] 停掉的做种（用户显式恢复，清掉 user_paused 记录；
+  /// 做种超限的种子仍会被上传策略按策略语义再停）。
+  Future<void> resumeSeedingJob(String jobId) => _setCompletedJobSeedingPaused(
+    jobId,
+    _BackendTorrentLookup(),
+    paused: false,
+  );
+
+  /// 批量版 [pauseSeedingJob]：整批共用一次后端枚举（HBK-AUDIT-025）。单条
+  /// 失败不中断整批；返回失败的 jobId → 错误（成功的不在表里）。
+  Future<Map<String, Object>> pauseSeedingJobs(Iterable<String> jobIds) =>
+      _runJobBatch(
+        jobIds,
+        (String jobId, _BackendTorrentLookup lookup) =>
+            _setCompletedJobSeedingPaused(jobId, lookup, paused: true),
+      );
+
+  /// 批量版 [resumeSeedingJob]，语义同 [pauseSeedingJobs]。
+  Future<Map<String, Object>> resumeSeedingJobs(Iterable<String> jobIds) =>
+      _runJobBatch(
+        jobIds,
+        (String jobId, _BackendTorrentLookup lookup) =>
+            _setCompletedJobSeedingPaused(jobId, lookup, paused: false),
+      );
+
+  /// 串行跑一批单条动作，共用同一个 [_BackendTorrentLookup]：同一后端整批只
+  /// 枚举一次。串行是有意的——这些动作落到同一后端与同一张表的 CAS 上。
+  static Future<Map<String, Object>> _runJobBatch(
+    Iterable<String> jobIds,
+    Future<void> Function(String jobId, _BackendTorrentLookup lookup) action,
+  ) async {
+    final _BackendTorrentLookup lookup = _BackendTorrentLookup();
+    final Map<String, Object> failures = <String, Object>{};
+    for (final String jobId in jobIds) {
+      try {
+        await action(jobId, lookup);
+      } on Object catch (error) {
+        failures[jobId] = error;
+      }
+    }
+    return failures;
+  }
+
+  Future<void> _setCompletedJobSeedingPaused(
+    String jobId,
+    _BackendTorrentLookup lookup, {
+    required bool paused,
+  }) async {
+    final VideoDownloadJobRow? job = await database.getVideoDownloadJob(jobId);
+    if (job == null) {
+      throw const VideoDownloadPipelineActionRequired(
+        'The selected download job no longer exists',
+      );
+    }
+    if (job.lifecycle != VideoDownloadJobLifecycle.completed) {
+      throw const VideoDownloadPipelineActionRequired(
+        'Only completed download jobs can pause or resume seeding',
+      );
+    }
+    final String torrentId = (job.backendTaskId ?? job.torrentHash ?? '')
+        .trim()
+        .toLowerCase();
+    if (torrentId.isEmpty) {
+      throw const VideoDownloadPipelineActionRequired(
+        'This download job has no torrent in the download backend',
+      );
+    }
+    final VideoDownloadBackendBinding? binding = await backendResolver(job);
+    _validateBackendBinding(job, binding);
+    final TorrentBackend backend = binding!.backend;
+    if (backend is! TorrentPauseBackend || !backend.pauseControlAvailable) {
+      throw const VideoDownloadPipelineActionRequired(
+        'The original download backend cannot pause or resume seeding',
+      );
+    }
+    if (!await lookup.contains(backend, torrentId)) {
+      throw const VideoDownloadPipelineActionRequired(
+        'The torrent is no longer available in the original backend',
+      );
+    }
+    final bool ok = paused
+        ? await backend.pauseTorrent(torrentId)
+        : await backend.resumeTorrent(torrentId);
+    if (!ok) {
+      throw VideoDownloadPipelineActionRequired(
+        paused
+            ? 'The original download backend could not pause seeding'
+            : 'The original download backend could not resume seeding',
       );
     }
   }
@@ -2138,7 +2421,23 @@ class VideoDownloadPipelineService {
     if (_disposed || _timer != null) return;
     wake();
     _timer = Timer.periodic(pollInterval, (_) => wake());
+    if (!_companionRepairStarted) {
+      _companionRepairStarted = true;
+      // 存量修复（外挂件早先不跟视频走）：每个进程启动跑一次，失败只记日志。
+      unawaited(
+        relocateStrandedReleaseCompanions().then(
+          (_) {},
+          onError: (Object error, StackTrace stack) => engineLog.log(
+            'VideoDownloadCompanions',
+            'Stranded release companion repair failed: $error',
+            stack,
+          ),
+        ),
+      );
+    }
   }
+
+  bool _companionRepairStarted = false;
 
   void wake() {
     if (_disposed || _running) return;
@@ -2882,17 +3181,10 @@ class VideoDownloadPipelineService {
     final List<TorrentFileEntry> files = await backend.listFiles(hash);
     _ensureLeaseHeld();
     if (files.isEmpty) return;
-    final String? sharedRoot = videoDownloadSharedRoot(files);
-    final Set<int> extras = <int>{
-      for (final TorrentFileEntry file in files)
-        if (isVideoDownloadExtraFile(file.name, sharedRoot: sharedRoot))
-          file.index,
-    };
-    final bool keepsMainVideo = files.any(
-      (TorrentFileEntry file) =>
-          !extras.contains(file.index) && isVideoDownloadVideoFile(file.name),
-    );
-    if (extras.isEmpty || !keepsMainVideo) {
+    // 原盘按整盘判、永远留一份正片（BUG-4245，见
+    // [videoDownloadSkippableExtraIndexes]）。
+    final Set<int> extras = videoDownloadSkippableExtraIndexes(files);
+    if (extras.isEmpty) {
       // 文件列表非空 = 元数据已知，这个结论不会再变。
       _extrasDecidedJobIds.add(job.jobId);
       return;
@@ -3071,6 +3363,10 @@ class VideoDownloadPipelineService {
         await _recordObservedSavePath(job, remoteSourceRoot);
       }
       await _markFilesOrganized(rows);
+      // 崩溃落在「视频已改名、外挂件还没改」之间时，重算的计划已配不上外挂件
+      // （两者不在同一目录了），按整理前的位置补搬。
+      await _relocateCompanionsDuringOrganize(job, binding.backend, hash);
+      rows = await database.getVideoDownloadJobFiles(job.jobId);
       await _advanceToSubtitle(job, rows);
       return;
     }
@@ -3095,6 +3391,11 @@ class VideoDownloadPipelineService {
       defaultSeasonNumber: job.season ?? 1,
       sourceRoot: source.rootPath,
       pathMapping: mapping,
+      legacyUnderscoreNames: await _keepsLegacyOrganizationNames(
+        job,
+        rows,
+        source.rootPath,
+      ),
     );
     // 选择性任务（手动选文件 / 跳过特典）里没选的文件没下完或根本没下：
     // 不排布、不改名、不入库，否则半截文件会被当成已整理的正片或特典。
@@ -3167,9 +3468,315 @@ class VideoDownloadPipelineService {
     // `currentRelativePath`（已是来源根下的新相对路径）拼回旧下载目录，任务删除 /
     // 打开位置都会指向一个不存在的地方（BUG-3540）。
     await _recordObservedSavePath(job, planned.remoteSourceRoot);
+    await _relocateCompanionsDuringOrganize(job, binding.backend, hash);
     rows = await database.getVideoDownloadJobFiles(job.jobId);
     await _markFilesOrganized(rows);
     await _advanceToSubtitle(job, rows);
+  }
+
+  /// 整理阶段（持租约）里的外挂件补搬：失败只记日志，不让附属文件卡住任务。
+  Future<void> _relocateCompanionsDuringOrganize(
+    VideoDownloadJobRow job,
+    TorrentBackend backend,
+    String torrentId,
+  ) async {
+    try {
+      await _relocateStrandedCompanions(
+        job,
+        backend: backend,
+        torrentId: torrentId,
+        checkpoint: _ensureLeaseHeld,
+      );
+    } on VideoDownloadLeaseLost {
+      rethrow;
+    } on Object catch (error, stack) {
+      engineLog.log(
+        'VideoDownloadCompanions',
+        'Failed to relocate release companions of job ${job.jobId}: $error',
+        stack,
+      );
+    }
+  }
+
+  /// 存量修复：已整理过的任务里，随视频发布、却还留在原发布目录的外挂字幕 / 外挂
+  /// 音轨（整理器早先只排视频，外挂件原地不动），按与整理同一套配对与落位规则
+  /// （[planVideoReleaseCompanions]）补搬到视频旁边。流水线 [start] 时跑一次；
+  /// 幂等，可重复跑。返回本次搬动的文件数。
+  ///
+  /// 只看「整理已完成、没有 worker 会再改文件」的任务：已完成，或停在整理之后的
+  /// 阶段（字幕 / 入库 / 刮削，那些阶段不改名）。没有后端会话（种子已摘）、后端
+  /// 绑定对不上、视频已不在磁盘上的，跳过并记日志，不硬搬。
+  Future<int> relocateStrandedReleaseCompanions() async {
+    int moved = 0;
+    final List<String> movedFrom = <String>[];
+    for (final VideoDownloadJobRow job
+        in await database.getVideoDownloadJobs()) {
+      if (_disposed) break;
+      if (!videoDownloadJobUsesManagedSource(job)) continue;
+      if (job.lifecycle == VideoDownloadJobLifecycle.cancelled) continue;
+      if (job.lifecycle != VideoDownloadJobLifecycle.completed &&
+          !const <String>{
+            VideoDownloadJobStage.subtitle,
+            VideoDownloadJobStage.import,
+            VideoDownloadJobStage.scrape,
+          }.contains(job.stage)) {
+        continue;
+      }
+      try {
+        // 先只看行：没有可配对的滞留外挂件就不碰后端（绝大多数任务）。
+        final List<VideoDownloadJobFileRow> rows = await database
+            .getVideoDownloadJobFiles(job.jobId);
+        if (_strandedCompanionMoves(job, rows).isEmpty) continue;
+        final String torrentId = (job.backendTaskId ?? job.torrentHash ?? '')
+            .trim();
+        if (torrentId.isEmpty) {
+          engineLog.log(
+            'VideoDownloadCompanions',
+            'Skip job ${job.jobId}: stranded release companions but the '
+                'torrent is no longer attached to a backend',
+          );
+          continue;
+        }
+        final VideoDownloadBackendBinding? binding = await backendResolver(job);
+        _validateBackendBinding(job, binding);
+        moved += await _relocateStrandedCompanions(
+          job,
+          backend: binding!.backend,
+          torrentId: torrentId,
+          movedFrom: movedFrom,
+        );
+      } on Object catch (error, stack) {
+        engineLog.log(
+          'VideoDownloadCompanions',
+          'Skip job ${job.jobId}: failed to relocate release companions: '
+              '$error',
+          stack,
+        );
+      }
+    }
+    final Future<void> Function(List<String>)? hook =
+        onReleaseCompanionsRelocated;
+    if (hook != null && movedFrom.isNotEmpty) {
+      try {
+        await hook(movedFrom);
+      } catch (error, stack) {
+        engineLog.log(
+          'VideoDownloadPipelineService.onReleaseCompanionsRelocated',
+          error,
+          stack,
+        );
+      }
+    }
+    return moved;
+  }
+
+  /// 把 [job] 滞留在原位的外挂件经后端改名搬到视频旁（[_strandedCompanionMoves]），
+  /// 与整理同一条 `backend.renameFile` 路径（种子继续做种）。返回搬动数。
+  ///
+  /// 幂等：后端里的文件已经叫目标名（上一轮改名成功、没来得及写库）就只补写文件行；
+  /// 文件既不在原名也不在目标名、视频已不在磁盘上、目标已被别的文件占用的，跳过并记
+  /// 日志。[checkpoint] 在持租约的调用方里每步核一次租约。
+  Future<int> _relocateStrandedCompanions(
+    VideoDownloadJobRow job, {
+    required TorrentBackend backend,
+    required String torrentId,
+    void Function()? checkpoint,
+    List<String>? movedFrom,
+  }) async {
+    final List<VideoDownloadJobFileRow> rows = await database
+        .getVideoDownloadJobFiles(job.jobId);
+    final List<VideoCompanionMove> moves = _strandedCompanionMoves(job, rows);
+    if (moves.isEmpty) return 0;
+    final Map<int, VideoDownloadJobFileRow> byIndex =
+        <int, VideoDownloadJobFileRow>{
+          for (final VideoDownloadJobFileRow row in rows)
+            if (row.backendFileIndex != null) row.backendFileIndex!: row,
+        };
+    final Map<int, String> backendNames = <int, String>{
+      for (final TorrentFileEntry file in await backend.listFiles(torrentId))
+        file.index: _portableRelative(file.name),
+    };
+    checkpoint?.call();
+    int moved = 0;
+    for (final VideoCompanionMove move in moves) {
+      checkpoint?.call();
+      final VideoDownloadJobFileRow? owner =
+          byIndex[move.ownerBackendFileIndex];
+      final VideoDownloadJobFileRow? row = byIndex[move.backendFileIndex];
+      if (owner == null || row == null) continue;
+      final String ownerPath = owner.finalAbsolutePath!;
+      if (!await File(ownerPath).exists()) {
+        engineLog.log(
+          'VideoDownloadCompanions',
+          'Skip ${move.originalRelativePath} of job ${job.jobId}: its video '
+              'is no longer on disk ($ownerPath)',
+        );
+        continue;
+      }
+      // 来源根 = 视频落位路径去掉它的目标相对路径（整理后种子的保存位置）。
+      final String root = _stripRelative(
+        ownerPath,
+        _portableRelative(owner.targetRelativePath!),
+      );
+      final String finalPath = p.normalize(
+        p.joinAll(<String>[root, ...move.targetRelativePath.split('/')]),
+      );
+      final String? backendName = backendNames[move.backendFileIndex];
+      final bool alreadyRenamed = backendName == move.targetRelativePath;
+      if (!alreadyRenamed) {
+        if (backendName != _portableRelative(move.originalRelativePath)) {
+          engineLog.log(
+            'VideoDownloadCompanions',
+            'Skip ${move.originalRelativePath} of job ${job.jobId}: the '
+                'backend reports it as ${backendName ?? '<missing>'}',
+          );
+          continue;
+        }
+        if (await File(finalPath).exists()) {
+          engineLog.log(
+            'VideoDownloadCompanions',
+            'Skip ${move.originalRelativePath} of job ${job.jobId}: target '
+                'already exists ($finalPath)',
+          );
+          continue;
+        }
+        final TorrentStorageResult renamed = await backend.renameFile(
+          torrentId,
+          move.backendFileIndex,
+          move.targetRelativePath,
+        );
+        checkpoint?.call();
+        if (!renamed.ok) {
+          engineLog.log(
+            'VideoDownloadCompanions',
+            'Failed to move ${move.originalRelativePath} of job ${job.jobId}: '
+                '${renamed.error ?? 'backend file rename failed'}',
+          );
+          continue;
+        }
+      }
+      await database.updateVideoDownloadJobFile(
+        row.id,
+        VideoDownloadJobFilesCompanion(
+          currentRelativePath: Value<String>(move.targetRelativePath),
+          targetRelativePath: Value<String?>(move.targetRelativePath),
+          finalAbsolutePath: Value<String?>(finalPath),
+          kind: const Value<String>(videoDownloadCompanionFileKind),
+          status: const Value<String>(VideoDownloadJobFileStatus.organized),
+          updatedAt: Value<int>(_now().millisecondsSinceEpoch),
+        ),
+      );
+      // 上一轮已改名、没来得及写库的也报：那一轮的通知同样没发出去。
+      movedFrom?.add(
+        p.normalize(
+          p.joinAll(<String>[
+            root,
+            ..._portableRelative(move.originalRelativePath).split('/'),
+          ]),
+        ),
+      );
+      moved++;
+    }
+    return moved;
+  }
+
+  /// 种子内相对路径统一成 `/` 分隔、去掉开头的分隔符。
+  static String _portableRelative(String value) =>
+      value.replaceAll(r'\', '/').replaceFirst(RegExp(r'^/+'), '');
+
+  /// [absolute] 去掉结尾的相对路径 [relative]（`/` 分隔）后的目录。
+  static String _stripRelative(String absolute, String relative) {
+    String dir = p.normalize(absolute);
+    final int depth = relative
+        .split('/')
+        .where((String s) => s.isNotEmpty)
+        .length;
+    for (int i = 0; i < depth; i++) {
+      dir = p.dirname(dir);
+    }
+    return dir;
+  }
+
+  /// [rows] 里还留在原位、能配上一个已落位视频的外挂件（纯计算，不碰磁盘 / 后端）。
+  ///
+  /// 视频行取 `video` / `extra`（特典视频的外挂字幕同样跟走）且已落位（当前路径 =
+  /// 目标路径）；配对按它们**整理前**的位置（`originalRelativePath`）。候选是选中的、
+  /// 当前路径仍是原路径的行，且二者之一：没有整理目标（整理器早先不排外挂件的存量
+  /// 任务），或是已落过外挂件意图（[videoDownloadCompanionFileKind]、目标 ≠ 当前）却
+  /// 没改成名的行——整理在「视频已改名、外挂件还没改」之间崩溃后，重算的计划配不上
+  /// 外挂件，旧意图留在行上，不认它就永远滞留。这类行自己的旧目标不算占用。
+  static List<VideoCompanionMove> _strandedCompanionMoves(
+    VideoDownloadJobRow job,
+    List<VideoDownloadJobFileRow> rows,
+  ) {
+    const String Function(String) norm = _portableRelative;
+    final List<VideoCompanionAnchor> videos = <VideoCompanionAnchor>[
+      for (final VideoDownloadJobFileRow row in rows)
+        if ((row.kind == 'video' || row.kind == 'extra') &&
+            row.selected &&
+            row.backendFileIndex != null &&
+            row.targetRelativePath != null &&
+            (row.finalAbsolutePath?.trim().isNotEmpty ?? false) &&
+            norm(row.currentRelativePath) == norm(row.targetRelativePath!))
+          VideoCompanionAnchor(
+            backendFileIndex: row.backendFileIndex!,
+            sourceRelativePath: row.originalRelativePath,
+            targetRelativePath: norm(row.targetRelativePath!),
+          ),
+    ];
+    if (videos.isEmpty) return const <VideoCompanionMove>[];
+    bool unmovedIntent(VideoDownloadJobFileRow row) =>
+        row.kind == videoDownloadCompanionFileKind &&
+        row.targetRelativePath != null &&
+        norm(row.targetRelativePath!) != norm(row.currentRelativePath);
+    final List<VideoDownloadJobFileRow> candidateRows =
+        <VideoDownloadJobFileRow>[
+          for (final VideoDownloadJobFileRow row in rows)
+            if (row.kind != 'video' &&
+                row.kind != 'extra' &&
+                row.selected &&
+                row.backendFileIndex != null &&
+                (row.targetRelativePath == null || unmovedIntent(row)) &&
+                norm(row.currentRelativePath) ==
+                    norm(row.originalRelativePath) &&
+                videoReleaseCompanionKindOf(row.originalRelativePath) != null)
+              row,
+        ];
+    if (candidateRows.isEmpty) return const <VideoCompanionMove>[];
+    final Set<int> candidateIds = <int>{
+      for (final VideoDownloadJobFileRow row in candidateRows) row.id,
+    };
+    final List<VideoCompanionCandidate> candidates = <VideoCompanionCandidate>[
+      for (final VideoDownloadJobFileRow row in candidateRows)
+        VideoCompanionCandidate(
+          backendFileIndex: row.backendFileIndex!,
+          relativePath: row.originalRelativePath,
+        ),
+    ];
+    final List<String?> persistedTargets = <String?>[
+      for (final VideoDownloadJobFileRow row in rows) row.targetRelativePath,
+    ];
+    return planVideoReleaseCompanions(
+      videos: videos,
+      candidates: candidates,
+      reservedTargets: <String>[
+        for (final VideoDownloadJobFileRow row in rows) ...<String>[
+          norm(row.currentRelativePath),
+          if (row.targetRelativePath case final String target
+              when !candidateIds.contains(row.id))
+            norm(target),
+        ],
+      ],
+      // 非法字符替身沿用这条任务落过的意图（与视频同一套，见
+      // [videoOrganizationKeepsLegacyNames]，意图已落过，不看磁盘）。
+      legacyUnderscoreNames: videoOrganizationKeepsLegacyNames(
+        title: job.title,
+        year: job.year,
+        persistedTargets: persistedTargets,
+        legacyRootExists: false,
+        currentRootExists: false,
+      ),
+    );
   }
 
   /// 手动「按域入库」任务的 organize：不重命名、不搬进受管视频来源，只把后端
@@ -3460,6 +4067,38 @@ class VideoDownloadPipelineService {
     return await database.getVideoDownloadJob(job.jobId) ?? job;
   }
 
+  /// 这条任务的整理是否沿用旧的 `_` 替身（判据见
+  /// [videoOrganizationKeepsLegacyNames]）：已落过的整理意图（崩溃重放）优先，
+  /// 其次看来源库根下哪种规则的作品目录已经存在。
+  Future<bool> _keepsLegacyOrganizationNames(
+    VideoDownloadJobRow job,
+    List<VideoDownloadJobFileRow> rows,
+    String sourceRoot,
+  ) async {
+    Future<bool> rootExists({required bool legacy}) async {
+      try {
+        return await Directory(
+          p.join(
+            sourceRoot,
+            videoOrganizationDisplayRoot(job.title, job.year, legacy: legacy),
+          ),
+        ).exists();
+      } on FormatException {
+        return false;
+      }
+    }
+
+    return videoOrganizationKeepsLegacyNames(
+      title: job.title,
+      year: job.year,
+      persistedTargets: <String?>[
+        for (final VideoDownloadJobFileRow row in rows) row.targetRelativePath,
+      ],
+      legacyRootExists: await rootExists(legacy: true),
+      currentRootExists: await rootExists(legacy: false),
+    );
+  }
+
   Future<void> _persistOrganizationIntent(
     VideoDownloadJobRow job,
     VideoOrganizationPlan plan,
@@ -3484,8 +4123,17 @@ class VideoDownloadPipelineService {
           finalAbsolutePath: Value<String?>(file.finalLocalPath),
           // 同包并列作品也是 `video`，靠「无集号」区分（见
           // [isVideoDownloadSiblingWorkRow]）。
+          // 原盘里的文件（BUG-4245）不是散装视频：`other`，入库按整盘走
+          // （[videoDownloadJobDiscs] 从路径认回盘）。
+          // 随视频发布的外挂字幕 / 外挂音轨：[videoDownloadCompanionFileKind]，
+          // 不当视频入库、不配字幕、不刮削。
           kind: Value<String>(
-            file.targetRelativePath.contains('/Extras/') && !file.siblingWork
+            file.companion != null
+                ? videoDownloadCompanionFileKind
+                : file.disc != null
+                ? 'other'
+                : file.targetRelativePath.contains('/Extras/') &&
+                      !file.siblingWork
                 ? 'extra'
                 : 'video',
           ),
@@ -3563,12 +4211,50 @@ class VideoDownloadPipelineService {
       await _advance(job, VideoDownloadJobStage.import);
       return;
     }
-    if (subtitleRegistry == null) {
+    // 来源集合按「这一轮」借：宿主运行期间改了 key / 开关，下一轮字幕阶段就用新的；
+    // 这一轮借到的用到本阶段结束，期间配置再变也不会被拔掉。
+    final VideoSubtitleRegistryLease? lease = subtitleRegistrySource?.acquire();
+    if (lease == null) {
       if (policy == VideoDownloadSubtitlePolicy.required) {
         throw const VideoDownloadPipelineActionRequired(
           'Required subtitles are not configured on this device',
         );
       }
+      await _advance(job, VideoDownloadJobStage.import);
+      return;
+    }
+    engineLog.logDiagnostic(
+      'VideoDownloadPipeline',
+      'subtitle stage ${job.jobId}: sources '
+          '${lease.registry.providers.map((VideoSubtitleProvider p) => p.id).join('+')}',
+    );
+    try {
+      await _installSubtitlesWith(
+        job,
+        policy,
+        lease.registry,
+        _subtitleLanguages(),
+      );
+    } finally {
+      lease.release();
+    }
+  }
+
+  Future<void> _installSubtitlesWith(
+    VideoDownloadJobRow job,
+    VideoDownloadSubtitlePolicy policy,
+    VideoSubtitleRegistry subtitleRegistry,
+    VideoDownloadSubtitleLanguages languages,
+  ) async {
+    final List<String> preferredSubtitleLanguages = languages.preferred;
+    // 只有原盘、没有散装视频（BUG-4245）：外挂字幕没有挂靠对象——盘的字幕是盘上
+    // 自带的 PGS 轨，库里的成员是 `.mpls` / DVD title。不搜、不按 required 判失败。
+    // 判据是显式的「有原盘且没有 video 行」：没有原盘、video 行又恰好没落盘路径
+    // 的任务不在此列，仍走下面的 required 语义，不静默推进。
+    final List<VideoDownloadJobFileRow> stageRows = await database
+        .getVideoDownloadJobFiles(job.jobId);
+    if (!stageRows.any((VideoDownloadJobFileRow row) => row.kind == 'video') &&
+        videoDownloadJobDiscs(stageRows).isNotEmpty) {
       await _advance(job, VideoDownloadJobStage.import);
       return;
     }
@@ -3659,7 +4345,7 @@ class VideoDownloadPipelineService {
       try {
         final File video = File(file.finalAbsolutePath!);
         final ProviderBatchResult<VideoSubtitleCandidate> result =
-            await subtitleRegistry!.search(
+            await subtitleRegistry.search(
               VideoSubtitleSearchRequest(
                 media: _mediaReference(
                   job,
@@ -3678,7 +4364,7 @@ class VideoDownloadPipelineService {
             );
         _ensureLeaseHeld();
         if (result.items.isEmpty) {
-          final String message = subtitleRegistry!.describeEmptySearch(result);
+          final String message = subtitleRegistry.describeEmptySearch(result);
           await _recordUnavailableSubtitle(job, file, subtitleId, message);
           if (policy == VideoDownloadSubtitlePolicy.required) {
             throw VideoDownloadPipelineActionRequired(message);
@@ -3717,6 +4403,8 @@ class VideoDownloadPipelineService {
         if (candidate == null) {
           final ({_VerifiedSubtitleBytes? picked, String? reason}) selection =
               await _selectVerifiedSubtitle(
+                subtitleRegistry: subtitleRegistry,
+                languages: languages,
                 candidates: result.items,
                 videoPath: video.path,
                 explicitLanguage: perWorkLanguage,
@@ -3771,7 +4459,7 @@ class VideoDownloadPipelineService {
         // 自动路径已经在校验时下过一次字节，直接复用——校验不该让每条字幕多下
         // 一遍。手动/续跑路径没验过，这里才真去下。
         final VideoSubtitleDownload download =
-            verified?.download ?? await subtitleRegistry!.download(candidate);
+            verified?.download ?? await subtitleRegistry.download(candidate);
         _ensureLeaseHeld();
         // 打包源（SubDL 的 zip）的候选名只是下载前的猜测 `<release>.srt`，真实扩展名
         // 要解包后才知道：sidecar 扩展名以 `download.fileName` 为准（空才回退候选名），
@@ -3887,6 +4575,8 @@ class VideoDownloadPipelineService {
   /// 探测失败就拒收**。
   Future<({_VerifiedSubtitleBytes? picked, String? reason})>
   _selectVerifiedSubtitle({
+    required VideoSubtitleRegistry subtitleRegistry,
+    required VideoDownloadSubtitleLanguages languages,
     required List<VideoSubtitleCandidate> candidates,
     required String videoPath,
     String? explicitLanguage,
@@ -3905,9 +4595,9 @@ class VideoDownloadPipelineService {
     // 只是排在后面。
     final String? preferredLanguage = resolveSubtitleDownloadLanguage(
       explicitSubtitlePreference:
-          explicitLanguage ?? preferredSubtitleLanguages.firstOrNull,
+          explicitLanguage ?? languages.preferred.firstOrNull,
       contentMetadataLanguage: facts.primaryAudioLanguage,
-      globalDefaultContentLanguage: defaultContentLanguage,
+      globalDefaultContentLanguage: languages.defaultContentLanguage,
     );
     final List<VideoSubtitleCandidate> ordered = rankByPreferredLanguage(
       candidates,
@@ -3923,7 +4613,7 @@ class VideoDownloadPipelineService {
       final VideoSubtitleCandidate candidate = ordered[i];
       final VideoSubtitleDownload download;
       try {
-        download = await subtitleRegistry!.download(candidate);
+        download = await subtitleRegistry.download(candidate);
       } on Object catch (error) {
         // 单条下载失败不该中断整轮筛选——下一条可能好好的。
         lastDownloadError = _safeError(error.toString());
@@ -4318,22 +5008,30 @@ class VideoDownloadPipelineService {
     }
     final bool legacy = job.organizationPolicy == 'legacy';
     final MediaSourceRow? source = legacy ? null : await _managedSource(job);
+    final List<VideoDownloadJobFileRow> allRows = await database
+        .getVideoDownloadJobFiles(job.jobId);
     final List<VideoDownloadJobFileRow> files =
-        (await database.getVideoDownloadJobFiles(job.jobId))
+        allRows
             .where(
               (VideoDownloadJobFileRow row) =>
                   row.kind == 'video' && row.finalAbsolutePath != null,
             )
             .toList()
           ..sort(_compareJobFiles);
-    if (files.isEmpty) {
+    // 整盘落位的原盘（BUG-4245）：按盘入库，不当散装视频逐文件建条目。
+    final List<VideoDownloadJobDisc> discs = legacy
+        ? const <VideoDownloadJobDisc>[]
+        : videoDownloadJobDiscs(allRows);
+    if (files.isEmpty && discs.isEmpty) {
       throw const VideoDownloadPipelineActionRequired(
         'No organized video files are available for import',
       );
     }
     final Map<int, String> bookUidByFileId = <int, String>{};
     int? collectionId;
-    if (job.mediaKind == VideoMetadataMediaKind.tv.name) {
+    if (files.isEmpty) {
+      // 只有原盘：没有散装视频要建条目、也没有任务合集。
+    } else if (job.mediaKind == VideoMetadataMediaKind.tv.name) {
       // 同包并列作品（kg41f2PGdC）不进任务合集，见 [_importSiblingWorks]。
       final List<VideoDownloadJobFileRow> episodes = <VideoDownloadJobFileRow>[
         for (final VideoDownloadJobFileRow file in files)
@@ -4458,14 +5156,26 @@ class VideoDownloadPipelineService {
         await _videoRepository.updateSubtitleSource(uid, subtitle.finalPath);
       }
     }
+    final _DiscImportOutcome discOutcome = await _importDiscs(discs, source);
+    _ensureLeaseHeld();
     final int now = _now().millisecondsSinceEpoch;
-    for (final VideoDownloadJobFileRow file in files) {
+    for (final int fileId in <int>{
+      for (final VideoDownloadJobFileRow file in files) file.id,
+      for (final VideoDownloadJobDisc disc in discs) ...disc.fileIds,
+    }) {
       await database.updateVideoDownloadJobFile(
-        file.id,
+        fileId,
         VideoDownloadJobFilesCompanion(
           status: const Value<String>(VideoDownloadJobFileStatus.imported),
           updatedAt: Value<int>(now),
         ),
+      );
+    }
+    if (discOutcome.failed.isNotEmpty) {
+      // IFO 两份都坏的 DVD：盘已原样落位，但读不出标题、进不了库。显式报出来，
+      // 不当成完成（其余盘与散装视频已入库，重放时幂等）。
+      throw VideoDownloadPipelineActionRequired(
+        'Downloaded DVD could not be read: ${discOutcome.failed.join('; ')}',
       );
     }
     if (collectionId != null) {
@@ -4478,8 +5188,20 @@ class VideoDownloadPipelineService {
       );
     }
     database.notifyVideoLibraryChanged();
+    if (source != null) await _handOffReleaseAudio(source, allRows, job.jobId);
     // 已确认的 MAL/TMDB 身份直接刮削；无身份作品留给媒体库自动识别或人工确认。
-    if (legacy || _confirmedMetadataLookup(job) == null) {
+    // 什么都没进库（只有 BD 镜像 / 读不出标题的半张盘：文件原样落位、不入库，
+    // BUG-4245）时也没有可刮的作品，任务按「已落位、未入库」完成。
+    if (legacy ||
+        _confirmedMetadataLookup(job) == null ||
+        (files.isEmpty && !discOutcome.anyImported)) {
+      if (files.isEmpty && !discOutcome.anyImported) {
+        engineLog.log(
+          'VideoDownloadPipeline',
+          'Job ${job.jobId}: disc payload placed but not imported '
+              '(${discOutcome.unreadable.join(', ')})',
+        );
+      }
       await _releaseLeaseWith(
         () => database.completeVideoDownloadJob(
           jobId: job.jobId,
@@ -4490,6 +5212,42 @@ class VideoDownloadPipelineService {
       return;
     }
     await _advance(job, VideoDownloadJobStage.scrape, nowAt: now);
+  }
+
+  /// 任务落位的原盘入库（BUG-4245）：与来源扫描器同一个 [DiscLibraryImporter]，
+  /// 一张盘一个盘合集、一条入选标题一行（蓝光成员是 `.mpls`，DVD 是虚拟 title）。
+  /// 下载就是入库的明确意图，用户删过同名合集也重建（`restoreDissolvedGroups`）。
+  /// BD 镜像 / 读不出标题的盘不入库，记进 [_DiscImportOutcome.unreadable]。
+  Future<_DiscImportOutcome> _importDiscs(
+    List<VideoDownloadJobDisc> discs,
+    MediaSourceRow? source,
+  ) async {
+    if (discs.isEmpty) return const _DiscImportOutcome();
+    final DiscLibraryImporter importer = DiscLibraryImporter(database);
+    final DiscLibraryImportReport bluray = await importer.importBlurayDiscs(
+      <String>[
+        for (final VideoDownloadJobDisc disc in discs)
+          if (disc.isFolderBluray) disc.rootPath,
+      ],
+      sourceId: source?.id,
+      restoreDissolvedGroups: true,
+      onCollectionReady: onDiscCollectionImported,
+    );
+    _ensureLeaseHeld();
+    final DiscLibraryImportReport dvd = await importer.importDvdDiscs(
+      <String>[
+        for (final VideoDownloadJobDisc disc in discs)
+          if (!disc.isFolderBluray) disc.rootPath,
+      ],
+      sourceId: source?.id,
+      restoreDissolvedGroups: true,
+    );
+    _ensureLeaseHeld();
+    return _DiscImportOutcome(
+      anyImported: bluray.discs.isNotEmpty || dvd.discs.isNotEmpty,
+      failed: <String>[...bluray.failed, ...dvd.failed],
+      unreadable: <String>[...bluray.unreadable, ...dvd.unreadable],
+    );
   }
 
   /// 合集包里的并列作品（[isVideoDownloadSiblingWorkRow]，kg41f2PGdC）入库：
@@ -4538,6 +5296,72 @@ class VideoDownloadPipelineService {
   /// 读取兼容。与库内补刮同一判据 [videoDownloadJobConfirmedLookup]。
   VideoMetadataLookup? _confirmedMetadataLookup(VideoDownloadJobRow job) =>
       videoDownloadJobConfirmedLookup(job);
+
+  /// 把一条任务随发布的纯音频交给音乐库（[onReleaseAudioImported]）。没有钩子 / 没有
+  /// 纯音频时什么也不做；钩子抛错只记日志。
+  Future<void> _handOffReleaseAudio(
+    MediaSourceRow source,
+    List<VideoDownloadJobFileRow> rows,
+    String jobId,
+  ) async {
+    final Future<void> Function(MediaSourceRow, List<String>)? hook =
+        onReleaseAudioImported;
+    if (hook == null) return;
+    final List<String> audio = videoDownloadJobReleaseAudioPaths(
+      sourceRoot: source.rootPath,
+      files: rows,
+    );
+    if (audio.isEmpty) return;
+    try {
+      await hook(source, audio);
+    } catch (error, stack) {
+      engineLog.log(
+        'VideoDownloadPipelineService.onReleaseAudioImported($jobId)',
+        error,
+        stack,
+      );
+    }
+  }
+
+  /// 已入库任务的发布音频补交一遍（启动时调一次）：钩子是后加的，之前入库的任务里的
+  /// CD 从没交过；交接本身幂等（已被音乐来源覆盖的目录不再登记），重复调用无副作用。
+  /// 只看非 legacy、受管来源还在、至少有一个文件已入库的任务。返回交出音频的任务数。
+  Future<int> replayReleaseAudioHandOff() async {
+    if (onReleaseAudioImported == null) return 0;
+    int handed = 0;
+    for (final VideoDownloadJobRow job
+        in await database.getVideoDownloadJobs()) {
+      if (job.organizationPolicy == 'legacy') continue;
+      if (discoveryKindOfOrganizationPolicy(job.organizationPolicy) != null ||
+          downloadOnlyKindOfOrganizationPolicy(job.organizationPolicy) !=
+              null) {
+        continue;
+      }
+      final int? sourceId = job.targetSourceId;
+      if (sourceId == null) continue;
+      final MediaSourceRow? source = await database.getMediaSourceById(
+        sourceId,
+      );
+      if (source == null || source.mediaKind != 'video') continue;
+      final List<VideoDownloadJobFileRow> rows = await database
+          .getVideoDownloadJobFiles(job.jobId);
+      if (!rows.any(
+        (VideoDownloadJobFileRow r) =>
+            r.status == VideoDownloadJobFileStatus.imported,
+      )) {
+        continue;
+      }
+      if (videoDownloadJobReleaseAudioPaths(
+        sourceRoot: source.rootPath,
+        files: rows,
+      ).isEmpty) {
+        continue;
+      }
+      await _handOffReleaseAudio(source, rows, job.jobId);
+      handed++;
+    }
+    return handed;
+  }
 
   Future<void> _notifyDownloadOnlyCompleted(VideoDownloadJobRow job) async {
     final Future<void> Function(DiscoveryMediaKind, List<String>)? hook =
@@ -4670,10 +5494,11 @@ class VideoDownloadPipelineService {
     // 抢先按别的（重叠的）来源建了行、或旧行挂在已删来源上时，计划器按
     // `source_id` 过滤会看不到它们，整条任务就落成「映射不回来源」。
     final List<String> unindexed = <String>[];
+    // 整表只读一次建查表，不逐个文件 findByVideoPath（每次都整表读 + 逐行归一）。
+    // 循环里只改 source_id，不增删行，查表全程有效。
+    final VideoPathIndex pathIndex = await _videoRepository.videoPathIndex();
     for (final String importedPath in importedPaths) {
-      final VideoBookRow? book = await _videoRepository.findByVideoPath(
-        importedPath,
-      );
+      final VideoBookRow? book = pathIndex.find(importedPath);
       if (book == null) {
         unindexed.add(importedPath);
         continue;
@@ -4685,6 +5510,24 @@ class VideoDownloadPipelineService {
           '${source.id}',
         );
         await database.assignVideoBookSource(book.bookUid, source.id);
+      }
+    }
+    // 原盘（BUG-4245）的库行是盘上的标题（`.mpls` / DVD title），按盘根认回，
+    // 同样必须归托管来源。
+    final List<VideoDownloadJobDisc> discs = videoDownloadJobDiscs(rows);
+    if (discs.isNotEmpty) {
+      final Set<String> discRoots = <String>{
+        for (final VideoDownloadJobDisc disc in discs)
+          normalizeVideoPath(disc.rootPath),
+      };
+      for (final VideoBookRow book in await database.allVideoBooks()) {
+        final String? root = discRootForMemberPath(book.videoPath);
+        if (root == null || !discRoots.contains(normalizeVideoPath(root))) {
+          continue;
+        }
+        if (book.sourceId != source.id) {
+          await database.assignVideoBookSource(book.bookUid, source.id);
+        }
       }
     }
     _ensureLeaseHeld();
@@ -4702,9 +5545,16 @@ class VideoDownloadPipelineService {
       rows,
       works,
     );
-    // 与库内补刮 / 整源刮削同一个「任务 → 作品」判据（download_confirmed_identity）。
-    final VideoSourceScrapeWork? work = downloadJobWork(job, rows, works);
-    if (work == null) {
+    // 与库内补刮 / 整源刮削同一个「任务 → 作品」判据（download_confirmed_identity）：
+    // 散装视频的那一部 + 每张非特典原盘的盘作品（BUG-4245，多卷盘每卷一部）。
+    final List<VideoSourceScrapeWork> targets = downloadJobWorks(
+      job,
+      rows,
+      works,
+    );
+    final bool looseUnmapped =
+        importedPaths.isNotEmpty && downloadJobWork(job, rows, works) == null;
+    if (targets.isEmpty || looseUnmapped) {
       // 把「为什么」说出来：是计划器压根没看到这些文件（附件分类 / 归属），还是
       // 看到了却分在多个作品里且没有一个是本任务的合集。
       final String detail = pathMatches.isEmpty
@@ -4717,30 +5567,34 @@ class VideoDownloadPipelineService {
                 'none is collection ${job.collectionId}';
       throw VideoDownloadPipelineActionRequired(
         'Imported media could not be mapped exactly back to its managed '
-        'source: $detail',
+        'source: ${discs.isNotEmpty && importedPaths.isEmpty ? 'none of ${discs.length} downloaded disc(s) became a scrapable work of source ${source.id} (${works.length} work(s) planned)' : detail}',
       );
     }
-    final report = await scrapeCoordinator.scrapeImportedWork(
-      work,
-      lookup: lookup,
-    );
-    _ensureLeaseHeld();
-    database.notifyVideoLibraryChanged();
-    if (report.failedOnlyBecauseProviderUnavailable) {
-      // 资料源临时连不上（Jikan 504 之类）：文件已在库，身份已确认，过一会儿原样
-      // 再刮就行——走任务的退避重试，不停在「需要处理」。
-      throw VideoDownloadScrapeProviderUnavailable(report.errors.first.message);
-    }
-    if (report.cancelled ||
-        report.failedWorks > 0 ||
-        report.pendingConfirmations > 0 ||
-        report.succeededWorks == 0) {
-      final String message = report.errors.isNotEmpty
-          ? report.errors.first.message
-          : report.warnings.isNotEmpty
-          ? report.warnings.first.message
-          : 'Exact metadata scrape did not complete';
-      throw VideoDownloadPipelineActionRequired(message);
+    for (final VideoSourceScrapeWork work in targets) {
+      final report = await scrapeCoordinator.scrapeImportedWork(
+        work,
+        lookup: lookup,
+      );
+      _ensureLeaseHeld();
+      database.notifyVideoLibraryChanged();
+      if (report.failedOnlyBecauseProviderUnavailable) {
+        // 资料源临时连不上（Jikan 504 之类）：文件已在库，身份已确认，过一会儿原样
+        // 再刮就行——走任务的退避重试，不停在「需要处理」。
+        throw VideoDownloadScrapeProviderUnavailable(
+          report.errors.first.message,
+        );
+      }
+      if (report.cancelled ||
+          report.failedWorks > 0 ||
+          report.pendingConfirmations > 0 ||
+          report.succeededWorks == 0) {
+        final String message = report.errors.isNotEmpty
+            ? report.errors.first.message
+            : report.warnings.isNotEmpty
+            ? report.warnings.first.message
+            : 'Exact metadata scrape did not complete';
+        throw VideoDownloadPipelineActionRequired(message);
+      }
     }
     await _releaseLeaseWith(
       () => database.completeVideoDownloadJob(
@@ -5185,4 +6039,32 @@ extension on VideoMediaReference {
         bangumiId: bangumiId,
         externalIds: externalIds,
       );
+}
+
+/// 一批动作内「这颗种子还在不在这个后端」的查询表（HBK-AUDIT-025）。
+///
+/// 每个后端实例在一批里只 `listTorrents` 一次，之后按 info hash 查集合；不跨
+/// 批复用——批外的状态随时在变，缓存只活一次批量调用。只答「在不在」：批内
+/// 的暂停 / 恢复不增删种子，所以集合在整批里一直成立。枚举失败时这一后端的
+/// 每条都以同一个错误失败（与 [VideoDownloadPipelineService.loadTaskSnapshots]
+/// 按后端分组降级同口径），不会对同一个坏后端重试 N 次。
+final class _BackendTorrentLookup {
+  final Map<TorrentBackend, Future<Set<String>>> _hashes =
+      Map<TorrentBackend, Future<Set<String>>>.identity();
+
+  Future<bool> contains(TorrentBackend backend, String torrentId) async {
+    final String id = torrentId.trim().toLowerCase();
+    if (id.isEmpty) return false;
+    final Set<String> hashes = await _hashes.putIfAbsent(
+      backend,
+      () async => <String>{
+        for (final TorrentSnapshot snapshot
+            in await VideoDownloadPipelineService._listBackendTorrentsForJobs(
+              backend,
+            ))
+          snapshot.hash.toLowerCase(),
+      },
+    );
+    return hashes.contains(id);
+  }
 }

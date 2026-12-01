@@ -27,10 +27,12 @@
 //   「较新时间戳者胜」合并，语义是 last-write-wins；[putRemoteVideoPosition]
 //   的 updatedAtMs 只在本端语境有意义，不上传。
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:collection/collection.dart' show mergeSort;
 import 'package:crypto/crypto.dart' show sha1;
 import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:http/http.dart' as http;
@@ -40,16 +42,24 @@ import 'package:fushi_engine/media/metadata/credential_redaction.dart'
 import 'package:fushi/src/media/video/media_server/media_server_browser.dart';
 import 'package:fushi/src/media/video/media_server/media_server_config.dart';
 import 'package:fushi/src/media/video/media_server/media_server_search_match.dart';
+import 'package:fushi/src/media/video/media_server/media_server_user_data_changes.dart';
 import 'package:fushi_engine/sync/fushi_library_host_service.dart'
     show
         RemoteCollectionMembership,
         RemoteVideoEmbeddedSubtitleTrack,
         RemoteVideoInfo,
         RemoteVideoStreamUrls;
+import 'package:fushi/src/sync/launch_item_detail_memo.dart';
 import 'package:fushi/src/sync/remote_cover_fetcher.dart';
 import 'package:fushi/src/sync/remote_video_client.dart';
+import 'package:fushi/src/sync/server_url_credentials.dart';
+import 'package:fushi_engine/media/tracking/remote_anime_link.dart'
+    show RemoteAnimeEpisode;
 import 'package:fushi/src/utils/misc/error_log_service.dart';
 import 'package:fushi_engine/media/video/media_server/media_server_client_identity.dart';
+import 'package:fushi_engine/media/video/media_server/media_server_resumable_download.dart';
+import 'package:fushi_engine/media/video/media_server/media_server_route_failover.dart';
+import 'package:fushi/src/media/video/media_server/media_server_route_failover.dart';
 import 'package:fushi_engine/utils/net/app_http.dart';
 import 'package:fushi_engine/utils/net/url_input_normalizer.dart';
 
@@ -138,6 +148,40 @@ class JellyfinServerConfig implements MediaServerConfig {
   @override
   JellyfinServerConfig withActiveRoute(String url) =>
       copyWithRoutes(activeServerUrl: url);
+
+  /// 当前线路不通时在用户手填的线路里自动换一条（gap-remote-7 的 Jellyfin 家族版）。
+  ///
+  /// 只有 [isJellyfinTransportFailure]（请求没到达服务器，或播放途中流断了）才试——
+  /// 服务器答了话说明线路是通的，换线路无济于事。全部线路（登录地址在首位，按
+  /// [routeUrls] 顺序，**含当前这条**）同时用 [probe] 探，取顺序最靠前的可达那条；
+  /// 它就是当前这条（刚才只是抖动 / 流断另有原因）时不换，与 Plex 同口径。线路都是
+  /// 用户自己加进这台服务器的、加的时候已用现有令牌验过是同一台（`addJellyfinRoute`），
+  /// 所以 [probe] 可以带令牌读一次媒体库来同时确认「通」和「还是这台、令牌还有效」。
+  ///
+  /// 返回切到新线路的配置（只改 [activeServerUrl]）；不是传输失败、只有一条线路、
+  /// 全部不通、最靠前的可达线路就是当前这条时返回 null。写回与缓存失效由调用方做
+  /// （`rerouteMediaServerAfterFailure`）。
+  Future<JellyfinServerConfig?> rerouteAfterFailure(
+    Object error, {
+    required Future<bool> Function(String url) probe,
+  }) async {
+    if (!isJellyfinTransportFailure(error)) return null;
+    final List<String> routes = routeUrls;
+    if (routes.length < 2) return null;
+    final List<bool> reachable = await Future.wait(<Future<bool>>[
+      for (final String url in routes)
+        Future<bool>.sync(
+          () => probe(url),
+        ).then((bool ok) => ok, onError: (Object _) => false),
+    ]);
+    for (int i = 0; i < routes.length; i++) {
+      if (!reachable[i]) continue;
+      return routes[i] == effectiveServerUrl
+          ? null
+          : withActiveRoute(routes[i]);
+    }
+    return null;
+  }
 
   @override
   MediaServerBrowser buildBrowser({http.Client? httpClient}) =>
@@ -278,7 +322,8 @@ class JellyfinServerConfig implements MediaServerConfig {
 
   /// 从配置构造可用客户端（每次取数新建实例，缓存身份见
   /// [JellyfinVideoClient.remoteLibrarySourceId]）。请求走当前线路
-  /// [effectiveServerUrl]，身份锚仍是 [serverUrl]。
+  /// [effectiveServerUrl]，身份锚仍是 [serverUrl]；传输失败时经这台服务器共享的
+  /// [MediaServerRouteFailover] 换线路并重试（[MediaServerRouteFailover.hookFor]）。
   JellyfinVideoClient buildClient({http.Client? httpClient}) =>
       JellyfinVideoClient(
         api: JellyfinApi(
@@ -286,6 +331,7 @@ class JellyfinServerConfig implements MediaServerConfig {
           accessToken: accessToken,
           deviceId: deviceId,
           client: httpClient,
+          onRouteFailure: MediaServerRouteFailover.hookFor(sourceId),
         ),
         userId: userId,
         libraryIds: libraryIds,
@@ -346,6 +392,7 @@ class JellyfinSubtitleStream {
     this.title,
     this.isExternal = false,
     this.isTextSubtitleStream = true,
+    this.isDefault = false,
   });
 
   final int index;
@@ -354,6 +401,10 @@ class JellyfinSubtitleStream {
   final String? title;
   final bool isExternal;
   final bool isTextSubtitleStream;
+
+  /// 服务器标的默认轨（`MediaStreams[].IsDefault`）。此前不读，起播永远看不到
+  /// 「默认」内嵌字幕（反馈 wCQIR4Pvz9）。
+  final bool isDefault;
 }
 
 /// **纯函数**：Emby / Jellyfin 的视频 `MediaStreams[]` 条目是否**无兼容基础层**的
@@ -588,6 +639,7 @@ class JellyfinItem {
     type: type,
     isFolder: isFolder,
     originalTitle: originalTitle,
+    providerIds: providerIds,
     seriesName: seriesName,
     seasonNumber: seasonNumber,
     episodeNumber: episodeNumber,
@@ -653,10 +705,18 @@ class JellyfinItem {
 
 /// 一页条目（`/Items` 的 TotalRecordCount 分页语义）。
 class JellyfinItemsPage {
-  const JellyfinItemsPage({required this.items, required this.totalCount});
+  const JellyfinItemsPage({
+    required this.items,
+    required this.totalCount,
+    this.serverDate,
+  });
 
   final List<JellyfinItem> items;
   final int totalCount;
+
+  /// 这一页响应的 HTTP `Date` 头（服务器时钟，精确到秒）；没有该头为 null。
+  /// 只有清单变更戳（[JellyfinVideoClient.takeRemoteLibraryStamp]）用它取锚点。
+  final DateTime? serverDate;
 }
 
 /// 一次递归枚举的结果（BUG-1891）。
@@ -746,6 +806,30 @@ class JellyfinPlaybackSession {
 
   bool get isTranscoding => playMethod == 'Transcode';
 }
+
+/// 请求没到达服务器（DNS / 连接被拒 / 断开，`http.ClientException`）：与服务器答了
+/// 话的 [JellyfinApiException] 分开，供「换一条线路也许能通」判断
+/// （[isJellyfinTransportFailure]）。文本已脱敏；[toString] 保持旧的
+/// `Exception: …` 形态，错误提示 / 日志不变。
+class JellyfinTransportException implements Exception {
+  const JellyfinTransportException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'Exception: $message';
+}
+
+/// [error] 是不是「这条线路不通」类失败：[JellyfinTransportException]、请求超时、
+/// 裸 socket / `http.ClientException`（少数写请求没包成前者），或播放途中流断了
+/// （[MediaServerStreamInterrupted]，换不换由探测定）。服务器回了非 2xx
+/// （[JellyfinApiException]）说明线路是通的。
+bool isJellyfinTransportFailure(Object error) =>
+    error is JellyfinTransportException ||
+    error is TimeoutException ||
+    error is SocketException ||
+    error is http.ClientException ||
+    error is MediaServerStreamInterrupted;
 
 /// Jellyfin HTTP 异常：状态码 + 端点，供 UI 按连接失败呈现。
 class JellyfinApiException implements Exception {
@@ -852,16 +936,33 @@ class JellyfinServerProbe {
 }
 
 /// 薄 HTTP 封装。所有 JSON 解析走纯静态方法（离线可测）。
+///
+/// [onRouteFailure] 非空时，带令牌的请求（取数、写请求、封面 / 字幕下载）在传输失败
+/// 后问它换线路，换成功就把 [serverUrl] 改成新地址、重试这一次请求
+/// （[MediaServerRouteState.run]）；之后现拼的流 / 封面 / 字幕 URL 都带新地址。登录
+/// （[authenticateByName]）与连接探测（[probeServer]）不走换线路——那时还没有可换的
+/// 已存线路。
 class JellyfinApi {
   JellyfinApi({
-    required this.serverUrl,
+    required String serverUrl,
     this.accessToken,
     this.deviceId = kLegacyDeviceId,
     http.Client? client,
-  }) : _client = client ?? createAppHttpIoClient();
+    MediaServerRouteFailoverHook? onRouteFailure,
+  }) : _route = MediaServerRouteState(serverUrl, hook: onRouteFailure),
+       _client = client ?? createAppHttpIoClient();
 
-  /// 归一化后的服务器根 URL（含 scheme、无尾斜杠）。
-  final String serverUrl;
+  final MediaServerRouteState _route;
+
+  /// 归一化后的服务器根 URL（含 scheme、无尾斜杠）：当前线路，换线路后随之改变。
+  String get serverUrl => _route.baseUrl;
+
+  /// 当前线路以 [error] 失败（如播放途中流断了）后主动问一次换线路；换成功返回 true，
+  /// 之后的请求与现拼的 URL 都走新线路。
+  Future<bool> failoverRoute(Object error) => _route.failover(error);
+
+  Future<T> _withFailover<T>(Future<T> Function() attempt) =>
+      _route.run(attempt, isTransportFailure: isJellyfinTransportFailure);
 
   /// 服务器侧的设备身份（认证头 `DeviceId` / 会话 / 转码任务都按它归属）。
   ///
@@ -887,6 +988,9 @@ class JellyfinApi {
   ///
   /// 只覆盖小请求：整片/字幕下载的 body 流刻意不挂整体超时（大文件会被误杀）。
   static const Duration kRequestTimeout = Duration(seconds: 15);
+
+  /// 下载正文两个数据块之间的最长空闲（与在线源整集下载 / 互联下载的 45 秒同口径）。
+  static const Duration kDownloadIdleTimeout = Duration(seconds: 45);
 
   /// [recursiveVideoItems] 的分页熔断上限。
   ///
@@ -996,7 +1100,7 @@ class JellyfinApi {
             .get(Uri.parse('$base/System/Ping'), headers: _headers)
             .timeout(kRequestTimeout);
       } on http.ClientException catch (e) {
-        throw Exception(redactCredentialsInText(e.toString()));
+        throw JellyfinTransportException(redactCredentialsInText(e.toString()));
       }
       final String body = utf8
           .decode(res.bodyBytes, allowMalformed: true)
@@ -1102,16 +1206,63 @@ class JellyfinApi {
   /// 非 JSON 响应体抛 [FormatException]——飞牛对不认识的路由回 SPA index.html
   /// 且状态 200（BUG-2254 备注④），这是那种情况唯一能被察觉的信号。
   Future<Object?> _getDecoded(String path, [Map<String, String>? query]) =>
-      _getDecodedAt(serverUrl, path, query);
+      _withFailover(() => _getDecodedAt(serverUrl, path, query));
 
   /// [_getDecoded] 的公开版：同一台服务器、同一份认证头 / 超时 / 凭据脱敏，给视频以外的域
   /// （音乐的服务器曲库，`jellyfin_music_client.dart`）用，不另起一套传输。
   Future<Object?> getDecodedJson(String path, [Map<String, String>? query]) =>
       _getDecoded(path, query);
 
+  /// 写请求（POST / DELETE）：同一份认证头 / 超时 / 凭据脱敏，给音乐歌单编辑用
+  /// （`jellyfin_music_client.dart`）。[body] 非空时按 JSON 发；响应体是 JSON 时解码返回，
+  /// 空体（204）返回 null。非 2xx 抛 [JellyfinApiException]。
+  Future<Object?> sendJson(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Object? body,
+  }) => _withFailover(
+    () => _sendJsonOnce(method, path, query: query, body: body),
+  );
+
+  Future<Object?> _sendJsonOnce(
+    String method,
+    String path, {
+    required Map<String, String>? query,
+    required Object? body,
+  }) async {
+    try {
+      final http.Request req = http.Request(method, _uri(path, query))
+        ..headers.addAll(_headers);
+      if (body != null) req.body = jsonEncode(body);
+      final http.Response res = await http.Response.fromStream(
+        await _client.send(req).timeout(kRequestTimeout),
+      ).timeout(kRequestTimeout);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw JellyfinApiException.fromResponse(res, path);
+      }
+      if (res.bodyBytes.isEmpty) return null;
+      try {
+        return jsonDecode(utf8.decode(res.bodyBytes));
+      } on FormatException {
+        return null;
+      }
+    } on http.ClientException catch (e) {
+      throw JellyfinTransportException(redactCredentialsInText(e.toString()));
+    }
+  }
+
   /// [_getDecoded] 的「指定根地址」版（连接探测要在候选根地址之间试，见
   /// [probeServer]）。
   Future<Object?> _getDecodedAt(
+    String base,
+    String path, [
+    Map<String, String>? query,
+  ]) async => (await _getDatedAt(base, path, query)).body;
+
+  /// [_getDecodedAt] 连同响应的 HTTP `Date` 头（服务器时钟）一起交出；头缺失或
+  /// 解析不了时为 null。
+  Future<({Object? body, DateTime? serverDate})> _getDatedAt(
     String base,
     String path, [
     Map<String, String>? query,
@@ -1126,12 +1277,25 @@ class JellyfinApi {
       if (res.statusCode < 200 || res.statusCode >= 300) {
         throw JellyfinApiException.fromResponse(res, path);
       }
-      return jsonDecode(utf8.decode(res.bodyBytes));
+      final String? date = res.headers['date'];
+      DateTime? serverDate;
+      if (date != null) {
+        try {
+          serverDate = HttpDate.parse(date);
+        } on Exception {
+          // 头格式不对 = 没有可用的服务器时钟，变更戳会因此放弃（照常整库拉）。
+          serverDate = null;
+        }
+      }
+      return (
+        body: jsonDecode(utf8.decode(res.bodyBytes)),
+        serverDate: serverDate,
+      );
     } on http.ClientException catch (e) {
       // 凭据脱敏必须在异常构造侧（见 credential_redaction.dart 文件头）：
       // ClientException.toString() 把带 api_key 的整条 URL 塞进文本，而
       // ErrorLogService 存的就是 error.toString()，无脱敏落盘并可一键上传。
-      throw Exception(redactCredentialsInText(e.toString()));
+      throw JellyfinTransportException(redactCredentialsInText(e.toString()));
     }
   }
 
@@ -1184,29 +1348,43 @@ class JellyfinApi {
   /// - [includeItemType] **单值**（BUG-2254：飞牛对逗号多值静默返 0 条）；
   /// - [fields] 缺省 `ProductionYear`，**不带 MediaSources**（BUG-1891）；
   /// - [sortBy] 单值（同 BUG-2254 的谨慎：`IsFolder,SortName` 这种多值在飞牛上
-  ///   没验过，浏览排序不值得赌）。
+  ///   没验过，浏览排序不值得赌）；
+  /// - [ids] 是标准的逗号列表（`Ids`，按 id 直接取，见
+  ///   [JellyfinVideoClient.remoteVideosByIds]）。BUG-2254 的单值纪律管的是
+  ///   `IncludeItemTypes`，不涉及它；但不许传空列表——空 `Ids` 等于不过滤，会退化成
+  ///   整库查询；
+  /// - [filters]（`Filters`，如 `IsPlayed`）与 [minDateLastSaved]
+  ///   （`MinDateLastSaved`，条目自身 `DateLastSaved` 的下限，UTC ISO 8601）只给
+  ///   清单变更戳（[JellyfinVideoClient.takeRemoteLibraryStamp]）用。
+  ///
+  /// 返回页带响应的 `Date` 头（[JellyfinItemsPage.serverDate]）。
   Future<JellyfinItemsPage> items({
     required String userId,
     String? parentId,
     bool recursive = false,
     String? includeItemType,
+    List<String>? ids,
     String? searchTerm,
     int startIndex = 0,
     int limit = 200,
     String fields = 'ProductionYear',
     String? sortBy = 'SortName',
     String? sortOrder = 'Ascending',
+    String? filters,
+    DateTime? minDateLastSaved,
   }) async {
     assert(
       !(includeItemType?.contains(',') ?? false),
       'IncludeItemTypes 必须单值（BUG-2254）',
     );
-    final Map<String, Object?> json = await _getJson(
-      '/Users/$userId/Items',
-      <String, String>{
+    assert(ids == null || ids.isNotEmpty, '空 Ids 会退化成整库查询');
+    final String path = '/Users/$userId/Items';
+    final ({Object? body, DateTime? serverDate}) response = await _withFailover(
+      () => _getDatedAt(serverUrl, path, <String, String>{
         if (parentId != null) 'ParentId': parentId,
         if (recursive) 'Recursive': 'true',
         if (includeItemType != null) 'IncludeItemTypes': includeItemType,
+        if (ids != null) 'Ids': ids.join(','),
         if (searchTerm != null) 'SearchTerm': searchTerm,
         'StartIndex': '$startIndex',
         'Limit': '$limit',
@@ -1214,9 +1392,22 @@ class JellyfinApi {
         // null = 不指定排序，交给服务器（带 SearchTerm 时就是相关度序）。
         if (sortBy != null) 'SortBy': sortBy,
         if (sortOrder != null) 'SortOrder': sortOrder,
-      },
+        if (filters != null) 'Filters': filters,
+        if (minDateLastSaved != null)
+          'MinDateLastSaved': minDateLastSaved.toUtc().toIso8601String(),
+      }),
     );
-    return parseItemsPage(json);
+    final Object? body = response.body;
+    final JellyfinItemsPage page = parseItemsPage(
+      body is Map<String, dynamic>
+          ? body.cast<String, Object?>()
+          : <String, Object?>{},
+    );
+    return JellyfinItemsPage(
+      items: page.items,
+      totalCount: page.totalCount,
+      serverDate: response.serverDate,
+    );
   }
 
   /// 列 [parentId] 的直接子级（GET /Users/{uid}/Items，非递归，浏览用）。
@@ -1273,8 +1464,9 @@ class JellyfinApi {
         'StartIndex': '$startIndex',
         'Limit': '$limit',
         // MediaSourceCount：集卡上提示多版本（mxYhpVcwOX）。只是一个计数，
-        // 不是 MediaSources 重字段（BUG-1891）。
-        'Fields': 'ProductionYear,MediaSourceCount',
+        // 不是 MediaSources 重字段（BUG-1891）。Overview：入库时落分集简介、
+        // 详情页集卡显示简介（BUG-5477；Jellyfin 清单不点名就不给）。
+        'Fields': 'ProductionYear,MediaSourceCount,Overview',
       },
     );
     return parseItemsPage(json);
@@ -1629,6 +1821,18 @@ class JellyfinApi {
     return parseItem(json);
   }
 
+  /// Ids + numbering for media tracking (`ChildCount` = a season's episodes).
+  Future<JellyfinItem> itemTrackingIdentity({
+    required String userId,
+    required String itemId,
+  }) async {
+    final Map<String, Object?> json = await _getJson(
+      '/Users/$userId/Items/$itemId',
+      <String, String>{'Fields': 'ProviderIds,ChildCount'},
+    );
+    return parseItem(json);
+  }
+
   Future<JellyfinItem> itemDetail({
     required String userId,
     required String itemId,
@@ -1657,23 +1861,25 @@ class JellyfinApi {
     int? maxStreamingBitrate,
     int? maxWidth,
   }) async {
-    final http.Response res = await _client
-        .post(
-          _uri('/Items/$itemId/PlaybackInfo', <String, String>{
-            'UserId': userId,
-          }),
-          headers: _headers,
-          body: jsonEncode(
-            buildPlaybackInfoRequest(
-              userId: userId,
-              mediaSourceId: mediaSourceId,
-              startPositionMs: startPositionMs,
-              maxStreamingBitrate: maxStreamingBitrate,
-              maxWidth: maxWidth,
+    final http.Response res = await _withFailover(
+      () => _client
+          .post(
+            _uri('/Items/$itemId/PlaybackInfo', <String, String>{
+              'UserId': userId,
+            }),
+            headers: _headers,
+            body: jsonEncode(
+              buildPlaybackInfoRequest(
+                userId: userId,
+                mediaSourceId: mediaSourceId,
+                startPositionMs: startPositionMs,
+                maxStreamingBitrate: maxStreamingBitrate,
+                maxWidth: maxWidth,
+              ),
             ),
-          ),
-        )
-        .timeout(kRequestTimeout);
+          )
+          .timeout(kRequestTimeout),
+    );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw JellyfinApiException.fromResponse(
         res,
@@ -1863,15 +2069,17 @@ class JellyfinApi {
   /// ffmpeg，要客户端按 `(DeviceId, PlaySessionId)` 显式停，否则转码继续跑到服务器
   /// 自己的超时（几分钟）——下一次起播就与它抢 CPU，「卡 / 有时开不了」的来源之一。
   Future<void> stopActiveEncodings(String playSessionId) async {
-    final http.Response res = await _client
-        .delete(
-          _uri('/Videos/ActiveEncodings', <String, String>{
-            'DeviceId': deviceId,
-            'PlaySessionId': playSessionId,
-          }),
-          headers: _headers,
-        )
-        .timeout(kRequestTimeout);
+    final http.Response res = await _withFailover(
+      () => _client
+          .delete(
+            _uri('/Videos/ActiveEncodings', <String, String>{
+              'DeviceId': deviceId,
+              'PlaySessionId': playSessionId,
+            }),
+            headers: _headers,
+          )
+          .timeout(kRequestTimeout),
+    );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw JellyfinApiException.fromResponse(res, '/Videos/ActiveEncodings');
     }
@@ -1890,9 +2098,11 @@ class JellyfinApi {
   };
 
   Future<void> _postSession(String path, Map<String, Object?> body) async {
-    final http.Response res = await _client
-        .post(_uri(path), headers: _headers, body: jsonEncode(body))
-        .timeout(kRequestTimeout);
+    final http.Response res = await _withFailover(
+      () => _client
+          .post(_uri(path), headers: _headers, body: jsonEncode(body))
+          .timeout(kRequestTimeout),
+    );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw JellyfinApiException.fromResponse(res, path);
     }
@@ -1907,11 +2117,13 @@ class JellyfinApi {
     required bool played,
   }) async {
     final String path = '/Users/$userId/PlayedItems/$itemId';
-    final http.Response res =
-        await (played
-                ? _client.post(_uri(path), headers: _headers)
-                : _client.delete(_uri(path), headers: _headers))
-            .timeout(kRequestTimeout);
+    final http.Response res = await _withFailover(
+      () =>
+          (played
+                  ? _client.post(_uri(path), headers: _headers)
+                  : _client.delete(_uri(path), headers: _headers))
+              .timeout(kRequestTimeout),
+    );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw JellyfinApiException.fromResponse(res, path);
     }
@@ -2003,22 +2215,14 @@ class JellyfinApi {
 
   /// 把服务器签发的字幕 `DeliveryUrl`（相对根路径或绝对地址）补成可直接请求的绝对
   /// URL，并在缺令牌时附上 `api_key`（与 [subtitleUrl] 一样交给下载器 / libmpv）。
-  String subtitleDeliveryUrl(String deliveryUrl) {
-    final String absolute =
-        deliveryUrl.startsWith('http://') || deliveryUrl.startsWith('https://')
-        ? deliveryUrl
-        : '$serverUrl${deliveryUrl.startsWith('/') ? '' : '/'}$deliveryUrl';
-    final Uri uri = Uri.parse(absolute);
-    final String? token = accessToken;
-    if (token == null ||
-        token.isEmpty ||
-        uri.queryParameters.keys.any(
-          (String k) => k.toLowerCase() == 'api_key',
-        )) {
-      return absolute;
-    }
-    return '$absolute${uri.hasQuery ? '&' : '?'}api_key=$token';
-  }
+  String subtitleDeliveryUrl(String deliveryUrl) =>
+      urlCredentials.authorize(deliveryUrl);
+
+  /// 当前线路 + 当前令牌的 URL 凭据换算（补 / 去 `api_key` 的唯一实现）。远端清单
+  /// 落盘时用它把封面地址里的令牌与线路去掉，读回来再按此刻的线路与令牌补上
+  /// （`RemoteVideoListStore`）。
+  ServerUrlCredentials get urlCredentials =>
+      ServerUrlCredentials(baseUrl: serverUrl, token: accessToken ?? '');
 
   static String _subtitleExt(String codec) {
     switch (codec.toLowerCase()) {
@@ -2037,8 +2241,12 @@ class JellyfinApi {
     }
   }
 
-  /// 拉取 [url] 的全部字节（封面用）。非 2xx 抛 [JellyfinApiException]。
-  Future<Uint8List> fetchBytes(String url) async {
+  /// 拉取 [url] 的全部字节（封面用）。非 2xx 抛 [JellyfinApiException]。[url] 是
+  /// 换线路之前拼的（带旧地址）时改走当前线路。
+  Future<Uint8List> fetchBytes(String url) =>
+      _withFailover(() => _fetchBytesOnce(_route.rebase(url)));
+
+  Future<Uint8List> _fetchBytesOnce(String url) async {
     try {
       final http.Response res = await _client.get(
         Uri.parse(url),
@@ -2052,28 +2260,54 @@ class JellyfinApi {
       // [url] 自带 api_key（见 imageUrl / streamUrl / subtitleUrl）——网络层失败
       // 时 ClientException.toString() 会把整条带令牌的 URL 泄进错误文本，而那条
       // 文本会无脱敏落进 ErrorLogService 并可一键上传。
-      throw Exception(redactCredentialsInText(e.toString()));
+      throw JellyfinTransportException(redactCredentialsInText(e.toString()));
     }
   }
 
   /// 通用下载：GET [url] 流式写入 [dest]，按 Content-Length 汇报进度。
   ///
   /// [onBytes] 报 `(已收, Content-Length)`。[cancelSignal] 完成后在下一个数据块到达
-  /// 时中止并抛 [RemoteDownloadCancelled]（本源无续传，半截文件照常删掉）。
+  /// 时中止并抛 [RemoteDownloadCancelled]（半截文件照常删掉；整片下载走可续传的
+  /// [downloadResumable]，这里只剩字幕这类小文件）。
+  ///
+  /// 正文流挂**空闲**超时 [idleTimeout]（两个数据块之间最长等多久），不挂整体超时：
+  /// 服务器 / 兼容层接了连接、回了响应头却不再送数据时，到点抛 [TimeoutException]
+  /// 而不是永远挂着（起播时默认字幕挡在开流之前，挂住就是页面永远「正在下载字幕」）。
   Future<void> downloadToFile(
     String url,
     File dest, {
     void Function(double progress)? onProgress,
     void Function(int received, int? total)? onBytes,
     Future<void>? cancelSignal,
-  }) async {
+    Duration idleTimeout = kDownloadIdleTimeout,
+  }) {
     bool cancelled = false;
     cancelSignal?.then((_) => cancelled = true, onError: (_) {});
+    return _withFailover(
+      () => _downloadToFileOnce(
+        _route.rebase(url),
+        dest,
+        onProgress: onProgress,
+        onBytes: onBytes,
+        isCancelled: () => cancelled,
+        idleTimeout: idleTimeout,
+      ),
+    );
+  }
+
+  Future<void> _downloadToFileOnce(
+    String url,
+    File dest, {
+    required void Function(double progress)? onProgress,
+    required void Function(int received, int? total)? onBytes,
+    required bool Function() isCancelled,
+    required Duration idleTimeout,
+  }) async {
     try {
       final http.Request req = http.Request('GET', Uri.parse(url));
       req.headers.addAll(_headers);
-      // 只给「拿到响应头」挂超时；下面的 body 流刻意不挂整体超时——整片下载几十
-      // 分钟是正常的，套上去就是误杀。
+      // 「拿到响应头」挂请求超时；body 流只挂空闲超时、不挂整体超时——大文件
+      // 读几分钟是正常的，整体超时就是误杀。
       final http.StreamedResponse res = await _client
           .send(req)
           .timeout(kRequestTimeout);
@@ -2085,8 +2319,8 @@ class JellyfinApi {
       final IOSink sink = dest.openWrite();
       bool ok = false;
       try {
-        await for (final List<int> chunk in res.stream) {
-          if (cancelled) throw const RemoteDownloadCancelled();
+        await for (final List<int> chunk in res.stream.timeout(idleTimeout)) {
+          if (isCancelled()) throw const RemoteDownloadCancelled();
           sink.add(chunk);
           received += chunk.length;
           onBytes?.call(received, total);
@@ -2108,9 +2342,38 @@ class JellyfinApi {
       }
     } on http.ClientException catch (e) {
       // 同 fetchBytes：[url] 带 api_key，异常文本必须在构造侧脱敏。
-      throw Exception(redactCredentialsInText(e.toString()));
+      throw JellyfinTransportException(redactCredentialsInText(e.toString()));
     }
   }
+
+  /// 整片下载：`.part` + Range 续传 + 空闲超时（[downloadMediaServerFileResumable]）。
+  ///
+  /// [resumeKey] 是断点身份（条目 id + 版本 id），不是 URL：取流 URL 带 `api_key`，
+  /// 侧车与错误文本都不落它。[cancelSignal] 完成即中止在途传输、抛
+  /// [RemoteDownloadCancelled]，`.part` 留着供下载中心「继续」。只给原文件端点
+  /// （[streamUrl] 的 `static=true` 直出），转码流不走这里。
+  Future<void> downloadResumable(
+    String url,
+    File dest, {
+    required String resumeKey,
+    void Function(double progress)? onProgress,
+    void Function(int received, int? total)? onBytes,
+    Future<void>? cancelSignal,
+    Duration stallTimeout = kDownloadIdleTimeout,
+  }) => downloadMediaServerFileResumable(
+    client: _client,
+    url: _route.rebase(url),
+    headers: _headers,
+    resumeKey: resumeKey,
+    dest: dest,
+    statusError: (int code) => JellyfinApiException(code, Uri.parse(url).path),
+    cancelledError: () => const RemoteDownloadCancelled(),
+    onProgress: onProgress,
+    onBytes: onBytes,
+    cancelSignal: cancelSignal,
+    firstByteTimeout: kRequestTimeout,
+    stallTimeout: stallTimeout,
+  );
 
   void close() => _client.close();
 
@@ -2317,6 +2580,7 @@ class JellyfinApi {
               isExternal: (s['IsExternal'] as bool?) ?? false,
               isTextSubtitleStream:
                   (s['IsTextSubtitleStream'] as bool?) ?? true,
+              isDefault: (s['IsDefault'] as bool?) ?? false,
             ),
           );
       }
@@ -2344,6 +2608,31 @@ class JellyfinApi {
   }
 }
 
+/// 一个媒体库的变更戳签名查询结果（[JellyfinVideoClient.takeRemoteLibraryStamp]）。
+class _LibrarySignals {
+  const _LibrarySignals({
+    required this.movies,
+    required this.episodes,
+    required this.played,
+    required this.lastPlayed,
+    required this.ignoresRecursion,
+    required this.serverDate,
+  });
+
+  final int movies;
+  final int episodes;
+  final int played;
+
+  /// 最近播放的那一条（id@最后播放时刻/断点/已播放）；没有 = `-`。
+  final String lastPlayed;
+
+  /// 服务器忽略了 `Recursive` / `IncludeItemTypes`（BUG-2567）：计数判不准。
+  final bool ignoresRecursion;
+
+  /// 这几个响应里最早的 `Date` 头；任一缺失为 null。
+  final DateTime? serverDate;
+}
+
 /// Jellyfin 服务器作为远端视频源：把条目适配成互联/云端同款契约。
 ///
 /// [remoteLibrarySourceId] 按「服务器 + 用户」细分（不同服务器/不同账号 = 不同
@@ -2364,8 +2653,10 @@ class JellyfinVideoClient
     implements
         RemoteVideoClient,
         RemoteCoverFetcher,
+        RemoteVideoLookup,
         RemoteVideoDetailFetch,
         RemoteVideoPlaybackStop,
+        RemoteVideoPlaybackDetach,
         RemoteVideoPlaybackSession,
         RemoteVideoPlayedMark,
         RemoteVideoQualityLimit,
@@ -2374,7 +2665,11 @@ class JellyfinVideoClient
         MediaServerBrowser,
         MediaServerLibraryItems,
         MediaServerItemVersions,
-        RemoteVideoTitleIdentityFetch {
+        RemoteVideoTitleIdentityFetch,
+        RemoteVideoTrackingEpisodeFetch,
+        RemoteVideoClientConnections,
+        RemoteVideoRouteFailover,
+        PersistableRemoteVideoSource {
   JellyfinVideoClient({
     required this.api,
     required this.userId,
@@ -2456,6 +2751,18 @@ class JellyfinVideoClient
     );
     return index <= 0 ? item : item.withMediaSource(item.mediaSources[index]);
   }
+
+  /// 一次起播内的条目详情短复用（[LaunchItemDetailMemo]）：重开入口的
+  /// [itemDetail]、取流、下默认字幕要的是同一份 `/Users/{uid}/Items/{id}`。
+  /// [playbackClient] 必须是本对象——换成别的实例这一格就接不上了。
+  /// 存的是服务器原样的条目，版本由读出的一方各自过 [_withChosenVersion]——换了
+  /// 版本再取字幕，拿到的仍是当下选中的版本。[remoteVideoPosition] 要服务器最新
+  /// 断点，不走这里。
+  final LaunchItemDetailMemo<JellyfinItem> _launchDetail =
+      LaunchItemDetailMemo<JellyfinItem>();
+
+  Future<JellyfinItem> _launchItemDetail(String id) => _launchDetail
+      .reuseOrFetch(id, () => api.itemDetail(userId: userId, itemId: id));
 
   /// 最近一次取流的条目（已换成选中版本）：播放页「画质」菜单里的版本列表以它
   /// 为准（[RemoteVideoStreamVariants] 契约：以当前已取流的那一集为准）。
@@ -2720,6 +3027,7 @@ class JellyfinVideoClient
     overview: item.overview,
     communityRating: item.communityRating,
     genres: item.genres,
+    providerIds: item.providerIds,
     hasSubtitle: item.hasTextSubtitle,
     versions: <MediaServerVersion>[
       for (final JellyfinMediaSource source in item.mediaSources)
@@ -2755,6 +3063,10 @@ class JellyfinVideoClient
 
   @override
   String get serverUrl => api.serverUrl;
+
+  @override
+  Future<bool> failoverRemoteVideoRoute(Object error) =>
+      api.failoverRoute(error);
 
   @override
   RemoteVideoClient get playbackClient => this;
@@ -2902,7 +3214,7 @@ class JellyfinVideoClient
     ];
     // 服务器已按季号给出；回退路径按 SortName 来的也统一按季号排（特典 / 未编号
     // 的季放最后），页面不用再管来源。
-    seasons.sort(_bySeasonThenEpisode);
+    mergeSort<MediaServerItem>(seasons, compare: _bySeasonThenEpisode);
     return seasons;
   }
 
@@ -2945,7 +3257,8 @@ class JellyfinVideoClient
     final List<MediaServerItem> episodes = <MediaServerItem>[
       for (final MediaServerItem e in out.items)
         if (e.type == MediaServerItemType.episode) e,
-    ]..sort(_bySeasonThenEpisode);
+    ];
+    mergeSort<MediaServerItem>(episodes, compare: _bySeasonThenEpisode);
     return MediaServerPage(
       items: episodes,
       totalCount: out.totalCount,
@@ -2954,7 +3267,9 @@ class JellyfinVideoClient
     );
   }
 
-  /// 季集号升序；缺号的排最后（保持稳定，别让特典插到正片中间）。
+  /// 季集号升序；缺号的排最后（别让特典插到正片中间）。比较器对同号 / 都缺号
+  /// 的条目返回 0，调用方必须用稳定排序（[mergeSort]）保住服务器原序——Dart
+  /// 的 [List.sort] 超过 32 个元素走不稳定的快排，会把无集号的整季打乱（BUG-4257）。
   static int _bySeasonThenEpisode(MediaServerItem a, MediaServerItem b) {
     final int sa = a.seasonNumber ?? 1 << 30;
     final int sb = b.seasonNumber ?? 1 << 30;
@@ -3196,12 +3511,18 @@ class JellyfinVideoClient
   }
 
   @override
-  Future<MediaServerItem> itemDetail(String itemId) async {
+  Future<MediaServerItem> itemDetail(
+    String itemId, {
+    bool forLaunch = false,
+  }) async {
     // `/Users/{uid}/Items/{id}` 不看 Fields、全量返回（Overview / Genres /
-    // MediaSources 都在），与播放路径用的是同一发请求，不另加参数。
-    final JellyfinItem item = await api.itemDetail(
-      userId: userId,
-      itemId: itemId,
+    // MediaSources 都在），与播放路径用的是同一发请求，不另加参数——所以结果
+    // 留给紧随其后的取流 / 取字幕复用，见 [_launchDetail]。失败只有重开入口那
+    // 一次（[forLaunch]）才留：详情页取详情失败后点播放，照常重新请求。
+    final JellyfinItem item = await _launchDetail.fetchAndRemember(
+      itemId,
+      () => api.itemDetail(userId: userId, itemId: itemId),
+      keepFailure: forLaunch,
     );
     final MediaServerItemType? type = mediaServerTypeOf(item);
     if (type == null) {
@@ -3332,9 +3653,252 @@ class JellyfinVideoClient
     return out;
   }
 
+  // ── PersistableRemoteVideoSource：清单落盘与「库变了没」──────────────────
+
+  /// 落盘清单的作用域 = 点名枚举的媒体库（排序后；空 = 全部视频库）。服务器与
+  /// 账号已经在来源身份里（[remoteLibrarySourceId]），令牌不进作用域（换令牌不改变
+  /// 清单内容，登出另由 `RemoteVideoListStore.retainSources` 删文件）。
   @override
-  Future<void> setRemoteVideoPlayed(String id, {required bool played}) =>
-      api.setPlayed(userId: userId, itemId: id, played: played);
+  String get remoteVideoListScope =>
+      'libraries=${(List<String>.of(libraryIds)..sort()).join(',')}';
+
+  @override
+  ServerUrlCredentials get remoteVideoUrlCredentials => api.urlCredentials;
+
+  /// 服务器时钟（`Date` 头）与条目 `DateLastSaved` 之间允许的偏差预算。
+  ///
+  /// 锚点 = 取戳那一刻的 `Date` 头减去本值；取戳时要求「锚点之后一条都没保存过」，
+  /// 否则不出戳（这一轮之后照常整库拉）。`Date` 头通常就是 Jellyfin / Emby 进程
+  /// 自己的时钟；经反代时是反代的时钟，两台机器之间的偏差只要在本值以内就不会漏掉
+  /// 改动。5 分钟取自 Kerberos 的默认最大时钟偏差，同网段 NTP 校时的机器远小于它；
+  /// 代价只是「库在这 5 分钟里刚动过」时这一轮不出戳。
+  static const Duration kStampClockSkewBudget = Duration(minutes: 5);
+
+  /// 变更戳（JSON：锚点 + 签名），在整库枚举**之前**取。
+  ///
+  /// 对每个要枚举的媒体库（[resolveEnumerationParents]，与 [listRemoteVideos] 同一
+  /// 判据；库集合本身也进签名，新增 / 删掉一个视频库即「变了」），各发几个
+  /// `Limit=1` 查询，只看 `TotalRecordCount` 或第一条：
+  ///  * `Recursive` + `IncludeItemTypes=Movie` / `Episode` 的总数——**删除**（以及
+  ///    增加）让它变。两个类型分开问（BUG-2254 单值纪律），返回的那一条顺带探测
+  ///    服务器是否忽略 `Recursive`（BUG-2567，[JellyfinApi.ignoresRecursiveEnumeration]）
+  ///    ——那种服务器的计数只覆盖库的直接子级，判不准，不出戳；
+  ///  * `Filters=IsPlayed` 的总数——别的设备标记已看 / 未看；
+  ///  * `SortBy=DatePlayed` 降序的第一条（id + 最后播放时刻 + 断点 + 已播放）——别的
+  ///    设备在看（起播即成为第一条，断点前进改第一条的断点）；
+  ///  * `MinDateLastSaved=<锚点>` 的总数——**新增与元数据变更**：服务器新建、刮削、
+  ///    改名、移动条目都会写条目自身的 `DateLastSaved`（Jellyfin 的这个过滤就是比
+  ///    这一列），剧 / 季的改动同样算（不带类型过滤）。取戳时它必须是 0。
+  ///
+  /// 服务器不认 `MinDateLastSaved` 时它会忽略该参数、回库的总数 → 取戳时不为 0 →
+  /// 不出戳：判不准的方向一律退回整库枚举，绝不误判「没变」。响应没有 `Date` 头
+  /// 同理；服务器拒绝这些查询参数（非 2xx / 回的不是 JSON）也同理——戳只是省一次
+  /// 枚举的捷径，不能让它挡住整库清单。连不上服务器（传输失败）照常抛出：整库枚举
+  /// 同样会失败，没必要再白等一轮超时。
+  @override
+  Future<String?> takeRemoteLibraryStamp() async {
+    try {
+      return await _takeRemoteLibraryStamp();
+    } on JellyfinApiException catch (e) {
+      debugPrint('[jellyfin] library stamp unavailable: $e');
+      return null;
+    } on FormatException catch (e) {
+      debugPrint('[jellyfin] library stamp unavailable: $e');
+      return null;
+    }
+  }
+
+  Future<String?> _takeRemoteLibraryStamp() async {
+    final List<String?> parents = await resolveEnumerationParents();
+    final List<_LibrarySignals> signals = await Future.wait(
+      <Future<_LibrarySignals>>[
+        for (final String? parent in parents) _librarySignals(parent),
+      ],
+    );
+    if (signals.any((_LibrarySignals s) => s.ignoresRecursion)) return null;
+    DateTime? serverNow;
+    for (final _LibrarySignals s in signals) {
+      final DateTime? date = s.serverDate;
+      if (date == null) return null;
+      if (serverNow == null || date.isBefore(serverNow)) serverNow = date;
+    }
+    if (serverNow == null) return null;
+    final DateTime anchor = serverNow.subtract(kStampClockSkewBudget);
+    final List<int> savedSince = await Future.wait(<Future<int>>[
+      for (final String? parent in parents) _savedSinceCount(parent, anchor),
+    ]);
+    if (savedSince.any((int n) => n != 0)) return null;
+    return jsonEncode(<String, Object?>{
+      'anchor': anchor.toUtc().millisecondsSinceEpoch,
+      'signature': _librarySignature(parents, signals),
+    });
+  }
+
+  /// 自 [stamp] 以来是否一条都没变：签名（各库的类型计数 / 已看计数 / 最近播放）
+  /// 原样相同，且没有任何条目在锚点之后保存过。戳读不懂、服务器拒绝查询一律
+  /// false（走整库枚举）；传输失败照常抛出（同 [takeRemoteLibraryStamp]）。
+  @override
+  Future<bool> remoteLibraryUnchangedSince(String stamp) async {
+    try {
+      return await _remoteLibraryUnchangedSince(stamp);
+    } on JellyfinApiException catch (e) {
+      debugPrint('[jellyfin] library change check unavailable: $e');
+      return false;
+    } on FormatException catch (e) {
+      debugPrint('[jellyfin] library change check unavailable: $e');
+      return false;
+    }
+  }
+
+  Future<bool> _remoteLibraryUnchangedSince(String stamp) async {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(stamp);
+    } on FormatException {
+      return false;
+    }
+    if (decoded is! Map<String, Object?>) return false;
+    final Object? anchorMs = decoded['anchor'];
+    final Object? signature = decoded['signature'];
+    if (anchorMs is! int || signature is! String) return false;
+    final DateTime anchor = DateTime.fromMillisecondsSinceEpoch(
+      anchorMs,
+      isUtc: true,
+    );
+    final List<String?> parents = await resolveEnumerationParents();
+    // 一个 Future.wait 收齐：失败时抛的是原始异常（上面按类型分流），其余请求的
+    // 失败也有人接。
+    final List<Object> results = await Future.wait(<Future<Object>>[
+      for (final String? parent in parents) _librarySignals(parent),
+      for (final String? parent in parents) _savedSinceCount(parent, anchor),
+    ]);
+    final List<_LibrarySignals> signals = results
+        .take(parents.length)
+        .cast<_LibrarySignals>()
+        .toList();
+    if (signals.any((_LibrarySignals s) => s.ignoresRecursion)) return false;
+    if (results.skip(parents.length).any((Object n) => n != 0)) return false;
+    return _librarySignature(parents, signals) == signature;
+  }
+
+  /// 一个媒体库（null = 整库递归）的签名查询：四个 `Limit=1` 请求并发。
+  Future<_LibrarySignals> _librarySignals(String? parentId) async {
+    Future<JellyfinItemsPage> probe({
+      String? type,
+      String? filters,
+      String? sortBy,
+      String? sortOrder,
+    }) => api.items(
+      userId: userId,
+      parentId: parentId,
+      recursive: true,
+      includeItemType: type,
+      filters: filters,
+      limit: 1,
+      sortBy: sortBy,
+      sortOrder: sortOrder,
+    );
+    final List<JellyfinItemsPage> pages =
+        await Future.wait(<Future<JellyfinItemsPage>>[
+          probe(type: 'Movie'),
+          probe(type: 'Episode'),
+          probe(filters: 'IsPlayed'),
+          probe(sortBy: 'DatePlayed', sortOrder: 'Descending'),
+        ]);
+    final JellyfinItem? lastPlayed = pages[3].items.firstOrNull;
+    DateTime? serverDate;
+    for (final JellyfinItemsPage page in pages) {
+      final DateTime? date = page.serverDate;
+      if (date == null) {
+        serverDate = null;
+        break;
+      }
+      if (serverDate == null || date.isBefore(serverDate)) serverDate = date;
+    }
+    return _LibrarySignals(
+      movies: pages[0].totalCount,
+      episodes: pages[1].totalCount,
+      played: pages[2].totalCount,
+      lastPlayed: lastPlayed == null
+          ? '-'
+          : '${lastPlayed.id}@${lastPlayed.lastPlayedAtMs}'
+                '/${lastPlayed.positionMs}/${lastPlayed.played}',
+      ignoresRecursion:
+          JellyfinApi.ignoresRecursiveEnumeration(pages[0]) ||
+          JellyfinApi.ignoresRecursiveEnumeration(pages[1]),
+      serverDate: serverDate,
+    );
+  }
+
+  /// [parentId] 下 `DateLastSaved >= anchor` 的条目数（任何类型）。
+  Future<int> _savedSinceCount(String? parentId, DateTime anchor) async =>
+      (await api.items(
+        userId: userId,
+        parentId: parentId,
+        recursive: true,
+        minDateLastSaved: anchor,
+        limit: 1,
+        sortBy: null,
+        sortOrder: null,
+      )).totalCount;
+
+  static String _librarySignature(
+    List<String?> parents,
+    List<_LibrarySignals> signals,
+  ) => <String>[
+    for (int i = 0; i < parents.length; i++)
+      '${parents[i] ?? '*'}:${signals[i].movies}:${signals[i].episodes}'
+          ':${signals[i].played}:${signals[i].lastPlayed}',
+  ].join(';');
+
+  /// [remoteVideosByIds] 每发请求最多带多少个 id（Jellyfin 条目 id 32 位十六进制，
+  /// 100 个约 3.3 KB 查询串，远低于常见反代的 URL 上限）。
+  static const int kLookupIdsPerRequest = 100;
+
+  /// [RemoteVideoLookup]：按 id 直接取条目（`/Users/{uid}/Items?Ids=...`），不枚举
+  /// 整库。重复 / 空 id 先去掉，每 [kLookupIdsPerRequest] 个一发；`Recursive` 让
+  /// 查询落在用户可见的全部库上（Jellyfin / Emby 按 id 过滤，不会因此多返条目）。
+  /// 只留可播叶子（电影 / 单集），与 [listRemoteVideos] 同一判据、同一映射
+  /// [infoFromItem]，所以拿到的 [RemoteVideoInfo] 与整库清单里的那条一致。
+  @override
+  Future<List<RemoteVideoInfo>> remoteVideosByIds(List<String> ids) async {
+    final List<String> unique = <String>[
+      ...<String>{
+        for (final String id in ids)
+          if (id.isNotEmpty) id,
+      },
+    ];
+    final Map<String, RemoteVideoInfo> byId = <String, RemoteVideoInfo>{};
+    for (int start = 0; start < unique.length; start += kLookupIdsPerRequest) {
+      final int end = start + kLookupIdsPerRequest < unique.length
+          ? start + kLookupIdsPerRequest
+          : unique.length;
+      final List<String> chunk = unique.sublist(start, end);
+      final JellyfinItemsPage page = await api.items(
+        userId: userId,
+        recursive: true,
+        ids: chunk,
+        limit: chunk.length,
+        sortBy: null,
+        sortOrder: null,
+      );
+      for (final JellyfinItem item in page.items) {
+        if (item.isPlayableVideo) byId[item.id] = infoFromItem(item);
+      }
+    }
+    return <RemoteVideoInfo>[
+      for (final String id in unique)
+        if (byId[id] case final RemoteVideoInfo info) info,
+    ];
+  }
+
+  /// 写成功后经 [MediaServerUserDataChanges] 通知：所有「标记已看 / 未看」入口
+  /// 最终都走这里，浏览视图与清单缓存据此跟上服务器的新状态。
+  @override
+  Future<void> setRemoteVideoPlayed(String id, {required bool played}) async {
+    await api.setPlayed(userId: userId, itemId: id, played: played);
+    MediaServerUserDataChanges.notify(serverId);
+  }
 
   /// [RemoteVideoDetailFetch]：打一次 `/Items/{id}` 把清单里省掉的重字段
   /// （MediaSources → 文件大小 / 精确文本字幕轨 / 字幕文件名）补齐。
@@ -3357,6 +3921,90 @@ class JellyfinVideoClient
       item = await api.itemIdentity(userId: userId, itemId: seriesId);
     }
     return remoteTitleIdentityOf(item);
+  }
+
+  /// Tracking identity: the episode's own number, the season's and the
+  /// series' ids, and the season's episode count.
+  @override
+  Future<RemoteAnimeEpisode?> remoteVideoTrackingEpisode(String id) async {
+    final JellyfinItem item = await api.itemTrackingIdentity(
+      userId: userId,
+      itemId: id,
+    );
+    JellyfinItem? season;
+    JellyfinItem? series;
+    if (item.type == 'Episode') {
+      final String? seasonId = item.seasonId;
+      final String? seriesId = item.seriesId;
+      if (seasonId != null && seasonId.isNotEmpty) {
+        season = await api.itemTrackingIdentity(
+          userId: userId,
+          itemId: seasonId,
+        );
+      }
+      if (seriesId != null && seriesId.isNotEmpty) {
+        series = await api.itemTrackingIdentity(
+          userId: userId,
+          itemId: seriesId,
+        );
+      }
+    }
+    return trackingEpisodeOf(
+      item,
+      season: season,
+      series: series,
+      mediaKey: trackingKeyFor(id),
+      // The server's own name only, never the host ([displayName] falls
+      // back to it): tracking shows no addresses.
+      serverName: serverName?.trim() ?? '',
+    );
+  }
+
+  /// Tracking key for item [id]: this server login + the item.
+  String trackingKeyFor(String id) => 'jellyfin|$identityServerUrl|$userId|$id';
+
+  /// Pure part of [remoteVideoTrackingEpisode] (tests).
+  static RemoteAnimeEpisode? trackingEpisodeOf(
+    JellyfinItem item, {
+    JellyfinItem? season,
+    JellyfinItem? series,
+    required String mediaKey,
+    String serverName = '',
+  }) {
+    if (item.type == 'Movie') {
+      return RemoteAnimeEpisode(
+        mediaKey: mediaKey,
+        title: item.name,
+        episodeNumber: 1,
+        isMovie: true,
+        seriesIds: item.providerIds,
+        seriesTitle: item.name,
+        serverName: serverName,
+      );
+    }
+    if (item.type != 'Episode') return null;
+    final int? number = item.episodeNumber;
+    if (number == null || number <= 0) return null;
+    final int? seasonNumber = item.seasonNumber;
+    final String show = (item.seriesName ?? series?.name ?? '').trim();
+    final String where = seasonNumber == null
+        ? 'E$number'
+        : 'S${seasonNumber}E$number';
+    final int? seasonCount = season?.childCount;
+    return RemoteAnimeEpisode(
+      mediaKey: mediaKey,
+      title: show.isEmpty ? where : '$show $where',
+      episodeNumber: number,
+      seasonNumber: seasonNumber,
+      seasonIds: season?.providerIds ?? const <String, String>{},
+      seriesIds: series?.providerIds ?? const <String, String>{},
+      seasonEpisodeCount: seasonCount != null && seasonCount > 0
+          ? seasonCount
+          : null,
+      seriesId: item.seriesId ?? series?.id,
+      seriesTitle: show,
+      serverName: serverName,
+    );
   }
 
   /// [JellyfinItem] → 字幕检索身份（纯函数，便于单测）。
@@ -3383,9 +4031,12 @@ class JellyfinVideoClient
     final JellyfinItem item = _withChosenVersion(
       await api.itemDetail(userId: userId, itemId: id),
     );
-    await api.downloadToFile(
+    // 原文件直出（static=true），可续传：断点键是条目 + 版本，暂停 / 断网后从
+    // `.part` 接着拉，不再删掉半截从 0 重下（BUG-4912）。
+    await api.downloadResumable(
       api.streamUrl(id, mediaSourceId: item.mediaSourceId),
       dest,
+      resumeKey: 'jellyfin:$id:${item.mediaSourceId ?? ''}',
       onProgress: onProgress,
       onBytes: onBytes,
       cancelSignal: cancelSignal,
@@ -3494,15 +4145,15 @@ class JellyfinVideoClient
     // Jellyfin 的每一集都是独立条目，episodeIndex 恒 0（多集语义不适用）。
     // 多版本条目换成用户选的版本：MediaSourceId（PlaybackInfo / 直出 URL）、字幕轨
     // 与杜比视界判定都随之走那条源（各版本的流表各不相同）。
-    final JellyfinItem item = _withChosenVersion(
-      await api.itemDetail(userId: userId, itemId: id),
-    );
+    final JellyfinItem item = _withChosenVersion(await _launchItemDetail(id));
     _streamItem = item;
     final String? mediaSourceId = item.mediaSourceId;
     final ({String streamUrl, JellyfinPlaybackSession? session}) playback =
         await _negotiatePlayback(id, item);
 
-    // 外挂文本字幕优先作为默认外挂轨；其余文本轨全部报给播放页的字幕轨选择器。
+    // 外挂文本字幕作为后端默认字幕（subtitleUrl）；全部文本轨（带服务器默认标记）报给
+    // 播放页——起播挑轨在播放页按「app 偏好 > 服务器默认标记 > 这条外挂」裁决
+    // （pickRemoteStartupSubtitleTrack，反馈 wCQIR4Pvz9）。
     JellyfinSubtitleStream? external;
     final List<RemoteVideoEmbeddedSubtitleTrack> tracks =
         <RemoteVideoEmbeddedSubtitleTrack>[];
@@ -3524,6 +4175,8 @@ class JellyfinVideoClient
           containerTrackOrdinal: ordinals[s.index],
           // 外挂字幕文件不在直出的容器里：抽取失败时不能交给 libmpv 自绘。
           isExternalFile: s.isExternal,
+          // 服务器默认标记交给播放页：app 字幕语言偏好没命中时按它起播（wCQIR4Pvz9）。
+          isDefault: s.isDefault,
         ),
       );
     }
@@ -3588,9 +4241,8 @@ class JellyfinVideoClient
     void Function(double progress)? onProgress,
   }) async {
     // 字幕轨号属于某一个版本：必须与取流时同一个版本，否则下的是别的文件的轨。
-    final JellyfinItem item = _withChosenVersion(
-      await api.itemDetail(userId: userId, itemId: id),
-    );
+    // 复用的是原样条目，版本在这里按当下的选择重新套一遍。
+    final JellyfinItem item = _withChosenVersion(await _launchItemDetail(id));
     final String? mediaSourceId = item.mediaSourceId;
     if (mediaSourceId == null) {
       throw const FileSystemException('Jellyfin item has no media source');
@@ -3715,11 +4367,7 @@ class JellyfinVideoClient
   /// 否则它跑到服务器自己的超时为止、与下一次起播抢 CPU。
   @override
   Future<void> stopRemoteVideoPlayback(String id, int positionMs) async {
-    final List<JellyfinPlaybackSession>? list = _sessions[id];
-    final JellyfinPlaybackSession? session = list == null || list.isEmpty
-        ? null
-        : list.removeAt(0);
-    if (list != null && list.isEmpty) _sessions.remove(id);
+    final JellyfinPlaybackSession? session = _takeOldestSession(id);
     try {
       await api.reportStopped(
         itemId: id,
@@ -3727,11 +4375,32 @@ class JellyfinVideoClient
         session: session,
       );
     } finally {
-      if (session != null && session.isTranscoding) {
-        await api.stopActiveEncodings(session.playSessionId);
-      }
+      await _stopTranscoding(session);
     }
   }
 
+  /// 卡片片段回看结束（BUG-5020）：与 [stopRemoteVideoPlayback] 同样按先进先出摘下
+  /// 最早那条会话、停它的转码，但**不**发 Stopped——回看不得判已看、写断点。
+  @override
+  Future<void> detachRemoteVideoPlayback(String id) =>
+      _stopTranscoding(_takeOldestSession(id));
+
+  /// 同一条目「退出→立刻重开」时旧页的收尾晚到：按先进先出取最早那条，不拿新会话。
+  JellyfinPlaybackSession? _takeOldestSession(String id) {
+    final List<JellyfinPlaybackSession>? list = _sessions[id];
+    final JellyfinPlaybackSession? session = list == null || list.isEmpty
+        ? null
+        : list.removeAt(0);
+    if (list != null && list.isEmpty) _sessions.remove(id);
+    return session;
+  }
+
+  Future<void> _stopTranscoding(JellyfinPlaybackSession? session) async {
+    if (session != null && session.isTranscoding) {
+      await api.stopActiveEncodings(session.playSessionId);
+    }
+  }
+
+  @override
   void close() => api.close();
 }

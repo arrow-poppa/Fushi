@@ -267,7 +267,39 @@ fn parse_edit<'a>(
         Some(_) => None,
         None => col(None, "id", |c| &c.id),
     };
-    let kind = match k.as_deref() {
+    edit_of_parts(
+        k.as_deref(),
+        e,
+        f,
+        wr,
+        seq,
+        given_id.as_deref(),
+        w.ctx.as_ref(),
+        w.v,
+        &w.hlc,
+        w.m == Some(Value::Bool(true)),
+        server_time,
+        ns,
+    )
+}
+
+/// [parse_edit] 与 [edit_of_object] 共同的后一半：种类、HLC、ID 与 dot 相符的校验。
+#[allow(clippy::too_many_arguments)]
+fn edit_of_parts<'a>(
+    k: Option<&str>,
+    entity: Cow<'a, str>,
+    key: Cow<'a, str>,
+    writer: Cow<'a, str>,
+    seq: i64,
+    given_id: Option<&str>,
+    ctx: Option<&Value>,
+    value: Option<Value>,
+    hlc: &str,
+    machine: bool,
+    server_time: Option<i64>,
+    ns: &[u8; 16],
+) -> Result<Edit<'a>, String> {
+    let kind = match k {
         Some(k) => KINDS
             .iter()
             .copied()
@@ -276,10 +308,10 @@ fn parse_edit<'a>(
         None => return Err("unknown entity kind null".to_owned()),
     };
     let (physical, counter, hlc_writer) = {
-        let (p, c, wr) = parse_hlc(&w.hlc)?;
+        let (p, c, wr) = parse_hlc(hlc)?;
         (p, c, wr.to_owned())
     };
-    let id = uuid_v5(ns, &format!("edit/{wr}/{seq}"));
+    let id = uuid_v5(ns, &format!("edit/{writer}/{seq}"));
     if let Some(given) = given_id {
         if given != id {
             return Err(format!("field edit id mismatch: {given} vs {id}"));
@@ -288,18 +320,71 @@ fn parse_edit<'a>(
     Ok(Edit {
         id,
         kind,
-        entity: e,
-        key: f,
-        writer: wr,
+        entity,
+        key,
+        writer,
         seq,
-        ctx: Ctx::parse(w.ctx.as_ref()),
-        value: w.v.unwrap_or(Value::Null),
+        ctx: Ctx::parse(ctx),
+        value: value.unwrap_or(Value::Null),
         physical,
         counter,
         hlc_writer,
         server_time,
-        machine: w.m == Some(Value::Bool(true)),
+        machine,
     })
+}
+
+/// 一条修改行的**对象**（内核读命令拼行时手里那份、还没写成文本的 JSON 对象，`store/gen4/derive.rs`
+/// `edit_lines_with`）直接当修改记录：与 [parse_edit] 解它写成的文本得到的逐字段相同（测试
+/// `object_edits_are_the_parsed_lines`），只是不把几十 KB 的字段正文再解析一遍（BUG-5572）。键的类型不对与解析文本
+/// 时一样报坏数据。
+fn edit_of_object(
+    mut m: Map<String, Value>,
+    server_time: Option<i64>,
+    ns: &[u8; 16],
+) -> Result<Edit<'static>, String> {
+    let mut text = |k: &str| -> Result<Option<String>, String> {
+        match m.remove(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(_) => Err(format!("bad field edit: `{k}` is not a string")),
+        }
+    };
+    let need = |v: Option<String>, key: &str| {
+        v.map(Cow::Owned)
+            .ok_or_else(|| format!("bad field edit: missing field `{key}`"))
+    };
+    need(text("p")?, "p")?;
+    let k = text("k")?;
+    let e = need(text("e")?, "e")?;
+    let f = need(text("f")?, "f")?;
+    let wr = need(text("w")?, "w")?;
+    let hlc = text("hlc")?.ok_or("bad field edit: missing field `hlc`")?;
+    // 解析文本时 `id` 不是字符串就不核对（[parse_edit] 同）。
+    let given_id = match m.remove("id") {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    };
+    let seq = match m.remove("s") {
+        None | Some(Value::Null) => return Err("bad field edit: missing field `s`".to_owned()),
+        Some(v) => v.as_i64().ok_or("bad field edit: `s` is not an integer")?,
+    };
+    let machine = m.get("m") == Some(&Value::Bool(true));
+    let ctx = m.remove("ctx");
+    edit_of_parts(
+        k.as_deref(),
+        e,
+        f,
+        wr,
+        seq,
+        given_id.as_deref(),
+        ctx.as_ref(),
+        m.remove("v"),
+        &hlc,
+        machine,
+        server_time,
+        ns,
+    )
 }
 
 // ---------------------------------------------------------------- 「值相同」
@@ -812,6 +897,22 @@ fn note_type_view(ent: &Entity<'_, '_>, payload: &Value, builtin: &Value) -> Res
     // 显式设的 `freq`（字段还在时），否则名为 `FreqSort` / `FrequencyRank` 的字段（去首尾空白、不分大小写——Lapis 及其衍生类型、
     // 从 Anki 导入的同类笔记都用这个名字）；都没有 = None。
     let freq_effective = effective_frequency_field(freq.as_deref(), &live_fields);
+    // 排序字段（Anki 的 sort field `sortf`）：浏览页的主字段、排序列与笔记缓存 `sort_field` 都读它。显式设的字段
+    // 还在就用它，否则第一个字段（规则只在这里写一次，`se` 是生效值）。
+    let sort = as_str(ent.value("sortField"), "sortField")?.map(str::to_owned);
+    let sort_effective = sort
+        .as_deref()
+        .filter(|id| live_fields.iter().any(|f| f.id == *id))
+        .map(str::to_owned)
+        .or_else(|| live_fields.first().map(|f| f.id.clone()));
+    // 浏览预览的副字段（字段 ID 列表，按字段顺序、只留还在的、去掉排序字段，最多 [BROWSE_FIELDS_MAX] 个）；没设 =
+    // None（自动：排序字段之外按字段顺序的前两个非空字段）。设成空列表 = 不显示副字段；选过的字段一个都不剩时也是
+    // None（回到自动）。
+    let browse = browse_fields(
+        ent.value("browseFields"),
+        &live_fields,
+        sort_effective.as_deref(),
+    )?;
     Ok(json!({
         "ak": as_int(get(payload, "ankiNum"), "ankiNum")?.unwrap_or(0),
         "nk": as_str(get(payload, "ntKind"), "ntKind")?.unwrap_or("standard"),
@@ -824,9 +925,40 @@ fn note_type_view(ent: &Entity<'_, '_>, payload: &Value, builtin: &Value) -> Res
         "tf": term,
         "qf": freq,
         "qe": freq_effective,
+        "sf": sort,
+        "se": sort_effective,
+        "bf": browse,
         "da": ent.deleted_at(),
         "bk": as_str(get(payload, "builtin"), "builtin")?,
     }))
+}
+
+/// 浏览预览最多显示几个副字段（浏览列表两行摘要、表格「字段 1 / 2」两列）。
+pub(crate) const BROWSE_FIELDS_MAX: usize = 2;
+
+/// 见 [note_type_view] 里 `bf` 的说明。
+fn browse_fields(
+    v: &Value,
+    fields: &[FieldDef],
+    sort: Option<&str>,
+) -> Result<Option<Vec<String>>, String> {
+    let picked: Vec<&str> = match v {
+        Value::Null => return Ok(None),
+        Value::Array(xs) => xs.iter().filter_map(Value::as_str).collect(),
+        _ => return Err(format!("browseFields: expected List<String>?, got {v}")),
+    };
+    if picked.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let live: Vec<String> = fields
+        .iter()
+        .filter(|f| Some(f.id.as_str()) != sort && picked.contains(&f.id.as_str()))
+        .take(BROWSE_FIELDS_MAX)
+        .map(|f| f.id.clone())
+        .collect();
+    // 选过的字段一个都不剩（被删 / 后来被选成排序字段 / 同步来的别名对不上）：回到自动，而不是悄悄变成
+    // 「不显示副字段」——那只有显式存空列表才算。
+    Ok(if live.is_empty() { None } else { Some(live) })
 }
 
 /// 见 [note_type_view] 里 `qe` 的说明。
@@ -905,6 +1037,10 @@ fn deck_view(ent: &Entity<'_, '_>, payload: &Value) -> Result<Value, String> {
         "own": parent.is_none() || *ent.value("paramsMode") == Value::String("own".to_owned()),
         "np": limit("new", 20)?,
         "rp": limit("review", 200)?,
+        // 每日上限的单位（store/study.rs `LimitUnit`：reviews / cards / minutes；没写过 = null = reviews）。
+        // 单独一个寄存器而不放进 `limits`：旧版只认识 `limits` 的两项，改上限时整份重写会把单位冲掉。
+        // 不是字符串的值按没写过（不让一个坏值把整个牌组的物化弄失败）。
+        "lu": ent.value("limitUnit").as_str(),
         "ls": learn,
         "rs": relearn,
         "ret": as_num(ent.value("retention"), "retention")?.unwrap_or(0.8),
@@ -918,6 +1054,9 @@ fn deck_view(ent: &Entity<'_, '_>, payload: &Value) -> Result<Value, String> {
         "po": position,
         "ap": *ent.value("autoplay") != Value::Bool(false),
         "no": as_str(ent.value("newOrder"), "newOrder")?,
+        // 复习顺序 / 新卡与复习怎么排（store/study.rs `ReviewOrder` / `NewMix`；`nm` 已被名字占用）。
+        "ro": as_str(ent.value("reviewOrder"), "reviewOrder")?,
+        "mx": as_str(ent.value("newMix"), "newMix")?,
         "rq": *ent.value("replayQuestion") != Value::Bool(false),
         "rw": rwkv_queue,
         "npl": ent.value("newPlan"),
@@ -949,16 +1088,18 @@ fn cards_group(
     }
     let mut wants = Vec::with_capacity(want.len());
     for (card, note_deck, fallback) in want {
-        // 血统：自己在前，再按广度优先列出全部前身（防环，最多 256 张）。
+        // 血统：自己在前，再按广度优先列出全部前身（防环，最多 256 张），各带层数（自己 0）。
         let mut lineage: Vec<&str> = Vec::new();
+        let mut depths: Vec<usize> = Vec::new();
         let mut seen: Vec<&str> = vec![card];
-        let mut queue: std::collections::VecDeque<&str> =
-            std::collections::VecDeque::from([card.as_str()]);
-        while let Some(id) = queue.pop_front() {
+        let mut queue: std::collections::VecDeque<(&str, usize)> =
+            std::collections::VecDeque::from([(card.as_str(), 0)]);
+        while let Some((id, depth)) = queue.pop_front() {
             if lineage.len() >= 256 {
                 break;
             }
             lineage.push(id);
+            depths.push(depth);
             let Some(&k) = by_id.get(id) else { continue };
             let ent = &entities[k];
             let mut preds: Vec<&str> = ent
@@ -974,22 +1115,39 @@ fn cards_group(
             for p in preds {
                 if !seen.contains(&p) {
                     seen.push(p);
-                    queue.push_back(p);
+                    queue.push_back((p, depth + 1));
                 }
             }
         }
-        // 标志按血统继承：自己有记录的键用自己的，没有的取最近的前身的。
-        let mut inherited: HashMap<&str, &Value> = HashMap::new();
-        for id in lineage.iter().rev() {
+        // 标志按血统继承（[later]）：自己有记录的键用自己的，没有的取最近一层有记录的前身的；同一层几张前身
+        // 都有时取生效写入最新的那张。
+        // 键 → (层数, 实体下标, 生效写入下标)。
+        let mut picked: HashMap<&str, (usize, usize, Option<usize>)> = HashMap::new();
+        for (id, &depth) in lineage.iter().zip(&depths) {
             let Some(&k) = by_id.get(id) else { continue };
             let ent = &entities[k];
             for r in &ent.regs {
                 if r.key.starts_with(HISTORY_FROM) {
                     continue;
                 }
-                inherited.insert(&r.key, ent.value(&r.key));
+                let winner = r.live.first().copied();
+                let take = match picked.get(r.key.as_str()) {
+                    None => true,
+                    Some(&(d, pk, pw)) => {
+                        let order =
+                            |e: usize, w: Option<usize>| w.map(|w| entities[e].edits[w].sort_key());
+                        d == depth && later(order(k, winner), order(pk, pw))
+                    }
+                };
+                if take {
+                    picked.insert(&r.key, (depth, k, winner));
+                }
             }
         }
+        let inherited: HashMap<&str, &Value> = picked
+            .into_iter()
+            .map(|(key, (_, k, _))| (key, entities[k].value(key)))
+            .collect();
         let flags = card_flags(&inherited, note_deck.as_deref(), fallback)?;
         wants.push(json!({"l": lineage, "f": flags}));
     }
@@ -997,6 +1155,77 @@ fn cards_group(
         "r": entities.iter().map(|e| entity_json(e, None)).collect::<Vec<_>>(),
         "w": wants,
     }))
+}
+
+/// 卡片标志按血统继承时，同一层两张前身都对一个键有生效写入：[a] 是不是比 [b] 新（排序键大，[SortKey]：HLC 物理
+/// 时刻、计数、写入者、修改记录 ID）。没有生效写入的算最旧。
+///
+/// 同一层的前身不按卡 ID 排先后：卡 ID 在协议 3 是原值（带盐）、在新代是规范 ID，两种 ID 的先后约一半相反，按 ID
+/// 取会让同一份历史在两边继承到不同前身的标志（BUG-5190，反馈 eZJEGqEt7K：迁移对拍卡行的 `new_position` / `flag`
+/// 不同而整体回滚）。排序键只由写入本身决定，与 ID 的写法无关。三处同一规则：这里、新代恢复
+/// （`store/gen4/cmd/writes_restore.rs` `card_inherited_at`）、协议 3 恢复的测试参照（`store/sync2/timeline.rs`）。
+pub(crate) fn later(a: Option<SortKey<'_>>, b: Option<SortKey<'_>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.cmp(&b) == std::cmp::Ordering::Greater,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// [StoredEdit] 落库行的寄存器 [key] 的生效值与生效写入的排序键（[later] 比的那个）：(值, 物理时刻, 计数, HLC 写入者,
+/// 修改记录 ID, server_time)。没有记录 = None。
+pub(crate) fn register_winner(
+    edits: &[StoredEdit<'_>],
+    key: &str,
+) -> Result<Option<(Value, WriteOrder)>, String> {
+    let parsed = parse_stored(edits)?;
+    let ent = Entity::build(&parsed);
+    let Some(r) = ent.reg(key) else {
+        return Ok(None);
+    };
+    let order = r.live.first().map(|&i| WriteOrder::of(&parsed[i]));
+    Ok(Some((ent.value(key).clone(), order.unwrap_or_default())))
+}
+
+/// 一条生效写入的排序键（[SortKey] 的自有形，跨调用比较用；[later]）。`Default` = 没有生效写入（最旧）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WriteOrder {
+    pub(crate) some: bool,
+    pub(crate) physical: i64,
+    pub(crate) counter: i64,
+    pub(crate) writer: String,
+    pub(crate) event_id: String,
+    pub(crate) server_time: Option<i64>,
+}
+
+impl WriteOrder {
+    fn of(e: &Edit<'_>) -> WriteOrder {
+        WriteOrder {
+            some: true,
+            physical: e.physical,
+            counter: e.counter,
+            writer: e.hlc_writer.clone(),
+            event_id: e.id.clone(),
+            server_time: e.server_time,
+        }
+    }
+
+    pub(crate) fn key(&self) -> Option<SortKey<'_>> {
+        self.some.then(|| {
+            SortKey::new(
+                self.physical,
+                self.counter,
+                &self.writer,
+                &self.event_id,
+                self.server_time,
+            )
+        })
+    }
+
+    /// [self] 比 [other] 新（[later]）。
+    pub(crate) fn later_than(&self, other: &WriteOrder) -> bool {
+        later(self.key(), other.key())
+    }
 }
 
 // ---------------------------------------------------------------- 落库前的支配裁剪
@@ -1119,14 +1348,7 @@ pub fn materialize(
                 let edits = take(*n)?;
                 entity_json(&Entity::build(&edits), None)
             }
-            Group::Note { n, rec } => {
-                let edits = take(*n)?;
-                let ent = Entity::build(&edits);
-                let payload = rec;
-                let concurrent = ent.concurrent_with_delete();
-                let view = note_view(&ent, &payload, &concurrent)?;
-                entity_json(&ent, Some(view))
-            }
+            Group::Note { n, rec } => note_entity(&take(*n)?, rec)?,
             Group::NoteType { n, rec, b } => {
                 let edits = take(*n)?;
                 let ent = Entity::build(&edits);
@@ -1241,6 +1463,29 @@ pub(crate) fn note_view_of(payload: &Value, edits: &[StoredEdit<'_>]) -> Result<
     note_view(&ent, payload, &concurrent)
 }
 
+/// 一条笔记的寄存器与物化视图：`materialize` 的 `note` 组交出的那一项（[entity_json]，视图在 `v`）。
+fn note_entity(edits: &[Edit<'_>], payload: &Value) -> Result<Value, String> {
+    let ent = Entity::build(edits);
+    let concurrent = ent.concurrent_with_delete();
+    let view = note_view(&ent, payload, &concurrent)?;
+    Ok(entity_json(&ent, Some(view)))
+}
+
+/// 内核读命令 `read note_views`（`store/gen4/cmd/reads.rs`）的物化：[edits] 是这条笔记的修改行**对象**与服务器时刻，
+/// 按读命令交出的行序（寄存器里的下标指向它）。结果与把这些行写成文本、经 `materialize` 的 `note` 组物化逐字节相同
+/// （[edit_of_object]），行不出内核再回来、不再解析第二遍（BUG-5572）。
+pub(crate) fn note_entity_of_objects(
+    payload: &Value,
+    edits: Vec<(Map<String, Value>, Option<i64>)>,
+) -> Result<Value, String> {
+    let ns = uuid_bytes(SRS_NAMESPACE);
+    let parsed = edits
+        .into_iter()
+        .map(|(m, st)| edit_of_object(m, st, &ns))
+        .collect::<Result<Vec<_>, _>>()?;
+    note_entity(&parsed, payload)
+}
+
 /// 笔记类型的物化视图（与 `materialize` 的 `notetype` 组同一份，键见 [note_type_view]）；[builtin] 是内置
 /// 类型的代码默认值（不是内置类型 = null）。
 pub(crate) fn note_type_view_of(
@@ -1266,11 +1511,120 @@ pub(crate) fn card_id(note_id: &str, template_id: &str, cloze_ord: i64) -> Resul
     ))
 }
 
+/// 一个寄存器的裁决（[resolve]，与读路径同一个函数）：[edits] 是同一个字段键上的全部写入；返回没被支配的那些
+/// （下标，按排序键从大到小，第一条是胜者）与是否冲突。协议 4 的派生索引（store/gen4/derive.rs）从操作体拼出
+/// 这里要的行再来判，判据只有这一份。
+pub(crate) fn judge_register(edits: &[StoredEdit<'_>]) -> Result<(Vec<usize>, bool), String> {
+    let parsed = parse_stored(edits)?;
+    let idx: Vec<usize> = (0..parsed.len()).collect();
+    let r = resolve("", &parsed, &idx);
+    Ok((r.live, r.conflicted))
+}
+
 /// 某实体某字段键的生效值（多值寄存器按读路径的规则取胜者；没有记录 = null）。
 pub(crate) fn register_value(edits: &[StoredEdit<'_>], key: &str) -> Result<Value, String> {
     let parsed = parse_stored(edits)?;
     let ent = Entity::build(&parsed);
     Ok(ent.value(key).clone())
+}
+
+/// [keys] 里每个字段键有没有修改记录（有任何一条就算，值是 null / 空串也算；Dart `SrsEntityEdits[key] != null`）。
+/// 一次解析，逐键回答。
+pub(crate) fn has_registers(
+    edits: &[StoredEdit<'_>],
+    keys: &[String],
+) -> Result<Vec<bool>, String> {
+    let parsed = parse_stored(edits)?;
+    let ent = Entity::build(&parsed);
+    Ok(keys.iter().map(|k| ent.reg(k).is_some()).collect())
+}
+
+/// 往某实体的字段键 [key] 写 [value] 是不是什么都不改（Dart 旧 `srsEditIsNoop`）：这个键有生效记录、没有冲突，且
+/// 生效值与它「相同」（[same_value]）。没有记录、或有冲突待裁决的一律要写。
+pub(crate) fn write_is_noop(
+    edits: &[StoredEdit<'_>],
+    key: &str,
+    value: &Value,
+) -> Result<bool, String> {
+    let parsed = parse_stored(edits)?;
+    let ent = Entity::build(&parsed);
+    Ok(match ent.reg(key) {
+        Some(r) if !r.conflicted => r
+            .live
+            .first()
+            .is_some_and(|&i| same_value(&parsed[i].value, value)),
+        _ => false,
+    })
+}
+
+/// 撤销校验里「我们写的那条」：dot（写入者, 序号）与它落库的值。
+pub(crate) struct UndoTarget<'v> {
+    pub writer: &'v str,
+    pub seq: i64,
+    pub value: &'v Value,
+}
+
+/// 撤销校验里「这个键唯一没被支配的那条」（[undo_verdict] 交给调用方的「见没见过」判据）：dot 与它落库的上下文。
+pub(crate) struct UndoLive<'e> {
+    pub writer: &'e str,
+    pub seq: i64,
+    #[cfg(test)]
+    ctx: &'e Ctx,
+}
+
+impl UndoLive<'_> {
+    /// 这条记录落库的因果上下文含不含 dot `(w, q)`。只有上下文是写入者维护的完整 DVV 时（协议 3 的修改记录）它才
+    /// 回答「见没见过」；新代原生写入的投影行只记了别的要输出的行（`store/gen4/derive.rs` `edit_lines_as`），不能拿来问。
+    #[cfg(test)]
+    pub(crate) fn ctx_contains(&self, w: &str, q: i64) -> bool {
+        self.ctx.contains(w, q)
+    }
+}
+
+/// 撤销校验（store/sync2/undo_check.rs、store/gen4/cmd/center.rs）：某字段键自 [ours] 那次写入以来有没有被别人动过。
+///
+/// 可以撤 ⇔ 这个键只剩一条没被支配的记录（没有并发候选），且它
+/// - 就是 [ours]；或
+/// - 值与 [ours] 相同，且因果上见过 [ours]（[sees]）——之后的改动又全部改回了 [ours] 写下的值（典型：先撤了更晚的
+///   那一步，撤销写下的记录把值还原成 [ours] 的值），现值仍是这次操作的结果。
+///
+/// 「见没见过」是因果事实，由调用方按它的真相层回答（[sees]，值相同才问）：协议 3 的修改记录上下文是完整 DVV，按行
+/// 上下文判（[UndoLive::ctx_contains]）；新代按操作的依赖与旧闭包判（`Index::write_sees`）。
+///
+/// [ours] 为 None（这一版之前记下的撤销载荷没有 dot）时只能按值：唯一的记录值与 [after] 相同。
+/// 返回 (能不能撤, 现值)。
+pub(crate) fn undo_verdict(
+    edits: &[StoredEdit<'_>],
+    key: &str,
+    ours: Option<&UndoTarget<'_>>,
+    after: Option<&Value>,
+    sees: &mut dyn FnMut(&UndoLive<'_>, &UndoTarget<'_>) -> Result<bool, String>,
+) -> Result<(bool, Value), String> {
+    let parsed = parse_stored(edits)?;
+    let ent = Entity::build(&parsed);
+    let current = ent.value(key).clone();
+    let live: &[usize] = ent.reg(key).map_or(&[], |r| r.live.as_slice());
+    let [only] = live else {
+        return Ok((false, current));
+    };
+    let x = &parsed[*only];
+    let ok = match ours {
+        Some(o) => {
+            (x.writer == o.writer && x.seq == o.seq)
+                || (same_value(&x.value, o.value)
+                    && sees(
+                        &UndoLive {
+                            writer: &x.writer,
+                            seq: x.seq,
+                            #[cfg(test)]
+                            ctx: &x.ctx,
+                        },
+                        o,
+                    )?)
+        }
+        None => after.is_some_and(|a| same_value(&x.value, a)),
+    };
+    Ok((ok, current))
 }
 
 /// 测试用：一个实体全部寄存器的裁决（按记录 ID 而不是下标）——每个键的未被支配者（排序后，首个是胜者）、是否冲突、
@@ -1371,6 +1725,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(vectors.len(), 300);
         let mut multi = 0;
+        let mut retie = 0;
         for v in &vectors {
             let server = v["server"].as_object().cloned().unwrap_or_default();
             let mut texts: Vec<(String, Vec<String>)> = Vec::new();
@@ -1436,7 +1791,29 @@ mod tests {
                 "newPosition": f["np"],
             });
             assert_eq!(got["w"][0]["l"], e["lineage"], "{v}");
-            assert_eq!(flags, e["flags"], "{v}");
+            // 同一层几张前身都对一个键有生效写入时，旧 Dart 取卡 ID 序在前的那张，现在取生效写入最新的（[later]，
+            // BUG-5190）：标志按新规则另算（[latest_inherited]，只用寄存器的公开读法），这类用例数目钉住；其余用例
+            // 两条规则给出同一个值，照旧 Dart 的期望逐字比。
+            let (oracle, retied) = latest_inherited(&cards, &want[0].0);
+            let f = card_flags(
+                &oracle.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+                want[0].1.as_deref(),
+                &want[0].2,
+            )
+            .unwrap();
+            let by_latest = json!({
+                "deckId": f["dk"],
+                "suspended": f["su"] == Value::Bool(true),
+                "buriedUntilDay": f["bu"],
+                "flag": f["fl"],
+                "newPosition": f["np"],
+            });
+            assert_eq!(flags, by_latest, "{v}");
+            if retied {
+                retie += 1;
+            } else {
+                assert_eq!(flags, e["flags"], "{v}");
+            }
             let mut regs = Map::new();
             for (k, (id, items)) in texts.iter().enumerate() {
                 let ids: Vec<Option<String>> = items.iter().map(|j| id_of(j)).collect();
@@ -1463,6 +1840,97 @@ mod tests {
             }
         }
         assert!(multi > 60);
+        assert_eq!(retie, RETIED_VECTORS);
+    }
+
+    /// 旧 Dart 用例里「同一层几张前身都对同一个键有生效写入、最新的那张不是卡 ID 序在前的那张」的个数。
+    const RETIED_VECTORS: usize = 1;
+
+    /// [cards_group] 的标志继承的独立写法（测试参照）：血统按广度优先（前身按 UTF-16 序入队，防环，最多 256 张），每个
+    /// 非 `historyFrom/` 键取离 [card] 最近、有记录的一层；同一层几张都有时取生效写入最新的（[register_winner]）。
+    /// 第二项：有没有哪个键因为「取最新」而不是「取 ID 序在前」换了前身。
+    fn latest_inherited(
+        cards: &[(String, Vec<StoredEdit<'_>>)],
+        card: &str,
+    ) -> (HashMap<String, Value>, bool) {
+        let edits_of = |id: &str| -> Option<&Vec<StoredEdit<'_>>> {
+            cards.iter().find(|(c, _)| c == id).map(|(_, e)| e)
+        };
+        let keys_of = |es: &[StoredEdit<'_>]| -> Vec<String> {
+            let mut ks: Vec<String> = es
+                .iter()
+                .filter_map(|(j, _, _)| {
+                    serde_json::from_str::<Value>(j)
+                        .ok()
+                        .and_then(|x| x["f"].as_str().map(str::to_owned))
+                })
+                .collect();
+            ks.sort();
+            ks.dedup();
+            ks
+        };
+        let mut layers: Vec<(String, usize)> = Vec::new();
+        let mut seen: Vec<String> = vec![card.to_owned()];
+        let mut queue = std::collections::VecDeque::from([(card.to_owned(), 0usize)]);
+        while let Some((id, depth)) = queue.pop_front() {
+            if layers.len() >= 256 {
+                break;
+            }
+            layers.push((id.clone(), depth));
+            let Some(es) = edits_of(&id) else { continue };
+            let mut preds: Vec<String> = keys_of(es)
+                .into_iter()
+                .filter(|k| k.starts_with(HISTORY_FROM))
+                .filter(|k| register_winner(es, k).unwrap().map(|w| w.0) == Some(Value::Bool(true)))
+                .map(|k| k[HISTORY_FROM.len()..].to_owned())
+                .collect();
+            preds.sort_by(|a, b| cmp_utf16(a, b));
+            for p in preds {
+                if !seen.contains(&p) {
+                    seen.push(p.clone());
+                    queue.push_back((p, depth + 1));
+                }
+            }
+        }
+        let mut out: HashMap<String, Value> = HashMap::new();
+        let mut retied = false;
+        let mut keys: Vec<String> = Vec::new();
+        for (id, _) in &layers {
+            if let Some(es) = edits_of(id) {
+                keys.extend(
+                    keys_of(es)
+                        .into_iter()
+                        .filter(|k| !k.starts_with(HISTORY_FROM)),
+                );
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            // (层数, 值, 排序键)：第一张有记录的（ID 序在前）与最新的。
+            let mut first: Option<(usize, Value)> = None;
+            let mut best: Option<(usize, Value, WriteOrder)> = None;
+            for (id, depth) in &layers {
+                if best.as_ref().is_some_and(|b| b.0 < *depth) {
+                    break;
+                }
+                let Some(es) = edits_of(id) else { continue };
+                let Some((value, order)) = register_winner(es, &key).unwrap() else {
+                    continue;
+                };
+                if first.is_none() {
+                    first = Some((*depth, value.clone()));
+                }
+                if best.as_ref().is_none_or(|b| order.later_than(&b.2)) {
+                    best = Some((*depth, value, order));
+                }
+            }
+            if let Some((_, value, _)) = best {
+                retied |= first.is_some_and(|f| f.1 != value);
+                out.insert(key, value);
+            }
+        }
+        (out, retied)
     }
 
     #[test]
@@ -1542,6 +2010,67 @@ mod tests {
         assert_eq!(v["fs"][0]["name"], "Expression");
     }
 
+    /// 排序字段与浏览副字段：没设时排序字段 = 第一个字段、副字段 None；显式设的排序字段删了回到第一个字段；
+    /// 副字段按字段顺序、去掉排序字段与已删 / 不存在的字段、最多 2 个；空列表原样（不显示副字段）。
+    #[test]
+    fn sort_field_and_browse_fields_materialize_with_fallbacks() {
+        let edit = |seq: i64, key: &str, v: Value| {
+            json!({
+                "p": "p", "k": "notetype", "e": "NT", "f": key, "w": "dev", "s": seq,
+                "v": v, "hlc": format!("{}:0:dev", 1_700_000_000_000i64 + seq),
+            })
+            .to_string()
+        };
+        let defs = [
+            edit(1, "fieldDef/a", json!({"name": "A", "ord": 0})),
+            edit(2, "fieldDef/b", json!({"name": "B", "ord": 1})),
+            edit(3, "fieldDef/c", json!({"name": "C", "ord": 2})),
+            edit(4, "fieldDef/d", json!({"name": "D", "ord": 3})),
+        ];
+        let payload = json!({"ankiNum": 1, "ntKind": "standard"});
+        let view = |extra: &[String]| -> Value {
+            let all: Vec<String> = defs.iter().chain(extra).cloned().collect();
+            let stored: Vec<StoredEdit<'_>> =
+                all.iter().map(|j| (j.as_str(), None, None)).collect();
+            note_type_view_of(&payload, &stored, &Value::Null).unwrap()
+        };
+        let v = view(&[]);
+        assert_eq!(v["sf"], Value::Null);
+        assert_eq!(v["se"], "a");
+        assert_eq!(v["bf"], Value::Null);
+
+        let v = view(&[
+            edit(5, "sortField", json!("c")),
+            edit(6, "browseFields", json!(["d", "c", "zzz", "a", "b"])),
+        ]);
+        assert_eq!(v["sf"], "c");
+        assert_eq!(v["se"], "c");
+        assert_eq!(v["bf"], json!(["a", "b"]));
+
+        let v = view(&[edit(5, "browseFields", json!([]))]);
+        assert_eq!(v["bf"], json!([]));
+
+        // 选过的字段一个都不剩（选的正是后来的排序字段 / 都已删 / 不存在）：回到自动，不变成「不显示副字段」。
+        let v = view(&[
+            edit(5, "browseFields", json!(["c"])),
+            edit(6, "sortField", json!("c")),
+        ]);
+        assert_eq!(v["bf"], Value::Null);
+        let v = view(&[edit(5, "browseFields", json!(["zzz"]))]);
+        assert_eq!(v["bf"], Value::Null);
+
+        let v = view(&[
+            edit(5, "sortField", json!("c")),
+            edit(
+                6,
+                "fieldDef/c",
+                json!({"name": "C", "ord": 2, "deleted": true}),
+            ),
+        ]);
+        assert_eq!(v["sf"], "c");
+        assert_eq!(v["se"], "a");
+    }
+
     #[test]
     fn canonical_eq_distinguishes_int_float_and_signed_zero() {
         let v = |s: &str| serde_json::from_str::<Value>(s).unwrap();
@@ -1549,5 +2078,101 @@ mod tests {
         assert!(!same_value(&v("-0.0"), &v("0.0")));
         assert!(same_value(&v(r#"{"a":1,"b":2}"#), &v(r#"{"b":2,"a":1}"#)));
         assert!(same_value(&v("0.1"), &v("0.10")));
+    }
+
+    /// [edit_of_object] 与 [parse_edit] 解同一行写成的文本逐字段相同（BUG-5572：`read note_views` 不再把行写成文本
+    /// 再解析）：好行的每个字段与物化结果一致；缺键、类型不对、ID 与 dot 不符两边都报坏数据；`id` 不是字符串两边都不核对。
+    #[test]
+    fn object_edits_are_the_parsed_lines() {
+        let ns = uuid_bytes(SRS_NAMESPACE);
+        let base = || {
+            json!({
+                "p": "p", "k": "note", "e": "N1", "f": "field/a", "w": "dev", "s": 3,
+                "v": "表", "hlc": "1700000000003:2:dev",
+            })
+        };
+        let with = |k: &str, v: Value| {
+            let mut o = base();
+            o[k] = v;
+            o
+        };
+        let without = |k: &str| {
+            let mut o = base();
+            o.as_object_mut().unwrap().remove(k);
+            o
+        };
+        let good = [
+            base(),
+            with("id", json!(edit_id("dev", 3))),
+            with("id", json!(7)),
+            with("m", json!(true)),
+            with("m", json!("true")),
+            with("ctx", Value::Null),
+            with("v", Value::Null),
+            with("v", json!({"html": "<b>x</b>", "n": [1, 2.5]})),
+            without("v"),
+        ];
+        let bad = [
+            without("p"),
+            without("k"),
+            without("e"),
+            without("f"),
+            without("w"),
+            without("s"),
+            without("hlc"),
+            with("e", json!(1)),
+            with("s", json!("3")),
+            with("s", Value::Null),
+            with("hlc", Value::Null),
+            with("id", json!(edit_id("dev", 4))),
+        ];
+        for (st, o) in good.iter().flat_map(|o| [(None, o), (Some(42i64), o)]) {
+            let text = o.to_string();
+            let a = parse_edit(&text, st, None, &ns).unwrap_or_else(|e| panic!("{o}: {e}"));
+            let b = edit_of_object(o.as_object().unwrap().clone(), st, &ns)
+                .unwrap_or_else(|e| panic!("{o}: {e}"));
+            assert_eq!(
+                (&a.id, a.kind, &*a.entity, &*a.key, &*a.writer, a.seq),
+                (&b.id, b.kind, &*b.entity, &*b.key, &*b.writer, b.seq),
+                "{o}"
+            );
+            assert_eq!(
+                (
+                    a.physical,
+                    a.counter,
+                    &a.hlc_writer,
+                    a.server_time,
+                    a.machine
+                ),
+                (
+                    b.physical,
+                    b.counter,
+                    &b.hlc_writer,
+                    b.server_time,
+                    b.machine
+                ),
+                "{o}"
+            );
+            assert_eq!(a.value, b.value, "{o}");
+            assert_eq!(format!("{:?}", a.ctx), format!("{:?}", b.ctx), "{o}");
+            let payload = json!({"noteTypeId": "NT", "guid": "g1", "createdAt": 5});
+            assert_eq!(
+                note_entity(&[a], &payload).unwrap(),
+                note_entity_of_objects(&payload, vec![(o.as_object().unwrap().clone(), st)])
+                    .unwrap(),
+                "{o}"
+            );
+        }
+        for o in &bad {
+            let text = o.to_string();
+            assert!(
+                parse_edit(&text, None, None, &ns).is_err(),
+                "parse_edit 接受了 {o}"
+            );
+            assert!(
+                edit_of_object(o.as_object().unwrap().clone(), None, &ns).is_err(),
+                "edit_of_object 接受了 {o}"
+            );
+        }
     }
 }

@@ -198,6 +198,18 @@ Require-Text '.github/workflows/release-desktop.yml' $desktopWorkflow 'fushi-*-m
 Require-Text '.github/workflows/release-desktop.yml' $desktopWorkflow 'fushi-*-macos-arm64.dmg' 'desktop workflow must upload macOS (Apple Silicon) dmg assets for manual install'
 Require-Text '.github/workflows/release-desktop.yml' $desktopWorkflow 'fushi-*-ios.ipa' 'desktop workflow must upload iOS IPA assets'
 Require-Text '.github/workflows/release-desktop.yml' $desktopWorkflow 'Publish mirror update manifest (Apple assets)' 'Apple release assets must merge into the update manifest'
+# BUG-5515：Inno 安装包的签名必须走 ISCC 编译期 SignTool。只在编完后签 setup.exe 外壳时，
+# 运行时解到 %TEMP% 的 .tmp 安装程序与现生成的 unins000.exe 没有签名，开着智能应用控制的
+# Windows 11 报 4551 拒绝启动安装器。
+$innoScript = Read-RepoFile 'fushi/windows/installer/fushi.iss'
+Require-Text 'fushi/windows/installer/fushi.iss' $innoScript 'SignTool=fushisign' 'installer must be signed by ISCC SignTool so the extracted .tmp setup program is signed too (BUG-5515)'
+Require-Text 'fushi/windows/installer/fushi.iss' $innoScript 'SignedUninstaller=yes' 'generated unins000.exe must carry our signature (BUG-5515)'
+Require-Text '.github/workflows/release-desktop.yml' $desktopWorkflow '/DFushiSignTool' 'ISCC must be invoked with the SignTool define when signing credentials exist (BUG-5515)'
+Require-Text '.github/workflows/release-desktop.yml' $desktopWorkflow '/Sfushisign=' 'ISCC must receive the fushisign sign command (BUG-5515)'
+# ISCC 的 /S 签名命令里不能写字面引号：pwsh 7 把内嵌 " 转义成 \" 传给原生 exe，ISCC 不认反斜杠转义，
+# 脚本路径会多出前后两个 \。引号一律写成 Inno 的 $q。
+Forbid-Pattern '.github/workflows/release-desktop.yml' $desktopWorkflow '/Sfushisign=[^\r\n]*`"' 'ISCC /S sign-tool commands must quote with Inno $q; pwsh 7 escapes an embedded " as \" and ISCC keeps the backslashes (BUG-5515)'
+Forbid-Pattern '.github/workflows/release-desktop.yml' $desktopWorkflow "-notlike 'unins\*\.exe'" 'installed-payload verification must not exempt the uninstaller from the signature check (BUG-5515)'
 # Apple 签名链路：细粒度不变式由 fushi/test/tools/apple_signing_workflow_guard_test.dart
 # 守（每个 PR 都跑）。这里只锁发布策略层面的一条：手动 dispatch 那条门必须显式判事件。
 # develop 的 push debug 通道每次都传（2026-11-02 用户拍板，取代「发布序列 % 3 == 0 才传」），
@@ -238,8 +250,11 @@ foreach ($relativePath in $magpieBundleWorkflows.Keys) {
   Require-Text $relativePath $content 'Magpie-hibiki-slim-x64.zip.sha256' 'the bundled Magpie archive must ship with its sha256 sidecar; the installer refuses an unverified package (BUG-1292)'
 }
 
-# release-server.yml (headless server) is a separate product line: no push/debug
-# channel, no update manifest, no rolling tag. It shares the release sequence
+# release-server.yml (headless server) is a separate product line: no update
+# manifest; since 2026-11-24 it has the app's three channels (formal / beta / a
+# rolling `debug-rolling` debug release) and the app's version number, chosen by
+# tool/server_release_plan.py on a schedule (channel: auto), and pushes the Docker
+# image after the release. It shares the release sequence
 # source, and since 2026-09-14 it is a workflow_call reusable workflow that ONLY the
 # standalone release repo hajisensai/fushi-server invokes; releases land there.
 # The app stable-channel updater resolves THIS repo's releases/latest, so a server
@@ -249,8 +264,32 @@ foreach ($relativePath in $magpieBundleWorkflows.Keys) {
 #   2. the channel job refuses to run when github.repository is the app repo;
 #   3. every checkout pins repository: hajisensai/Fushi so the caller repo's
 #      own tree is never mistaken for the source.
+# 2026-11-27 暂停调试版发布：仓库变量 FUSHI_PAUSE_DEBUG_RELEASE = 'true' 时停 debug 通道的两个入口
+# （push 事件、2026-11-28 起加上 workflow_dispatch channel=debug）的构建与发布；dispatch 的 beta / formal
+# 与 release 事件一律不看它。每一处引用都必须是同一个「变量 && debug 入口」整体表达式，裸 vars.FUSHI_PAUSE_DEBUG_RELEASE 会把手动
+# beta / formal 一并停掉。release.yml 只挡 build / publish-android（tests 系 job 是 develop 唯一的
+# app 全量单测门，必须照跑）；release-desktop.yml 每个 job 都挡（publish 带 always()，不会随 needs 跳过）。
+# Dart 侧同一不变式（逐 job 核对）：fushi/test/build/release_debug_pause_guard_test.dart。
+$debugPauseExpr = "!(vars.FUSHI_PAUSE_DEBUG_RELEASE == 'true' && (github.event_name == 'push' || github.event.inputs.channel == 'debug'))"
+$debugPauseExpected = @{
+  '.github/workflows/release.yml'         = 2
+  '.github/workflows/release-desktop.yml' = 7
+}
+foreach ($relativePath in $debugPauseExpected.Keys) {
+  $content = Read-RepoFile $relativePath
+  $varRefs = [regex]::Matches($content, 'vars\.FUSHI_PAUSE_DEBUG_RELEASE').Count
+  $exprRefs = [regex]::Matches($content, [regex]::Escape($debugPauseExpr)).Count
+  if ($varRefs -ne $exprRefs) {
+    $failures.Add("${relativePath}: every vars.FUSHI_PAUSE_DEBUG_RELEASE reference must be the debug-only pause expression ($debugPauseExpr); a bare reference would also stop manual beta / formal releases")
+  }
+  if ($exprRefs -ne $debugPauseExpected[$relativePath]) {
+    $failures.Add("${relativePath}: expected the debug pause expression on $($debugPauseExpected[$relativePath]) job-level if: lines, found $exprRefs")
+  }
+}
+
 $serverWorkflow = '.github/workflows/release-server.yml'
 $serverContent = Read-RepoFile $serverWorkflow
+Require-Text $serverWorkflow $serverContent 'PAUSE_DEBUG_RELEASE: ${{ vars.FUSHI_PAUSE_DEBUG_RELEASE }}' 'automatic server debug releases must honor the same pause switch as the app workflows'
 Require-Text $serverWorkflow $serverContent 'concurrency:' 'server publisher must serialize same-tag runs'
 Require-Text $serverWorkflow $serverContent 'cancel-in-progress: false' 'a server publish must run to completion'
 Require-Text $serverWorkflow $serverContent 'fetch-depth: 0' 'release sequence uses full git history'
@@ -268,11 +307,17 @@ Forbid-Pattern $serverWorkflow $serverContent 'RELEASE_SEQUENCE=\$\(git rev-list
 Forbid-Pattern $serverWorkflow $serverContent 'GITHUB_RUN_NUMBER' 'workflow-local run_number is not a release sequence'
 Forbid-Pattern $serverWorkflow $serverContent 'github\.run_number' 'workflow-local run_number is not a release sequence'
 Forbid-Pattern $serverWorkflow $serverContent 'make_latest:\s*true' 'make_latest must be the channel output, never a literal'
-Forbid-Pattern $serverWorkflow $serverContent '(?m)^\s+push:' 'server releases are manual only; no push trigger'
+Forbid-Pattern $serverWorkflow $serverContent '(?m)^\s+push:' 'server releases come from hajisensai/fushi-server (schedule / dispatch there); no push trigger here'
+Require-Text $serverWorkflow $serverContent 'run: python3 tool/server_release_plan.py' 'automatic server releases are planned by tool/server_release_plan.py (single source of the polling rules)'
+Require-Text $serverWorkflow $serverContent 'VERSION=$(grep ''^version:'' fushi/pubspec.yaml' 'server releases carry the app version (fushi/pubspec.yaml)'
+# The image is pushed only after its GitHub Release exists, so every GHCR tag maps to a release.
+if ($serverContent -notmatch '(?ms)^  docker:\s*\n.*?needs:\s*\n\s+- channel\s*\n\s+- publish\s*\n') {
+  $failures.Add("${serverWorkflow}: the docker job must need [channel, publish] (push the image only after the release is published)")
+}
 Forbid-Pattern $serverWorkflow $serverContent '(?m)^\s+workflow_dispatch:' 'no dispatch entry in the app repo: a server release here would become the app updater''s releases/latest; dispatch from hajisensai/fushi-server'
 # Every checkout must pin the source repo; a bare `actions/checkout` in a reusable
 # workflow checks out the CALLER (fushi-server), which has no source at all.
-$serverCheckouts = [regex]::Matches($serverContent, '(?m)^\s+- uses: actions/checkout@v\d+\s*\n(?:\s+with:\s*\n(?:\s+[a-z_-]+:.*\n)*)?')
+$serverCheckouts = [regex]::Matches($serverContent, '(?m)^\s+- uses: actions/checkout@[0-9a-f]{40}[^\n]*\n(?:\s+with:\s*\n(?:\s+[a-z_-]+:.*\n)*)?')
 if ($serverCheckouts.Count -eq 0) {
   $failures.Add("${serverWorkflow}: no actions/checkout step found")
 }

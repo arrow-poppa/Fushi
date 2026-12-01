@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:fushi/src/media/privacy/media_visibility.dart';
 import 'package:fushi/src/media/media_item.dart';
 import 'package:fushi/src/media/media_source.dart';
 import 'package:fushi/src/media/sources/reader_fushi_source.dart';
@@ -23,6 +24,8 @@ import 'package:fushi/src/pages/implementations/stat_period_detail_sheet.dart';
 import 'package:fushi/src/pages/implementations/stat_session_list.dart';
 import 'package:fushi/src/pages/implementations/stat_shared.dart';
 import 'package:fushi_engine/srs/srs_storage.dart';
+import 'package:fushi_srs/fushi_srs.dart' show SrsStoreOpenBlocked;
+import 'package:fushi_engine/stats/stat_derive.dart' show StatDayTotal;
 import 'package:fushi_engine/stats/stat_facts.dart';
 import 'package:fushi/src/pages/implementations/stat_range_bar.dart';
 import 'package:fushi/src/pages/implementations/srs_statistics_page.dart';
@@ -155,6 +158,7 @@ class _StatisticsCenterPageState extends BasePageState<StatisticsCenterPage> {
             ],
           );
           return FushiPageScaffold(
+            masthead: true,
             title: t.stat_center_title,
             headerTitle: tabBar,
             body: body,
@@ -162,6 +166,22 @@ class _StatisticsCenterPageState extends BasePageState<StatisticsCenterPage> {
         },
       ),
     );
+  }
+}
+
+/// 总览并进复习时长用的 SRS 存储（[acquire] 即 `srsStorageProvider.future`）。复习库处在代际状态（待升级 / 别的
+/// 进程在升级 / 上次升级失败 / 旧主库待搬：[SrsStoreOpenBlocked] / [SrsLegacyMainDatabasePending]）时打不开，这是
+/// 要用户到复习页处理的状态、不是加载失败：返回 null，总览照常出阅读 / 观看 / 游戏，只是不并复习时长（BUG-5454：
+/// 以前整页「加载出错」，重试也一样）。别的错误照抛。
+Future<SrsStorage?> statsOverviewSrsStorage(
+  Future<SrsStorage?> Function() acquire,
+) async {
+  try {
+    return await acquire();
+  } on SrsStoreOpenBlocked {
+    return null;
+  } on SrsLegacyMainDatabasePending {
+    return null;
   }
 }
 
@@ -181,7 +201,12 @@ class _StatsOverviewTab extends ConsumerStatefulWidget {
   ConsumerState<_StatsOverviewTab> createState() => _StatsOverviewTabState();
 }
 
-class _StatsOverviewTabState extends ConsumerState<_StatsOverviewTab> {
+class _StatsOverviewTabState extends ConsumerState<_StatsOverviewTab>
+    with MediaVisibilityDependent<_StatsOverviewTab> {
+  /// 解锁 / 重新上锁 / 上锁标记变了：重读（上锁作品不进统计，[MediaVisibility]）。
+  @override
+  void onMediaVisibilityChanged() => unawaited(_load());
+
   bool _loading = true;
   String? _error;
 
@@ -190,6 +215,9 @@ class _StatsOverviewTabState extends ConsumerState<_StatsOverviewTab> {
 
   /// 跨域会话流（`StatFacts.sessions`：书 / 视频 / 游戏混排，按结束时刻倒序）。
   List<StudySession> _sessions = <StudySession>[];
+
+  /// 阅读域按日合计（所选范围卡的阅读速度）。
+  List<StatDayTotal> _bookDayTotals = const <StatDayTotal>[];
 
   Map<String, String> _epubUidByBookKey = <String, String>{};
   Map<String, int> _primaryCollectionByEntry = <String, int>{};
@@ -258,16 +286,24 @@ class _StatsOverviewTabState extends ConsumerState<_StatsOverviewTab> {
       final FushiDatabase db = appModel.database;
       // 复习（SRS）时长读时并进总览（BUG-3771），复习模块关着时不出现。
       final SrsStorage? srs = ref.read(srsModuleEnabledProvider)
-          ? await ref.read(srsStorageProvider.future)
+          ? await statsOverviewSrsStorage(
+              () => ref.read(srsStorageProvider.future),
+            )
           : null;
-      final StatFacts facts = await loadStatFacts(
-        db,
-        activityLimit: 0,
-        includeCounters: true,
-        reviewsFrom: srs?.db,
+      // 上锁作品（本次会话未解锁）的行不进任何数字与列表（唯一过滤入口）。
+      final StatFacts facts = mediaVisibility.visibleStatFacts(
+        await loadStatFacts(
+          db,
+          activityLimit: 0,
+          includeCounters: true,
+          reviewsFrom: srs?.core,
+        ),
       );
+      // 按日合计 / 阅读域按日合计 / 会话流都是加载时在后台 isolate 里由 Rust 一并
+      // 派生好的（BUG-4960），这里只换引用，不在 UI isolate 上遍历全域日面。
       _daily = facts.daily;
-      _byDay = sumStatDaysByKey(_daily);
+      _byDay = statDaysByKeyOf(facts.dayTotals);
+      _bookDayTotals = facts.bookDayTotals;
       _sessions = facts.sessions;
       final StatCounterFacts counters = facts.counters;
       _lookupEvents = counters.lookupEvents().toList();
@@ -393,10 +429,11 @@ class _StatsOverviewTabState extends ConsumerState<_StatsOverviewTab> {
           range,
           _byDay,
           extraLines: <StatSummaryLine>[
-            // 阅读速度只按阅读域算（[statBookCphOf]）：卡上的时长 / 字数是跨域
+            // 阅读速度只按阅读域算（[statBookCphOfTotals]）：卡上的时长 / 字数是跨域
             // 总和，视频只计时不计字、游戏 hook 只计字不计时，混算的「字/时」
             // 谁也解释不了。
-            if (statBookCphOf(_daily, range.contains) case final String cph)
+            if (statBookCphOfTotals(_bookDayTotals, range.contains)
+                case final String cph)
               StatSummaryLine(label: t.stat_reading_speed, value: cph),
             ...buildStatRangeCounterLines(
               range,

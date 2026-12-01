@@ -7,38 +7,23 @@ use std::path::PathBuf;
 
 fn model(small: bool) -> Model {
     let (filename, expected) = if small {
-        ("sm56-package.zip", SMALL_MODEL_PACKAGE_SHA256)
+        ("sm113_weights.int8.bin", SMALL_MODEL_INT8_SHA256)
     } else {
         ("RWKV_trained_on_5000_10000.bin", MODEL_SHA256)
     };
-    let variable = if small {
-        "FUSHI_RWKV_SMALL_PACKAGE"
+    let default_dir = || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("model");
+    let path = if small {
+        std::env::var_os("FUSHI_RWKV_SMALL_DIR")
+            .map_or_else(default_dir, PathBuf::from)
+            .join(filename)
     } else {
-        "FUSHI_RWKV_MODEL"
+        std::env::var_os("FUSHI_RWKV_MODEL")
+            .map_or_else(|| default_dir().join(filename), PathBuf::from)
     };
-    let path = std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("model")
-                .join(filename)
-        });
     let bytes = std::fs::read(&path)
         .unwrap_or_else(|error| panic!("missing model {}: {error}", path.display()));
     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected);
-    if small {
-        use std::io::Read;
-        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
-        let mut weights = Vec::new();
-        archive
-            .by_name("sm56/weights.int8.bin")
-            .unwrap()
-            .read_to_end(&mut weights)
-            .unwrap();
-        Model::from_bytes(&weights).unwrap()
-    } else {
-        Model::from_bytes(&bytes).unwrap()
-    }
+    Model::from_bytes(&bytes).unwrap()
 }
 
 fn row(card: i64, day: i64, query: bool) -> ReviewInput {
@@ -78,16 +63,7 @@ fn round_trip(small: bool) {
     let model = model(small);
     let directory = Directory::new(if small { "small" } else { "large" });
     let path = directory.0.join("模型状态.bin");
-    let precisions: &[StatePrecision] = if small {
-        &[
-            StatePrecision::F32,
-            StatePrecision::Int8,
-            StatePrecision::Int4,
-        ]
-    } else {
-        &[StatePrecision::F32, StatePrecision::Int8]
-    };
-    for &precision in precisions {
+    for precision in [StatePrecision::F32, StatePrecision::Int8] {
         let mut original = RwkvRuntime::new(&model, precision, 1).unwrap();
         let reviews: Vec<_> = (0..2)
             .flat_map(|day| (1..=4).map(move |card| row(card, day, false)))
@@ -262,6 +238,57 @@ fn streaming_io_errors_before_commit_preserve_both_models() {
     }
 }
 
+/// Snapshots taken before the platform-independent arithmetic (magic
+/// version 1, same layout otherwise) hold states from the old per-platform
+/// kernels: they are refused so the host replays the log (`sched` logs
+/// "RWKV snapshot ignored" and rebuilds).
+#[test]
+fn version_1_snapshots_are_refused() {
+    for small in [true, false] {
+        let model = model(small);
+        let mut runtime = RwkvRuntime::new(&model, StatePrecision::Int8, 1).unwrap();
+        let reviews: Vec<_> = (1..=4).map(|card| row(card, 0, false)).collect();
+        runtime.replay(&reviews, false).unwrap();
+        let mut bytes = runtime.snapshot().unwrap();
+        let (current, old): (&[u8], &[u8]) = if small {
+            (crate::rwkv::small::SNAPSHOT_MAGIC, b"FRWKVSMALL1\0")
+        } else {
+            (crate::rwkv::SNAPSHOT_MAGIC, b"FRWKVSNAP1\0")
+        };
+        assert_eq!(&bytes[..current.len()], current);
+        let mut fresh = RwkvRuntime::new(&model, StatePrecision::Int8, 1).unwrap();
+        fresh.restore(&bytes).unwrap();
+        bytes[..old.len()].copy_from_slice(old);
+        let error = fresh.restore(&bytes).unwrap_err().to_string();
+        assert!(error.contains("version-1"), "{error}");
+    }
+}
+
+/// BUG-5594：int4 已删。int4 时代的快照（精度字节 4）读进 int8 runtime 被拒、状态不变，
+/// 排程内核据此全量重放（`sched/tests.rs` 的 production 测试）。
+#[test]
+fn int4_snapshots_are_refused() {
+    for small in [true, false] {
+        let model = model(small);
+        let mut runtime = RwkvRuntime::new(&model, StatePrecision::Int8, 1).unwrap();
+        let reviews: Vec<_> = (1..=4).map(|card| row(card, 0, false)).collect();
+        runtime.replay(&reviews, false).unwrap();
+        let mut bytes = runtime.snapshot().unwrap();
+        let at = if small {
+            crate::rwkv::small::SNAPSHOT_MAGIC.len()
+        } else {
+            crate::rwkv::SNAPSHOT_MAGIC.len()
+        };
+        assert_eq!(bytes[at], 8);
+        bytes[at] = 4;
+        let mut fresh = RwkvRuntime::new(&model, StatePrecision::Int8, 1).unwrap();
+        let before = fresh.snapshot().unwrap();
+        let error = fresh.restore(&bytes).unwrap_err().to_string();
+        assert!(error.contains("precision"), "{error}");
+        assert_eq!(fresh.snapshot().unwrap(), before);
+    }
+}
+
 #[test]
 fn small_snapshot_files_are_lossless_and_atomic() {
     round_trip(true);
@@ -275,7 +302,7 @@ fn large_snapshot_files_are_lossless_and_atomic() {
 #[test]
 fn file_c_abi_accepts_unicode_and_rejects_invalid_arguments() {
     let model = model(true);
-    let mut runtime = FrwkvRuntime(RwkvRuntime::new(&model, StatePrecision::Int4, 1).unwrap());
+    let mut runtime = FrwkvRuntime(RwkvRuntime::new(&model, StatePrecision::Int8, 1).unwrap());
     runtime.0.replay(&[row(1, 0, false)], false).unwrap();
     let expected = runtime.0.snapshot().unwrap();
     let directory = Directory::new("ffi");

@@ -464,7 +464,7 @@ extension _VideoClipExport on _VideoFushiPageState {
           detail: '$e',
         );
       }
-      if (!source.existsSync() || source.lengthSync() == 0) {
+      if (!await source.exists() || await source.length() == 0) {
         return const VideoClipExportResult.failure(
           VideoClipExportFailure.remoteSourceFailed,
         );
@@ -530,7 +530,8 @@ extension _VideoClipExport on _VideoFushiPageState {
       if (picked == null) return null;
       return _ensureMp4Extension(picked);
     }
-    final Directory docs = await getApplicationDocumentsDirectory();
+    // Android 落外部 app 专属目录（USB / 电脑可直接拿走），iOS 落「文件」App 可见的 Documents。
+    final Directory docs = await AppPaths.userExportsBaseDirectory();
     final Directory dir = Directory(p.join(docs.path, 'video_clips'));
     return p.join(dir.path, defaultName);
   }
@@ -591,8 +592,20 @@ extension _VideoClipExport on _VideoFushiPageState {
   ///
   /// 去向由 [VideoScreenshotDestination] 决定：弹对话框（历史行为）/ 进剪贴板 /
   /// 静默写进指定目录。复用 [VideoPlayerController.screenshot]（制卡同源，JPEG）。
+  ///
+  /// 网页档同样走这里：非 DRM 站点的帧由页面 canvas 截（与暂停 OCR 同一条链路）；截不到
+  /// （[VideoPlayerController.canCaptureFrame] 为假：Netflix DRM，或页面里还没有视频）给 OSD
+  /// 说明，不静默吞掉按键（BUG-5417）。
   Future<void> _saveScreenshot({bool withSubtitles = false}) async {
     final VideoPlayerController? controller = _controller;
+    // 网页档截不到帧（「画质优先」档 / 加密站 / 画面还没出来）：说清楚为什么、给出能截的那一档，
+    // 不报一条「截图失败」，也不静默吞键（BUG-5417）。libmpv 恒可截。
+    if (controller != null && !controller.canCaptureFrame) {
+      _showOsd(
+        _webFrameCaptureUnavailableMessage(t.video_screenshot_web_unsupported),
+      );
+      return;
+    }
     final Uint8List? raw = await controller?.screenshot();
     if (raw == null) {
       _showScreenshotFailure('no frame available');
@@ -729,14 +742,19 @@ extension _VideoClipExport on _VideoFushiPageState {
     required String directory,
     required String screenshotName,
   }) async {
+    String? claimedPath;
     try {
       final Directory dir = Directory(directory);
       if (!await dir.exists()) await dir.create(recursive: true);
-      final String finalPath = uniqueVideoScreenshotPath(
+      // 截图目录可以是用户选的网络盘：重名判定异步、且原子占名（独占新建），连按截图
+      // 两次交错 await 也不会拿到同一个名字互相覆盖。
+      final String finalPath = await uniqueVideoScreenshotPath(
         p.join(directory, screenshotName),
-        exists: (String path) => File(path).existsSync(),
+        claim: claimVideoScreenshotFile,
       );
+      claimedPath = finalPath;
       await File(finalPath).writeAsBytes(bytes);
+      claimedPath = null;
       if (!mounted) return;
       _showOsd(
         t.video_screenshot_saved_to(path: finalPath),
@@ -746,6 +764,13 @@ extension _VideoClipExport on _VideoFushiPageState {
       debugPrint(
         '[VideoFushiPage] screenshot directory write failed: $e\n$stack',
       );
+      // 占下了名字却没写成：删掉那个空壳，别在用户目录里留 0 字节截图。
+      final String? orphan = claimedPath;
+      if (orphan != null) {
+        try {
+          await File(orphan).delete();
+        } catch (_) {}
+      }
       if (mounted) _showScreenshotFailure(e);
     }
   }
@@ -763,9 +788,10 @@ extension _VideoClipExport on _VideoFushiPageState {
         Platform.isWindows || Platform.isMacOS || Platform.isLinux;
     try {
       final Directory tmpDir = await getTemporaryDirectory();
-      final String uniqueName = uniqueVideoScreenshotBaseName(
+      final String uniqueName = await uniqueVideoScreenshotBaseName(
         screenshotName,
-        exists: (String name) => File(p.join(tmpDir.path, name)).existsSync(),
+        claim: (String name) =>
+            claimVideoScreenshotFile(p.join(tmpDir.path, name)),
       );
       tmp = File(p.join(tmpDir.path, uniqueName));
       await tmp.writeAsBytes(bytes);
@@ -777,7 +803,7 @@ extension _VideoClipExport on _VideoFushiPageState {
           allowedExtensions: <String>[extension],
         );
         if (savePath != null) {
-          final String finalPath = _uniqueScreenshotSavePath(
+          final String finalPath = await _uniqueScreenshotSavePath(
             savePath,
             extension: extension,
           );
@@ -815,17 +841,20 @@ extension _VideoClipExport on _VideoFushiPageState {
     }
   }
 
+  /// 截图文件名的来源：本地片源取文件路径（取文件名主干）；网页档的「路径」是观看页 URL
+  /// （`watch?v=…` 当文件名没有意义），取视频标题（BUG-5417）。
   String _screenshotSourcePathOrTitle() {
+    final String rawTitle = (_title ?? widget.remoteInfo?.title ?? '').trim();
+    final String? title = rawTitle.isEmpty ? null : rawTitle;
+    if (title != null && (_controller?.isWebBackend ?? false)) return title;
     final String? currentVideoPath = _currentVideoPath;
     if (currentVideoPath != null && currentVideoPath.trim().isNotEmpty) {
       return currentVideoPath;
     }
-    final String? title = _title ?? widget.remoteInfo?.title;
-    if (title != null && title.trim().isNotEmpty) return title;
-    return 'video';
+    return title ?? 'video';
   }
 
-  String _uniqueScreenshotSavePath(
+  Future<String> _uniqueScreenshotSavePath(
     String savePath, {
     String extension = 'jpg',
   }) {
@@ -834,7 +863,7 @@ extension _VideoClipExport on _VideoFushiPageState {
         : savePath;
     return uniqueVideoScreenshotPath(
       desiredPath,
-      exists: (String path) => File(path).existsSync(),
+      claim: claimVideoScreenshotFile,
     );
   }
 

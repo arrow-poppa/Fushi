@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi_engine/tts/tts_text_split.dart';
 import 'package:fushi_engine/tts/tts_types.dart';
 
 import 'package:fushi/src/lookup/gal_line_tts.dart';
@@ -238,6 +239,28 @@ void main() {
     );
   });
 
+  // BUG-5550（反馈 T3n0B8tO7F）：loopback 兜底切片不是「有配音」的证据。旧裁决把除
+  // line_has_no_voice 以外的 fallback 一律判 voiced，「仅无原声」在 loopback 会话里
+  // 一句都不读。
+  test('loopback 兜底切片：检测中等、无人声 / 判不出读、有人声跳过', () {
+    GalLineVoiceEvidence of(String? reason) => galLineVoiceEvidenceOf(
+      _line(
+        'a',
+        'x',
+        status: TexthookerLineAudioStatus.fallback,
+        fallbackReason: reason,
+      ),
+    );
+    expect(of(kGalLoopbackVoiceCheckingReason), GalLineVoiceEvidence.pending);
+    expect(
+      of(kGalLoopbackVoiceUnverifiedReason),
+      GalLineVoiceEvidence.unvoiced,
+    );
+    expect(of(kGalLineNoVoiceReason), GalLineVoiceEvidence.unvoiced);
+    expect(of(kGalLoopbackVoiceDetectedReason), GalLineVoiceEvidence.voiced);
+    expect(of('manual_recapture'), GalLineVoiceEvidence.voiced);
+  });
+
   test('设置 JSON 往返，坏规则丢弃', () {
     final GalLineTtsSettings settings = _auto.copyWith(
       presetId: 'p1',
@@ -271,12 +294,15 @@ void main() {
   });
 
   test('按引擎上限切句', () {
-    expect(splitGalLineTtsText('あいう。えお。', maxLength: 4), <String>[
+    expect(splitTtsTextForInputLimit('あいう。えお。', maxLength: 4), <String>[
       'あいう。',
       'えお。',
     ]);
-    expect(splitGalLineTtsText('あいうえおか', maxLength: 4), <String>['あいうえ', 'おか']);
-    expect(splitGalLineTtsText('短い', maxLength: 140), <String>['短い']);
+    expect(splitTtsTextForInputLimit('あいうえおか', maxLength: 4), <String>[
+      'あいうえ',
+      'おか',
+    ]);
+    expect(splitTtsTextForInputLimit('短い', maxLength: 140), <String>['短い']);
   });
 
   group('GalLineTtsPlayer', () {

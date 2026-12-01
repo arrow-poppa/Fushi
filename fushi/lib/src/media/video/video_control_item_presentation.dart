@@ -86,6 +86,11 @@ IconData videoControlItemIcon(
       return FushiIcons.fastRewind;
     case VideoControlItem.seekForward:
       return FushiIcons.fastForward;
+    // 长步进：双箭头（同有声书音画同步的粗调步进），与短步进的快退 / 快进字形区分。
+    case VideoControlItem.longSeekBackward:
+      return FushiIcons.doubleChevronLeft;
+    case VideoControlItem.longSeekForward:
+      return FushiIcons.doubleChevronRight;
     case VideoControlItem.frameBackward:
       return FushiIcons.stepBackward;
     case VideoControlItem.frameForward:
@@ -119,10 +124,16 @@ IconData videoControlItemIcon(
       return FushiIcons.lastPage;
     case VideoControlItem.chapterList:
       return FushiIcons.numberedList;
+    case VideoControlItem.liveChat:
+      return FushiIcons.forum;
     case VideoControlItem.danmaku:
       return FushiIcons.danmaku;
     case VideoControlItem.ocrFrame:
       return FushiIcons.ocr;
+    case VideoControlItem.statistics:
+      return FushiIcons.statistics;
+    case VideoControlItem.studyTimer:
+      return FushiIcons.timer;
     case VideoControlItem.volume:
       return FushiIcons.volumeUp;
     case VideoControlItem.title:
@@ -169,10 +180,16 @@ String videoControlItemLabel(
       return MaterialLocalizations.of(context).backButtonTooltip;
     case VideoControlItem.immersiveLock:
       return t.video_menu_lock;
+    // 编辑器里不读播放配置，短 / 长步进都用动作名；播放器上的 tooltip 带当前秒数
+    // （页面侧 `_videoControlItemTooltip` 覆盖）。
     case VideoControlItem.seekBackward:
-      return t.video_control_seek_backward;
+      return t.shortcut_action_video_seek_backward;
     case VideoControlItem.seekForward:
-      return t.video_control_seek_forward;
+      return t.shortcut_action_video_seek_forward;
+    case VideoControlItem.longSeekBackward:
+      return t.shortcut_action_video_long_seek_backward;
+    case VideoControlItem.longSeekForward:
+      return t.shortcut_action_video_long_seek_forward;
     case VideoControlItem.frameBackward:
       return t.shortcut_action_video_previous_frame;
     case VideoControlItem.frameForward:
@@ -205,10 +222,16 @@ String videoControlItemLabel(
       return t.shortcut_action_video_next_chapter;
     case VideoControlItem.chapterList:
       return t.video_chapters;
+    case VideoControlItem.liveChat:
+      return t.video_live_chat_title;
     case VideoControlItem.danmaku:
       return t.video_control_danmaku;
     case VideoControlItem.ocrFrame:
       return t.video_control_ocr_frame;
+    case VideoControlItem.statistics:
+      return t.video_stats_title;
+    case VideoControlItem.studyTimer:
+      return t.video_control_study_timer;
     case VideoControlItem.volume:
       return t.video_control_volume;
     case VideoControlItem.title:

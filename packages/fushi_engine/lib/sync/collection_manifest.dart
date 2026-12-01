@@ -73,10 +73,12 @@ class CollectionManifest implements CanonicalJsonManifest {
       lastWrittenAt: (lastWrittenAt is int && lastWrittenAt >= 0)
           ? lastWrittenAt
           : 0,
-      collections: <CollectionManifestEntry>[
-        for (final Object? c in rawCollections)
-          CollectionManifestEntry.fromJson(c),
-      ],
+      collections: List<CollectionManifestEntry>.unmodifiable(
+        <CollectionManifestEntry>[
+          for (final Object? c in rawCollections)
+            CollectionManifestEntry.fromJson(c),
+        ],
+      ),
     );
   }
 
@@ -220,21 +222,25 @@ class CollectionManifestEntry {
       orderUpdatedAt: orderUpdatedAt is int ? orderUpdatedAt : 0,
       deletedAt: deletedAt is int ? deletedAt : null,
       deletedPublishedAt: deletedPublishedAt is int ? deletedPublishedAt : null,
-      members: <CollectionManifestMember>[
-        for (final Object? m in rawMembers)
-          CollectionManifestMember.fromJson(m),
-      ],
-      memberTombstones: <CollectionMemberTombstone>[
-        for (final Object? t in rawTombstones)
-          CollectionMemberTombstone.fromJson(t),
-      ],
+      members: List<CollectionManifestMember>.unmodifiable(
+        <CollectionManifestMember>[
+          for (final Object? m in rawMembers)
+            CollectionManifestMember.fromJson(m),
+        ],
+      ),
+      memberTombstones: List<CollectionMemberTombstone>.unmodifiable(
+        <CollectionMemberTombstone>[
+          for (final Object? t in rawTombstones)
+            CollectionMemberTombstone.fromJson(t),
+        ],
+      ),
       // tagNames 是 additive 字段（collection-tags §5.2）：旧清单缺它 / 非法 /
       // 元素非字符串一律降级空列表，绝不因缺字段拒绝解析——读老写新向后兼容。
       tagNames: json['tagNames'] is List
-          ? <String>[
+          ? List<String>.unmodifiable(<String>[
               for (final Object? t in (json['tagNames'] as List))
                 if (t is String && t.isNotEmpty) t,
-            ]
+            ])
           : const <String>[],
       // additive 字段：旧清单缺它即 false。
       episodeOrdered: json['episodeOrdered'] == true,
@@ -242,10 +248,10 @@ class CollectionManifestEntry {
       origin: _nonEmptyString(json['origin']),
       organizeKey: _nonEmptyString(json['organizeKey']),
       organizeAliases: json['organizeAliases'] is List
-          ? <String>[
+          ? List<String>.unmodifiable(<String>[
               for (final Object? a in (json['organizeAliases'] as List))
                 if (a is String && a.isNotEmpty) a,
-            ]
+            ])
           : const <String>[],
       organizeMerged: json['organizeMerged'] == true,
     );
@@ -324,6 +330,7 @@ class CollectionManifestMember {
     required this.mediaType,
     required this.entryKey,
     required this.sortIndex,
+    this.pinned = false,
   });
 
   /// 'epub' | 'srt' | 'video' | 'game'（同 MediaCollectionItems.mediaType 值域，
@@ -338,6 +345,11 @@ class CollectionManifestMember {
 
   /// 合集内序（整合集 LWW 覆盖的载荷）。
   final int sortIndex;
+
+  /// v159：成员是用户亲手放进来的（`media_collection_items.pinned_by_user`），AI
+  /// 整理不再移出。wire 可选字段 `pinned`，只在 true 时写出（false 与旧版缺字段
+  /// 字节相同）；跨端合并取或、单调只升不降，缺字段按 false。
+  final bool pinned;
 
   /// 类型化身份视图（委托 [MediaRef.tryParse]）；未知种类（对端未来值）→
   /// null，此时调用方继续用裸 [mediaType] / [entryKey] 透传。
@@ -360,6 +372,7 @@ class CollectionManifestMember {
       mediaType: mediaType,
       entryKey: entryKey,
       sortIndex: sortIndex is int ? sortIndex : 0,
+      pinned: json['pinned'] == true,
     );
   }
 
@@ -367,6 +380,7 @@ class CollectionManifestMember {
     'mediaType': mediaType,
     'entryKey': entryKey,
     'sortIndex': sortIndex,
+    if (pinned) 'pinned': true,
   };
 }
 

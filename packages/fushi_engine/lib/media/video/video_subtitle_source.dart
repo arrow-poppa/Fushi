@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:fushi_audio/fushi_audio_core.dart';
 import 'package:path/path.dart' as p;
@@ -7,7 +9,12 @@ import 'package:path/path.dart' as p;
 import 'package:fushi_engine/media/video/strm_file.dart'
     show lacksLocalMediaFile;
 import 'package:fushi_engine/media/video/ffmpeg_backend.dart';
+import 'package:fushi_engine/media/video/subtitle/plain_subtitle_overlap.dart';
 import 'package:fushi_engine/media/video/subtitle/subtitle_language_preference.dart';
+import 'package:fushi_engine/media/video/subtitle/subtitle_language_target.dart';
+import 'package:fushi_engine/media/video/video_sidecar.dart'
+    show isSidecarSubtitleSuffix, rankSidecarSubtitles;
+import 'package:fushi_engine/platform/media_disk_identity.dart';
 import 'package:fushi_engine/utils/misc/desktop_audio_clipper.dart';
 import 'package:fushi_core/fushi_core.dart';
 import 'package:meta/meta.dart';
@@ -62,9 +69,14 @@ class EmbeddedSubtitleTrackProbeResult {
     required this.status,
     required this.timeout,
     required this.sizeBytes,
+    this.audioLanguages = const <String>[],
   });
 
   final List<EmbeddedSubtitleTrack> tracks;
+
+  /// 同一次 `ffmpeg -i` 里各音轨声明的语言（按出现顺序，去掉没写 / `und`）。挑字幕
+  /// 时语言链全空的最后一条证据（[audioSubtitleLanguageTarget]），不另起进程。
+  final List<String> audioLanguages;
   final EmbeddedSubtitleTrackProbeStatus status;
   final Duration timeout;
   final int sizeBytes;
@@ -115,6 +127,34 @@ const Set<String> _handlerNameNoise = <String>{
   'core media audio',
   'core media video',
 };
+
+/// 匹配 `Stream #0:N(lang): Audio:` 行，取括号里的语言。
+final RegExp _audioStreamPattern = RegExp(
+  r'Stream #\d+:\d+(?:\[0x[0-9a-fA-F]+\])?\(([^)]+)\): Audio:',
+);
+
+/// **纯函数**：`ffmpeg -i` stderr 里各音轨声明的语言（按出现顺序；没写语言的轨、
+/// `und` 跳过）。
+List<String> parseAudioStreamLanguagesFromFfmpegLog(String ffmpegStderr) =>
+    <String>[
+      for (final String line in const LineSplitter().convert(ffmpegStderr))
+        if (_audioStreamPattern.firstMatch(line)?.group(1)?.trim()
+            case final String lang
+            when lang.isNotEmpty && lang.toLowerCase() != 'und')
+          lang,
+    ];
+
+/// 语言链全空时，从音轨语言推挑字幕的目标：第一条认得出语言的音轨。认不出 / 没有
+/// 音轨语言返回 null（不猜）。
+SubtitleLanguageTarget? audioSubtitleLanguageTarget(
+  List<String> audioLanguages,
+) {
+  for (final String lang in audioLanguages) {
+    final SubtitleLanguageTarget? target = SubtitleLanguageTarget.parse(lang);
+    if (target != null) return target;
+  }
+  return null;
+}
 
 /// **纯函数**：解析 `ffmpeg -i <video>` 的 stderr，提取所有内嵌字幕轨。
 ///
@@ -209,36 +249,8 @@ SubtitleFormat? subtitleFormatForPath(String path) {
 bool isImportedExternalSubtitlePath(String persisted) {
   if (persisted.isEmpty) return false;
   if (persisted.startsWith(SubtitleSource.embeddedPrefix)) return false;
+  if (SubtitleSource.isHostSidecarPersisted(persisted)) return false;
   return subtitleFormatForPath(persisted) != null;
-}
-
-/// **纯函数**：换集时是否应「原样沿用」上一集持久化的外挂字幕路径 [persisted]，
-/// 而非按新集名重新匹配同目录 sidecar。
-///
-/// 背景（BUG-165 / BUG-132）：BUG-132 给播放列表恢复加了「持久化值是显式导入字幕
-/// （[isImportedExternalSubtitlePath]）且文件在磁盘上就按路径直接加载」的捷径，救
-/// 「导入字幕住在 `<appDocs>/video_subtitles/`、不在剧集目录里、换集枚举不到」的丢
-/// 失。但该捷径只看扩展名，把**剧集自带、住在视频同目录**的 sidecar（如上一集
-/// `EP01.ja.srt`）也截下来跨集原样沿用 → 切到 `EP02` 仍显示 `EP01` 字幕（BUG-165）。
-///
-/// 区分依据是**目录归属**，不是扩展名：真正的导入/下载字幕住在独立目录
-/// （video_subtitles 等），与剧集目录无关；剧集自带 sidecar 与新集视频**同目录**。
-/// 规则：
-/// - [persisted] 非导入外挂字幕（内嵌 `embedded:` / 空 / 非字幕扩展名）→ false
-///   （捷径本就不该接管，交给原有同类匹配/枚举）。
-/// - [persisted] 的目录 == 新集视频 [episodeVideoPath] 的目录 → false：这是上一集
-///   的同目录 sidecar，换集应按新集 basename 重新匹配（走 [pickEpisodeSubtitleSource]）。
-/// - 否则（导入字幕，住别处）→ true：与剧集目录无关，跨集沿用同一文件。
-///
-/// 不碰文件系统（是否真在磁盘上由调用方另查），可单测。
-bool shouldReusePersistedSubtitleAcrossEpisode(
-  String persisted,
-  String episodeVideoPath,
-) {
-  if (!isImportedExternalSubtitlePath(persisted)) return false;
-  final String subtitleDir = p.canonicalize(p.dirname(persisted));
-  final String episodeDir = p.canonicalize(p.dirname(episodeVideoPath));
-  return subtitleDir != episodeDir;
 }
 
 /// 从一组拖入文件路径 [paths] 中挑出第一个受支持的字幕文件
@@ -305,6 +317,9 @@ String? subtitleExtensionForCodec(String codec) {
   return format == null ? null : subtitleExtensionForFormat(format);
 }
 
+///
+/// SRT / VTT 的部分重叠在这里收口（[clampPlainTextCueOverlaps]，拍板台 0jnNr_P5Rd：
+/// 重叠的纯文本句子在 overlay 槽位里上下交替跳）；ASS 原样保留。
 List<AudioCue> parseSubtitleContent(
   SubtitleFormat format, {
   required String content,
@@ -315,7 +330,9 @@ List<AudioCue> parseSubtitleContent(
   // for its cues is its own book_uid, so pass bookUid as the cue's bookKey.
   switch (format) {
     case SubtitleFormat.srt:
-      return SrtParser.parseString(content: content, bookKey: bookUid);
+      return clampPlainTextCueOverlaps(
+        SrtParser.parseString(content: content, bookKey: bookUid),
+      );
     case SubtitleFormat.ass:
       return AssParser.parseString(
         content: content,
@@ -323,7 +340,9 @@ List<AudioCue> parseSubtitleContent(
         includeDrawings: includeDrawings,
       );
     case SubtitleFormat.vtt:
-      return VttParser.parseString(content: content, bookKey: bookUid);
+      return clampPlainTextCueOverlaps(
+        VttParser.parseString(content: content, bookKey: bookUid),
+      );
   }
 }
 
@@ -357,27 +376,46 @@ Map<String, dynamic> buildParsedSubtitleResponse({
   };
 }
 
+/// 异步版 [parseSubtitleContent]，重叠收口语义相同。
+///
+/// 解析与解析后的整轨处理（SRT / VTT 的复制 + 排序 + 重叠收口，
+/// [clampPlainTextCueOverlaps]）是**同一个任务**：大内容（超过
+/// [SrtParser.shouldParseInIsolate] 的阈值）整个在后台 isolate 里做完才回来，调用方
+/// isolate（播放器页面 = UI isolate）只收结果。此前只把 parser 本体派到后台，回来后
+/// 在调用方 isolate 上复制整表、排序、再走一遍重叠收口——大字幕轨首帧 / 切轨时这段
+/// O(n log n) 的整轨处理又回到了 UI isolate（HBK-AUDIT-012）。
 Future<List<AudioCue>> parseSubtitleContentAsync(
   SubtitleFormat format, {
   required String content,
   required String bookUid,
   bool includeDrawings = false,
-}) {
-  // AudioCue is keyed by `bookKey` (name-PK rename); a video book's owner key
-  // for its cues is its own book_uid, so pass bookUid as the cue's bookKey.
-  switch (format) {
-    case SubtitleFormat.srt:
-      return SrtParser.parseStringAsync(content: content, bookKey: bookUid);
-    case SubtitleFormat.ass:
-      return AssParser.parseStringAsync(
-        content: content,
-        bookKey: bookUid,
-        includeDrawings: includeDrawings,
-      );
-    case SubtitleFormat.vtt:
-      return VttParser.parseStringAsync(content: content, bookKey: bookUid);
+}) async {
+  final List<AudioCue> Function() parse = _subtitleContentParseTask(
+    format,
+    content: content,
+    bookUid: bookUid,
+    includeDrawings: includeDrawings,
+  );
+  if (SrtParser.shouldParseInIsolate(content)) {
+    return Isolate.run(parse, debugName: 'parseSubtitleContent');
   }
+  return parse();
 }
+
+/// [parseSubtitleContentAsync] 的整轨任务：只捕获不可变入参（跨 isolate 发送），
+/// 放在非 async 函数里建闭包，免得把 async 帧的上下文一并带过去。
+List<AudioCue> Function() _subtitleContentParseTask(
+  SubtitleFormat format, {
+  required String content,
+  required String bookUid,
+  required bool includeDrawings,
+}) =>
+    () => parseSubtitleContent(
+      format,
+      content: content,
+      bookUid: bookUid,
+      includeDrawings: includeDrawings,
+    );
 
 /// 统一字幕源：内嵌轨或外挂文件二选一。
 ///
@@ -420,6 +458,15 @@ class SubtitleSource {
 
   /// 内嵌源约定前缀（持久化时拼 streamIndex）。
   static const String embeddedPrefix = 'embedded:';
+
+  /// 远端播放选中「互联 host 上某一条外挂字幕」的持久化编码前缀：
+  /// `hostsidecar:<host 上的文件名>`（反馈 -CaVsioFhG）。它不是本机文件路径——
+  /// 重进时按文件名向 host 重新下载（`GET .../subtitle?sidecar=`），不能当路径读。
+  static const String hostSidecarPrefix = 'hostsidecar:';
+
+  /// 持久化值 [persisted] 是否是 [hostSidecarPrefix] 编码。
+  static bool isHostSidecarPersisted(String? persisted) =>
+      persisted != null && persisted.startsWith(hostSidecarPrefix);
 
   /// 「用户显式关闭字幕」哨兵（持久化到 `VideoBooks.subtitleSource`）。
   ///
@@ -488,12 +535,17 @@ class DefaultEmbeddedSubtitleLoadResult {
     required this.cues,
     required this.embeddedProbe,
     this.source,
+    this.cueFailure,
   });
 
   final DefaultEmbeddedSubtitleLoadStatus status;
   final List<AudioCue> cues;
   final EmbeddedSubtitleTrackProbeResult embeddedProbe;
   final SubtitleSource? source;
+
+  /// [DefaultEmbeddedSubtitleLoadStatus.emptyCues] 时选中轨加载失败的真实原因
+  /// （抽取卡住 / 抽取失败 / 读不出 / 解析不出…），日志与提示按它分流（BUG-4838）。
+  final SubtitleCueLoadFailure? cueFailure;
 
   bool get shouldNotifyFailure {
     switch (status) {
@@ -521,14 +573,18 @@ class DefaultEmbeddedSubtitleLoadResult {
 /// contention has subsided / the cache is warm. Terminal statuses (no embedded
 /// track / no text track / missing file / already loaded) never benefit from a
 /// retry. Mirrors TODO-521's "re-read once the readiness signal arrives".
+///
+/// BUG-4838：`emptyCues`（枚举已成功、选中轨也已经过一次整轨抽取 / 解析）**不是**
+/// 瞬态：抽取按进度判活，慢盘上的抽取会一直跑到读完，失败只剩真失败（ffmpeg 卡住 /
+/// 坏轨 / 解析不出），再起一次只是把整个容器再读一遍、把一次失败放大成两次。
 bool isTransientDefaultEmbeddedSubtitleLoad(
   DefaultEmbeddedSubtitleLoadStatus status,
 ) {
   switch (status) {
     case DefaultEmbeddedSubtitleLoadStatus.enumerationTimeout:
     case DefaultEmbeddedSubtitleLoadStatus.enumerationFailed:
-    case DefaultEmbeddedSubtitleLoadStatus.emptyCues:
       return true;
+    case DefaultEmbeddedSubtitleLoadStatus.emptyCues:
     case DefaultEmbeddedSubtitleLoadStatus.loaded:
     case DefaultEmbeddedSubtitleLoadStatus.noEmbeddedTracks:
     case DefaultEmbeddedSubtitleLoadStatus.noTextTrack:
@@ -549,14 +605,20 @@ bool isTransientDefaultEmbeddedSubtitleLoad(
 /// Non-transient (terminal/loaded) results are returned immediately without a
 /// retry. Returns the final [DefaultEmbeddedSubtitleLoadResult]; the caller
 /// decides whether to apply cues / notify, also gated on [isStillCurrent].
+///
+/// [cancel] 交给默认加载（[loadDefaultTextEmbeddedSubtitleCues]）的整轨抽取：播放器
+/// 换片 / 销毁时完成（注入 [loadOnce] 的测试不经过它）。[onExtractionStarted] 同样原样
+/// 交给默认加载。
 Future<DefaultEmbeddedSubtitleLoadResult>
 loadDefaultTextEmbeddedSubtitleCuesWithReadinessRetry({
   required String videoPath,
   required String bookUid,
   required Future<void> Function() waitForReady,
   required bool Function() isStillCurrent,
-  String langCode = 'ja',
+  String langCode = '',
   List<String> preferredLanguages = const <String>[],
+  Future<void>? cancel,
+  void Function(SubtitleSource chosen)? onExtractionStarted,
   Future<DefaultEmbeddedSubtitleLoadResult> Function({
     required String videoPath,
     required String bookUid,
@@ -571,7 +633,21 @@ loadDefaultTextEmbeddedSubtitleCuesWithReadinessRetry({
     String langCode,
     List<String> preferredLanguages,
   })
-  load = loadOnce ?? loadDefaultTextEmbeddedSubtitleCues;
+  load =
+      loadOnce ??
+      ({
+        required String videoPath,
+        required String bookUid,
+        String langCode = '',
+        List<String> preferredLanguages = const <String>[],
+      }) => loadDefaultTextEmbeddedSubtitleCues(
+        videoPath: videoPath,
+        bookUid: bookUid,
+        langCode: langCode,
+        preferredLanguages: preferredLanguages,
+        cancel: cancel,
+        onExtractionStarted: onExtractionStarted,
+      );
 
   DefaultEmbeddedSubtitleLoadResult result = await load(
     videoPath: videoPath,
@@ -640,6 +716,9 @@ Future<EmbeddedSubtitleTrackProbeResult> probeEmbeddedSubtitleTracks(
     ], timeout);
     final List<EmbeddedSubtitleTrack> tracks =
         parseSubtitleStreamsFromFfmpegLog(result.output);
+    final List<String> audioLanguages = parseAudioStreamLanguagesFromFfmpegLog(
+      result.output,
+    );
     // 真正失败（超时 SIGKILL → returnCode:null）必须留痕，否则「0 条字幕」与
     // 「真无字幕」无从区分，整类静默失败不可调试。不抛，保持优雅降级契约。
     if (result.returnCode == null) {
@@ -653,6 +732,7 @@ Future<EmbeddedSubtitleTrackProbeResult> probeEmbeddedSubtitleTracks(
         status: EmbeddedSubtitleTrackProbeStatus.timeout,
         timeout: timeout,
         sizeBytes: sizeBytes,
+        audioLanguages: audioLanguages,
       );
     }
     if (result.returnCode != 0 && result.output.trim().isEmpty) {
@@ -673,6 +753,7 @@ Future<EmbeddedSubtitleTrackProbeResult> probeEmbeddedSubtitleTracks(
       status: EmbeddedSubtitleTrackProbeStatus.success,
       timeout: timeout,
       sizeBytes: sizeBytes,
+      audioLanguages: audioLanguages,
     );
   } on ProcessException catch (e) {
     // ffmpeg 未安装：优雅降级为无内嵌字幕。
@@ -718,9 +799,10 @@ const Set<String> _externalSubtitleExtensions = <String>{
 /// `S01E01.ja.srt` / `S01E01.en.srt`，**不挑** `S01E02.ja.srt`。这样换集/同目录混放
 /// 多集字幕时，字幕菜单只列当前集的字幕，不被别集刷屏。
 ///
-/// [langCode] 是 app 目标学习语言代码（如 `'ja'`）。**列全部同名字幕不变**，但带该
-/// 语言标记 `.<langCode>.` 的字幕排在前（稳定排序：组内保持 [dirFiles] 原序），让
-/// 菜单第一项是学习语言对应的字幕。
+/// [langCode] 是本视频的目标语言标签（`ja` / `zh-Hant` …，空串 = 未知）。**列全部
+/// 同名字幕不变**，但会被自动加载的那些按自动加载的先后排在前
+/// （[rankSidecarSubtitles]，与播放器起播挑的是同一条），其余保持 [dirFiles] 原序，
+/// 让菜单第一项就是自动加载会选的那份。
 ///
 /// 不碰文件系统，可单测。
 List<String> pickSameNameSubs(
@@ -729,83 +811,30 @@ List<String> pickSameNameSubs(
   required String langCode,
 }) {
   final String baseLower = videoBaseNoExt.toLowerCase();
-  final String langMarker = '.${langCode.toLowerCase()}.';
-  final List<String> langFirst = <String>[];
-  final List<String> rest = <String>[];
-  for (final String name in dirFiles) {
-    final String nameLower = name.toLowerCase();
-    if (!nameLower.startsWith(baseLower)) continue;
-    final String ext = p.extension(nameLower);
-    if (!_externalSubtitleExtensions.contains(ext)) continue;
-    if (nameLower.contains(langMarker)) {
-      langFirst.add(name);
-    } else {
-      rest.add(name);
-    }
-  }
-  return <String>[...langFirst, ...rest];
-}
-
-/// **纯函数**：换集时按「同类偏好」从新集可用字幕源 [sources] 里挑一个。
-///
-/// [lastPersisted] 是上一集持久化的字幕源（外挂路径 / `embedded:<n>` / null）。
-/// 规则：
-/// - null（无偏好）→ 返回 null（调用方走默认 sidecar 检测）。
-/// - `embedded:<n>` → 优先新集同 streamIndex 的内嵌轨；无则回退第一个内嵌轨；
-///   无内嵌轨则 null。
-/// - 外挂路径 → 取其语言/扩展名后缀（如 `.ja.srt` / `.ass`），优先新集同后缀的
-///   外挂源；无同后缀则回退新集第一个外挂源；无外挂源则 null。
-///
-/// 不碰文件系统，可单测。
-SubtitleSource? pickEpisodeSubtitleSource(
-  String? lastPersisted,
-  List<SubtitleSource> sources,
-) {
-  if (lastPersisted == null || lastPersisted.isEmpty) return null;
-  if (sources.isEmpty) return null;
-
-  final List<SubtitleSource> embedded = sources
-      .where((SubtitleSource s) => s.isEmbedded)
-      .toList();
-  final List<SubtitleSource> external = sources
-      .where((SubtitleSource s) => !s.isEmbedded)
-      .toList();
-
-  if (lastPersisted.startsWith(SubtitleSource.embeddedPrefix)) {
-    final int? wantIndex = int.tryParse(
-      lastPersisted.substring(SubtitleSource.embeddedPrefix.length),
-    );
-    for (final SubtitleSource s in embedded) {
-      if (s.streamIndex == wantIndex) return s;
-    }
-    return embedded.isNotEmpty ? embedded.first : null;
-  }
-
-  // 外挂偏好：按「语言+扩展名」后缀匹配（去掉同名 base 前缀后剩下的尾巴）。
-  final String wantSuffix = _externalSubtitleSuffix(lastPersisted);
-  for (final SubtitleSource s in external) {
-    if (_externalSubtitleSuffix(s.externalPath!) == wantSuffix) return s;
-  }
-  return external.isNotEmpty ? external.first : null;
-}
-
-/// 取外挂字幕路径的「语言+扩展名」后缀（小写），用于换集同类匹配。
-///
-/// `S01E01.ja.srt` → `.ja.srt`；`S01E01.ass` → `.ass`。规则：basename 去掉首个
-/// `.` 之前的主名后剩下的全部（含中间语言段），保证 `.ja.srt` 与 `.srt` 区分开。
-String _externalSubtitleSuffix(String path) {
-  final String name = p.basename(path).toLowerCase();
-  final int firstDot = name.indexOf('.');
-  if (firstDot < 0) return '';
-  return name.substring(firstDot);
+  final List<String> matches = <String>[
+    for (final String name in dirFiles)
+      if (name.toLowerCase().startsWith(baseLower) &&
+          _externalSubtitleExtensions.contains(p.extension(name.toLowerCase())))
+        name,
+  ];
+  final List<String> ranked = rankSidecarSubtitles(videoBaseNoExt, <String>[
+    for (final String name in matches)
+      if (isSidecarSubtitleSuffix(name.substring(videoBaseNoExt.length))) name,
+  ], langCode: langCode);
+  final Set<String> rankedSet = ranked.toSet();
+  return <String>[
+    ...ranked,
+    for (final String name in matches)
+      if (!rankedSet.contains(name)) name,
+  ];
 }
 
 /// 枚举 [videoPath] 的全部字幕源：① 内嵌轨 ② 同目录**同名前缀**外挂字幕文件。
 ///
 /// 返回合并列表（内嵌在前，外挂在后）。外挂只收与视频同 basename（去扩展名）前缀的
 /// srt/ass/ssa/vtt（含 `.ja.srt` 等带语言后缀），见 [pickSameNameSubs]——别集字幕
-/// 不列。[langCode] 是 app 学习语言代码，让带该语言标记的外挂字幕排在前。目录读取
-/// 失败时只返回内嵌部分。
+/// 不列。[langCode] 是本视频的目标语言标签（见 [pickSameNameSubs]），让自动加载会选的
+/// 外挂字幕排在前。目录读取失败时只返回内嵌部分。
 Future<SubtitleSourceListing> listAllSubtitleSourcesWithDiagnostics(
   String videoPath, {
   required String langCode,
@@ -988,11 +1017,12 @@ bool sameSubtitleFilePath(String a, String b) =>
 ///
 /// 与 [isImportedExternalSubtitlePath] 是**两件事**，不要合并：那个判的是「一条**持久化
 /// 值**是否可以按路径直接重放」，扩展名是它的必要条件（restore 时要真去解析这个档），
-/// 消费方在 [shouldReusePersistedSubtitleAcrossEpisode] 与视频页的换集恢复链路上，保持
+/// 消费方是视频页的持久化字幕恢复链路（`_restorePersistedSubtitle` 的导入字幕捷径），保持
 /// 不变。
 bool isExternalSubtitleFilePathForMenu(String path) {
   if (path.trim().isEmpty) return false;
   if (path.startsWith(SubtitleSource.embeddedPrefix)) return false;
+  if (SubtitleSource.isHostSidecarPersisted(path)) return false;
   if (SubtitleSource.isOff(path)) return false;
   return true;
 }
@@ -1076,8 +1106,16 @@ enum SubtitleCueLoadFailure {
   /// 扩展名 / codec 不在受支持的文本字幕格式里（含图形轨如 PGS/VobSub）。
   unsupportedFormat,
 
-  /// 内嵌轨需要 ffmpeg demux，但没抽出文件（ffmpeg 缺失 / 超时 / 坏轨）。
+  /// 内嵌轨需要 ffmpeg demux，但没抽出文件（ffmpeg 缺失 / 坏轨 / 本机 ffmpeg 解不了）。
   extractionFailed,
+
+  /// 抽内嵌轨时读视频文件卡住：ffmpeg 的读取进度在卡死判据内没有推进（磁盘忙 /
+  /// 网络盘断开 / 设备休眠）。与 [extractionFailed] 分开：轨本身没问题，问题在读盘。
+  /// BUG-4838。
+  extractionStalled,
+
+  /// 抽取被调用方取消（离开播放页 / 换集）。结果本就作废，UI 侧按世代丢弃。
+  extractionCancelled,
 
   /// 文件读不出来（不存在 / 无权限 / IO 错误）。
   fileUnreadable,
@@ -1111,39 +1149,85 @@ class SubtitleCueLoadResult {
 /// 任一步失败（ffmpeg 缺失 / 文件读不出 / 格式不支持）返回空列表，不抛。
 /// **需要区分失败原因（例如给用户不同文案）时用 [loadSubtitleCueResult]**；
 /// 本函数只是它丢掉原因的薄封装，保留给不关心原因的调用方。
+///
+/// [cancel]：内嵌轨需要整轨抽取时，完成即退出等待；共享的抽取在所有可取消的等待方都
+/// 撤走、且没有不可取消的等待方时才被强杀（见 [_ensureAllEmbeddedSubtitlesExtracted]）。
 Future<List<AudioCue>> loadCuesForSource(
   SubtitleSource source,
   String videoPath,
-  String bookUid,
-) async {
+  String bookUid, {
+  Future<void>? cancel,
+}) async {
   final SubtitleCueLoadResult result = await loadSubtitleCueResult(
     source,
     videoPath,
     bookUid,
+    cancel: cancel,
   );
   return result.cues;
 }
 
 /// 同 [loadCuesForSource]，但**保留失败原因**（[SubtitleCueLoadFailure]）。不抛。
+///
+/// [onExtractionStarted]：内嵌轨缓存未命中、**真要去读整个容器**之前同步回调一次（缓存
+/// 命中 / 外挂源不回调）。播放页据此在抽取期间先让播放器解码这条轨即时出字（整轨抽取在
+/// 慢盘上要一分钟以上），抽完再换成完整 cue 列表。
 Future<SubtitleCueLoadResult> loadSubtitleCueResult(
   SubtitleSource source,
   String videoPath,
-  String bookUid,
-) async {
+  String bookUid, {
+  Future<void>? cancel,
+  void Function()? onExtractionStarted,
+}) async {
   if (source.isEmbedded) {
-    return _loadEmbeddedCues(source, videoPath, bookUid);
+    return _loadEmbeddedCues(
+      source,
+      videoPath,
+      bookUid,
+      cancel: cancel,
+      onExtractionStarted: onExtractionStarted,
+    );
   }
   return loadExternalSubtitleCueResult(source.externalPath!, bookUid);
 }
 
-/// 自动挑一条能转文本的内封轨抽成 cue。[preferredLanguages]（用户的主字幕默认语言，
-/// 见 [parseSubtitleLanguagePreferences]）非空时按其顺序挑第一条命中的文本轨，都不命中
-/// 才回退「第一条文本轨」（反馈 Fz9HXThdSW）。
+/// 自动挑一条能转文本的内封轨抽成 cue。挑轨顺序：
+/// 1. [preferredLanguages]（用户的主字幕默认语言，见 [parseSubtitleLanguagePreferences]，
+///    反馈 Fz9HXThdSW）按其顺序第一条命中的文本轨；
+/// 2. 本视频的目标语言 [langCode]（语言标签，`ja` / `zh-Hant` …，见
+///    `subtitle_language_target.dart`）最匹配的文本轨——中文先挑繁 / 简对上的；
+///    [langCode] 为空（语言链全空）时退用同一次探测里的音轨语言
+///    （[audioSubtitleLanguageTarget]）；
+/// 3. 都不命中才回退「第一条文本轨」（旧行为）。
+///
+/// [onExtractionStarted]：挑中的轨缓存未命中、要整轨抽取时回调挑中的源（语义同
+/// [loadSubtitleCueResult]）。
 Future<DefaultEmbeddedSubtitleLoadResult> loadDefaultTextEmbeddedSubtitleCues({
   required String videoPath,
   required String bookUid,
-  String langCode = 'ja',
+  String langCode = '',
   List<String> preferredLanguages = const <String>[],
+  Future<void>? cancel,
+  void Function(SubtitleSource chosen)? onExtractionStarted,
+}) => _asForegroundDiskRead(
+  videoPath,
+  () => _loadDefaultTextEmbeddedSubtitleCues(
+    videoPath: videoPath,
+    bookUid: bookUid,
+    langCode: langCode,
+    preferredLanguages: preferredLanguages,
+    cancel: cancel,
+    onExtractionStarted: onExtractionStarted,
+  ),
+);
+
+Future<DefaultEmbeddedSubtitleLoadResult> _loadDefaultTextEmbeddedSubtitleCues({
+  required String videoPath,
+  required String bookUid,
+  required String langCode,
+  required List<String> preferredLanguages,
+  required Future<void>? cancel,
+  required void Function(SubtitleSource chosen)? onExtractionStarted,
 }) async {
   final SubtitleSourceListing listing =
       await listAllSubtitleSourcesWithDiagnostics(
@@ -1193,6 +1277,12 @@ Future<DefaultEmbeddedSubtitleLoadResult> loadDefaultTextEmbeddedSubtitleCues({
         preferredLanguages,
         accept: isTextEmbeddedSubtitleSource,
       ) ??
+      pickSubtitleSourceForTarget(
+        listing.sources,
+        SubtitleLanguageTarget.parse(langCode) ??
+            audioSubtitleLanguageTarget(probe.audioLanguages),
+        accept: isTextEmbeddedSubtitleSource,
+      ) ??
       firstTextEmbeddedSubtitleSource(listing.sources);
   if (chosen == null) {
     return DefaultEmbeddedSubtitleLoadResult(
@@ -1202,32 +1292,75 @@ Future<DefaultEmbeddedSubtitleLoadResult> loadDefaultTextEmbeddedSubtitleCues({
     );
   }
 
-  final List<AudioCue> cues = await loadCuesForSource(
+  final SubtitleCueLoadResult loaded = await loadSubtitleCueResult(
     chosen,
     videoPath,
     bookUid,
+    cancel: cancel,
+    onExtractionStarted: onExtractionStarted == null
+        ? null
+        : () => onExtractionStarted(chosen),
   );
-  if (cues.isEmpty) {
+  if (loaded.isFailure) {
     return DefaultEmbeddedSubtitleLoadResult(
       status: DefaultEmbeddedSubtitleLoadStatus.emptyCues,
       source: chosen,
       cues: const <AudioCue>[],
       embeddedProbe: probe,
+      cueFailure: loaded.failure,
     );
   }
   return DefaultEmbeddedSubtitleLoadResult(
     status: DefaultEmbeddedSubtitleLoadStatus.loaded,
     source: chosen,
-    cues: cues,
+    cues: loaded.cues,
     embeddedProbe: probe,
   );
+}
+
+/// 把整轨抽取的失败原因翻成 cue 加载的失败原因（BUG-1490 按原因分流的延伸）。
+/// null（单趟成功却没有这条轨的文件：空轨 / 枚举没列出它）归 [SubtitleCueLoadFailure.extractionFailed]。
+@visibleForTesting
+SubtitleCueLoadFailure subtitleCueFailureForExtract(
+  EmbeddedSubtitleExtractFailure? failure,
+) {
+  switch (failure) {
+    case EmbeddedSubtitleExtractFailure.stalled:
+      return SubtitleCueLoadFailure.extractionStalled;
+    case EmbeddedSubtitleExtractFailure.cancelled:
+      return SubtitleCueLoadFailure.extractionCancelled;
+    case EmbeddedSubtitleExtractFailure.inputMissing:
+    case EmbeddedSubtitleExtractFailure.ffmpegUnavailable:
+    case EmbeddedSubtitleExtractFailure.failed:
+    case null:
+      return SubtitleCueLoadFailure.extractionFailed;
+  }
 }
 
 Future<SubtitleCueLoadResult> _loadEmbeddedCues(
   SubtitleSource source,
   String videoPath,
-  String bookUid,
-) async {
+  String bookUid, {
+  Future<void>? cancel,
+  void Function()? onExtractionStarted,
+}) => _asForegroundDiskRead(
+  videoPath,
+  () => _loadEmbeddedCuesNow(
+    source,
+    videoPath,
+    bookUid,
+    cancel: cancel,
+    onExtractionStarted: onExtractionStarted,
+  ),
+);
+
+Future<SubtitleCueLoadResult> _loadEmbeddedCuesNow(
+  SubtitleSource source,
+  String videoPath,
+  String bookUid, {
+  required Future<void>? cancel,
+  required void Function()? onExtractionStarted,
+}) async {
   final SubtitleFormat? format = subtitleFormatForCodec(source.codec ?? '');
   if (format == null) {
     return const SubtitleCueLoadResult.failed(
@@ -1244,12 +1377,18 @@ Future<SubtitleCueLoadResult> _loadEmbeddedCues(
   final Directory cacheDir = await embeddedSubtitleCacheDir(videoPath);
   final File cached = File(p.join(cacheDir.path, 'sub_$index${_ext(format)}'));
 
+  EmbeddedSubtitleExtractFailure? extractFailure;
   if (!await _isNonEmptyFile(cached)) {
-    await _ensureAllEmbeddedSubtitlesExtracted(videoPath, cacheDir);
+    onExtractionStarted?.call();
+    extractFailure = await _ensureAllEmbeddedSubtitlesExtracted(
+      videoPath,
+      cacheDir,
+      cancel: cancel,
+    );
   }
   if (!await _isNonEmptyFile(cached)) {
-    return const SubtitleCueLoadResult.failed(
-      SubtitleCueLoadFailure.extractionFailed,
+    return SubtitleCueLoadResult.failed(
+      subtitleCueFailureForExtract(extractFailure),
     );
   }
   return _readAndParse(cached, format, bookUid);
@@ -1313,11 +1452,48 @@ Future<SubtitleCueLoadResult> _readAndParse(
 /// while prewarm is still running waits for that task instead of launching a
 /// second full-container read. Failures are swallowed: manual switching keeps
 /// the existing fallback path and user-facing load failure message.
-Future<void> prewarmEmbeddedSubtitleCache(String videoPath) async {
+///
+/// [cancel]：播放页退出 / 换集时完成，撤掉本次预热对共享抽取的占用（见
+/// [_ensureAllEmbeddedSubtitlesExtracted]）；还在排队时完成 = 不再开始。
+///
+/// [background]：预热的不是正在看的这一集（下一集）。它只是为了换集时字幕瞬时出现，
+/// 不能和当前集的整片读盘抢同一块盘——两个顺序读同时压在一块机械盘 / 慢 USB 盘上，
+/// 磁头来回跳、两边都慢得多，当前集的字幕更晚出来、播放也跟着卡。所以后台预热先排队：
+/// 同一块盘（[mediaDiskIdentity]）上还有前台读盘（当前集的预热 / 自动加载 / 菜单切轨）
+/// 或别的已开始的后台预热时，等它们结束（或被取消）再开始。
+Future<void> prewarmEmbeddedSubtitleCache(
+  String videoPath, {
+  Future<void>? cancel,
+  bool background = false,
+}) async {
+  if (!background) {
+    return _asForegroundDiskRead(
+      videoPath,
+      () => _prewarmEmbeddedSubtitleCacheNow(videoPath, cancel: cancel),
+    );
+  }
+  final _EmbeddedDiskRead read = _EmbeddedDiskRead(
+    videoPath,
+    foreground: false,
+  );
+  _embeddedDiskReads.add(read);
+  try {
+    if (!await _awaitBackgroundDiskTurn(read, cancel)) return;
+    await _prewarmEmbeddedSubtitleCacheNow(videoPath, cancel: cancel);
+  } finally {
+    _releaseDiskRead(read);
+  }
+}
+
+Future<void> _prewarmEmbeddedSubtitleCacheNow(
+  String videoPath, {
+  required Future<void>? cancel,
+}) async {
   try {
     await _ensureAllEmbeddedSubtitlesExtracted(
       videoPath,
       await embeddedSubtitleCacheDir(videoPath),
+      cancel: cancel,
     );
   } catch (e, stack) {
     fushiDebugPrint(
@@ -1327,8 +1503,105 @@ Future<void> prewarmEmbeddedSubtitleCache(String videoPath) async {
   }
 }
 
-/// In-flight extract-all futures keyed by cache dir, so two near-simultaneous
-/// switches (or initial load + a quick switch) don't both re-demux the file.
+/// 一次可能读整个容器的内封字幕操作（排队判据用，见 [prewarmEmbeddedSubtitleCache]）。
+class _EmbeddedDiskRead {
+  _EmbeddedDiskRead(this.videoPath, {required this.foreground})
+    : running = foreground;
+
+  final String videoPath;
+
+  /// 前台 = 正在看的这一集（预热 / 自动加载 / 菜单切轨）：从不排队，登记即算在读。
+  final bool foreground;
+
+  /// 后台预热轮到了、已经开始读。
+  bool running;
+
+  final Completer<void> released = Completer<void>();
+
+  /// 只在有后台预热要比较时才去问系统（大多数登记的前台读盘根本用不到）。
+  late final Future<Set<String>?> disk = mediaDiskIdentity(videoPath).then((
+    Set<String>? value,
+  ) {
+    diskResolved = true;
+    diskValue = value;
+    return value;
+  });
+  bool diskResolved = false;
+  Set<String>? diskValue;
+}
+
+final List<_EmbeddedDiskRead> _embeddedDiskReads = <_EmbeddedDiskRead>[];
+
+/// **同步**登记一次前台读盘再跑 [body]：调用方在第一个 await 之前就占住盘，后台预热
+/// 不会因为「当前集还在算缓存目录」的那几毫秒抢先开始。
+Future<T> _asForegroundDiskRead<T>(
+  String videoPath,
+  Future<T> Function() body,
+) async {
+  final _EmbeddedDiskRead read = _EmbeddedDiskRead(videoPath, foreground: true);
+  _embeddedDiskReads.add(read);
+  try {
+    return await body();
+  } finally {
+    _releaseDiskRead(read);
+  }
+}
+
+void _releaseDiskRead(_EmbeddedDiskRead read) {
+  _embeddedDiskReads.remove(read);
+  if (!read.released.isCompleted) read.released.complete();
+}
+
+/// 后台预热 [read] 等到同一块盘上没有别的前台读盘 / 已开始的后台预热为止；轮到时置
+/// [_EmbeddedDiskRead.running] 并返回 true，[cancel] 先完成返回 false。
+///
+/// 盘标识判不出时按可能同盘处理（[mayShareDisk]）。判定与置 running 在同一段同步代码
+/// 里完成，两条后台预热不会同时判到「没人在读」。
+Future<bool> _awaitBackgroundDiskTurn(
+  _EmbeddedDiskRead read,
+  Future<void>? cancel,
+) async {
+  bool cancelled = false;
+  final Future<void> cancelSignal = cancel == null
+      ? Completer<void>().future
+      : cancel.then((_) => cancelled = true);
+  while (true) {
+    if (cancelled) return false;
+    final Set<String>? mine = await Future.any(<Future<Set<String>?>>[
+      read.disk,
+      cancelSignal.then((_) => null),
+    ]);
+    if (cancelled) return false;
+    final List<_EmbeddedDiskRead> blockers = <_EmbeddedDiskRead>[
+      for (final _EmbeddedDiskRead other in _embeddedDiskReads)
+        if (!identical(other, read) &&
+            (other.foreground || other.running) &&
+            (!other.diskResolved || mayShareDisk(mine, other.diskValue)))
+          other,
+    ];
+    if (blockers.isEmpty) {
+      read.running = true;
+      return true;
+    }
+    // 盘标识还没解析出来的：等它解析完再判；同盘的：等它结束。
+    await Future.any(<Future<void>>[
+      for (final _EmbeddedDiskRead b in blockers)
+        b.diskResolved ? b.released.future : b.disk.then((_) {}),
+      cancelSignal,
+    ]);
+  }
+}
+
+/// 测试用：当前登记着的内封字幕读盘（前台 / 后台）里，后台预热已开始的视频路径。
+@visibleForTesting
+List<String> debugRunningBackgroundSubtitlePrewarms() => <String>[
+  for (final _EmbeddedDiskRead r in _embeddedDiskReads)
+    if (!r.foreground && r.running) r.videoPath,
+];
+
+/// [videoPath] 第 [streamIndex] 条内嵌文本轨的缓存文件；缓存没有就先整轨抽取一次。
+/// 抽不出 / 不是文本轨返回 null。要拿**多条**轨时用 [extractEmbeddedSubtitleTrackFiles]：
+/// 逐条调本函数在抽取失败时会每条轨各触发一次整个容器的读取。
 Future<File?> extractEmbeddedSubtitleTrackFile({
   required String videoPath,
   required int streamIndex,
@@ -1344,78 +1617,214 @@ Future<File?> extractEmbeddedSubtitleTrackFile({
     ),
   );
   if (!await _isNonEmptyFile(cached)) {
-    await _ensureAllEmbeddedSubtitlesExtracted(videoPath, cacheDir);
+    await _asForegroundDiskRead(
+      videoPath,
+      () => _ensureAllEmbeddedSubtitlesExtracted(videoPath, cacheDir),
+    );
   }
   return await _isNonEmptyFile(cached) ? cached : null;
 }
 
-final Map<String, Future<void>> _embeddedExtractInFlight =
-    <String, Future<void>>{};
+/// [tracks] 里每条内嵌文本轨的缓存文件（相对序号 → 文件；抽不出 / 非文本轨不在结果里）。
+///
+/// 任一条缺缓存时**整体只抽一次**（单趟读完整个容器、写出全部文本轨），然后只读缓存：
+/// 不像逐条 [extractEmbeddedSubtitleTrackFile] 那样在抽取失败时对每条轨各读一遍整个
+/// 容器（30 条轨 = 30 次全量读盘，BUG-4838）。
+Future<Map<int, File>> extractEmbeddedSubtitleTrackFiles({
+  required String videoPath,
+  required List<EmbeddedSubtitleTrack> tracks,
+  Future<void>? cancel,
+}) async {
+  final Directory cacheDir = await embeddedSubtitleCacheDir(videoPath);
+  final Map<int, File> wanted = <int, File>{};
+  for (final EmbeddedSubtitleTrack track in tracks) {
+    final SubtitleFormat? format = subtitleFormatForCodec(track.codec);
+    if (format == null) continue;
+    wanted[track.streamIndex] = File(
+      p.join(
+        cacheDir.path,
+        'sub_${track.streamIndex}${subtitleExtensionForFormat(format)}',
+      ),
+    );
+  }
+  bool anyMissing = false;
+  for (final File f in wanted.values) {
+    if (!await _isNonEmptyFile(f)) {
+      anyMissing = true;
+      break;
+    }
+  }
+  if (anyMissing) {
+    await _asForegroundDiskRead(
+      videoPath,
+      () => _ensureAllEmbeddedSubtitlesExtracted(
+        videoPath,
+        cacheDir,
+        cancel: cancel,
+      ),
+    );
+  }
+  final Map<int, File> out = <int, File>{};
+  for (final MapEntry<int, File> e in wanted.entries) {
+    if (await _isNonEmptyFile(e.value)) out[e.key] = e.value;
+  }
+  return out;
+}
+
+/// 一次在途的整轨抽取，以及等它的调用方（BUG-4838）。
+///
+/// 抽取是按视频共享的（同一缓存目录只跑一个 ffmpeg），等待方各有各的生命周期：播放页
+/// 预热、自动加载、菜单切换带取消信号；互联 host 端点、ASR 取证等不带。只有当可取消的
+/// 等待方全部撤走、且从没有不可取消的等待方加入过时，才强杀进程——否则一个页面退出
+/// 会把别人正在等的抽取一起杀掉。
+class _EmbeddedExtractJob {
+  _EmbeddedExtractJob();
+
+  /// 完成即强杀 ffmpeg（交给 [extractEmbeddedSubtitlesViaFfmpeg] 的 `cancel`）。
+  final Completer<void> kill = Completer<void>();
+
+  /// 还在等、可取消的等待方个数。
+  int cancellableWaiters = 0;
+
+  /// 有不可取消的等待方加入过：此后永不强杀。
+  bool pinned = false;
+
+  late final Future<EmbeddedSubtitleExtractFailure?> done;
+
+  void releaseCancellableWaiter() {
+    cancellableWaiters--;
+    if (cancellableWaiters <= 0 && !pinned && !kill.isCompleted) {
+      kill.complete();
+    }
+  }
+}
+
+final Map<String, _EmbeddedExtractJob> _embeddedExtractInFlight =
+    <String, _EmbeddedExtractJob>{};
 
 /// Ensures every text embedded subtitle track of [videoPath] is demuxed into
 /// [cacheDir] (single ffmpeg pass). Idempotent and de-duplicated across
-/// concurrent callers. Returns when extraction finished (or immediately if a
-/// peer call is already doing it).
-Future<void> _ensureAllEmbeddedSubtitlesExtracted(
+/// concurrent callers. Returns the extraction failure reason (null = the pass
+/// succeeded or there was nothing to extract).
+///
+/// [cancel] 完成时本调用立即以 [EmbeddedSubtitleExtractFailure.cancelled] 返回，并撤掉
+/// 自己对共享抽取的占用（规则见 [_EmbeddedExtractJob]）。上一次抽取正在被强杀时，
+/// 先等它的进程真正退出再起新的（两个 ffmpeg 不能同时写同一批缓存文件）。
+Future<EmbeddedSubtitleExtractFailure?> _ensureAllEmbeddedSubtitlesExtracted(
   String videoPath,
-  Directory cacheDir,
-) {
+  Directory cacheDir, {
+  Future<void>? cancel,
+}) async {
+  bool cancelled = false;
+  unawaited(cancel?.then((_) => cancelled = true));
   final String key = cacheDir.path;
-  final Future<void>? existing = _embeddedExtractInFlight[key];
-  if (existing != null) return existing;
-  final Future<void> fut = _extractAllEmbeddedSubtitles(videoPath, cacheDir)
-      .whenComplete(() {
-        _embeddedExtractInFlight.remove(key);
-      });
-  _embeddedExtractInFlight[key] = fut;
-  return fut;
+  _EmbeddedExtractJob? job = _embeddedExtractInFlight[key];
+  while (job != null && job.kill.isCompleted) {
+    await job.done;
+    if (cancelled) return EmbeddedSubtitleExtractFailure.cancelled;
+    job = _embeddedExtractInFlight[key];
+  }
+  if (job == null) {
+    final _EmbeddedExtractJob created = _EmbeddedExtractJob();
+    created.done =
+        _extractAllEmbeddedSubtitles(
+          videoPath,
+          cacheDir,
+          cancel: created.kill.future,
+        ).whenComplete(() {
+          if (identical(_embeddedExtractInFlight[key], created)) {
+            _embeddedExtractInFlight.remove(key);
+          }
+        });
+    _embeddedExtractInFlight[key] = created;
+    job = created;
+  }
+  final _EmbeddedExtractJob joined = job;
+  if (cancel == null) {
+    joined.pinned = true;
+    return joined.done;
+  }
+  joined.cancellableWaiters++;
+  final Completer<EmbeddedSubtitleExtractFailure?> mine =
+      Completer<EmbeddedSubtitleExtractFailure?>();
+  unawaited(
+    joined.done.then((EmbeddedSubtitleExtractFailure? failure) {
+      if (!mine.isCompleted) mine.complete(failure);
+    }),
+  );
+  unawaited(
+    cancel.then((_) {
+      if (mine.isCompleted) return;
+      mine.complete(EmbeddedSubtitleExtractFailure.cancelled);
+      joined.releaseCancellableWaiter();
+    }),
+  );
+  return mine.future;
 }
 
-Future<void> _extractAllEmbeddedSubtitles(
-  String videoPath,
-  Directory cacheDir,
-) async {
-  final List<EmbeddedSubtitleTrack> tracks = await listEmbeddedSubtitleTracks(
-    videoPath,
-  );
-  // Only text tracks (graphic pgs/dvd → null format) get extracted; cache file
-  // name carries the parser-deciding extension.
-  final Map<int, String> outputs = <int, String>{};
-  for (final EmbeddedSubtitleTrack track in tracks) {
-    final SubtitleFormat? fmt = subtitleFormatForCodec(track.codec);
-    if (fmt == null) continue;
-    final String outputPath = p.join(
-      cacheDir.path,
-      'sub_${track.streamIndex}${_ext(fmt)}',
+/// 测试用：当前有没有在途的整轨抽取（[videoPath] 的缓存目录为键）。
+@visibleForTesting
+Future<bool> debugEmbeddedSubtitleExtractInFlight(String videoPath) async =>
+    _embeddedExtractInFlight.containsKey(
+      (await embeddedSubtitleCacheDir(videoPath)).path,
     );
-    final File cached = File(outputPath);
-    if (await _isNonEmptyFile(cached)) continue;
-    // BUG-863 negative cache: a track already rejected as undecodable by the
-    // bundled ffmpeg leaves an `.unsupported` sentinel (written by the extractor
-    // only on a definitive, non-timeout failure). Skip it so we don't re-read
-    // the whole (possibly multi-GB) container and re-log the same failure on
-    // every prewarm. The sentinel lives in the cache dir, keyed by video
-    // size+mtime, so replacing the file in place still re-attempts extraction.
-    if (await File(
-      '$outputPath$kUnsupportedEmbeddedSubtitleSentinelSuffix',
-    ).exists()) {
-      continue;
-    }
-    outputs[track.streamIndex] = outputPath;
-  }
-  if (outputs.isEmpty) return;
+
+Future<EmbeddedSubtitleExtractFailure?> _extractAllEmbeddedSubtitles(
+  String videoPath,
+  Directory cacheDir, {
+  required Future<void> cancel,
+}) async {
   try {
-    await cacheDir.create(recursive: true);
-  } catch (_) {
-    return;
+    final List<EmbeddedSubtitleTrack> tracks = await listEmbeddedSubtitleTracks(
+      videoPath,
+    );
+    // Only text tracks (graphic pgs/dvd → null format) get extracted; cache file
+    // name carries the parser-deciding extension.
+    final Map<int, String> outputs = <int, String>{};
+    for (final EmbeddedSubtitleTrack track in tracks) {
+      final SubtitleFormat? fmt = subtitleFormatForCodec(track.codec);
+      if (fmt == null) continue;
+      final String outputPath = p.join(
+        cacheDir.path,
+        'sub_${track.streamIndex}${_ext(fmt)}',
+      );
+      final File cached = File(outputPath);
+      if (await _isNonEmptyFile(cached)) continue;
+      // BUG-863 negative cache: a track already rejected as undecodable by the
+      // bundled ffmpeg leaves an `.unsupported` sentinel (written by the
+      // extractor only on a definitive failure, never on stall / cancel). Skip it
+      // so we don't re-read the whole (possibly multi-GB) container and re-log
+      // the same failure on every prewarm. The sentinel lives in the cache dir,
+      // keyed by video size+mtime, so replacing the file in place still
+      // re-attempts extraction.
+      if (await File(
+        '$outputPath$kUnsupportedEmbeddedSubtitleSentinelSuffix',
+      ).exists()) {
+        continue;
+      }
+      outputs[track.streamIndex] = outputPath;
+    }
+    if (outputs.isEmpty) return null;
+    try {
+      await cacheDir.create(recursive: true);
+    } on FileSystemException {
+      return EmbeddedSubtitleExtractFailure.failed;
+    }
+    // 按进度判活、可取消（BUG-4838）：不再给「60 s + 8 s/GB」的总预算——那个预算隐含
+    // ≥125 MB/s 的读盘吞吐，慢盘上会把一直在推进的抽取杀掉。
+    final EmbeddedSubtitleExtractResult result =
+        await extractEmbeddedSubtitlesViaFfmpeg(
+          inputPath: videoPath,
+          outputs: outputs,
+          cancel: cancel,
+        );
+    return result.failure;
+  } catch (e, stack) {
+    fushiDebugPrint(
+      '[VideoSubtitleSource] embedded subtitle extraction failed: $e\n$stack',
+    );
+    return EmbeddedSubtitleExtractFailure.failed;
   }
-  await extractEmbeddedSubtitlesViaFfmpeg(
-    inputPath: videoPath,
-    outputs: outputs,
-    timeout: subtitleExtractTimeoutForBytes(
-      (await _regularFileStat(videoPath))?.size ?? 0,
-    ),
-  );
 }
 
 /// [path] 是普通文件（跟随链接）则返回其 [FileStat]，否则 / stat 失败返回 null。
@@ -1481,11 +1890,13 @@ Directory embeddedSubtitleCacheDirForStat(String videoPath, FileStat? stat) {
   return Directory(p.join(Directory.systemTemp.path, 'fushi_vsub_cache', key));
 }
 
-/// **Pure**: how long to allow a single extract-all pass given the container's
-/// byte size. The read time of an interleaved container grows with its size, so
-/// a fixed 30s timeout silently fails on big REMUX files (and worse under
-/// playback I/O contention). Base 60s + 8s/GB, clamped to [60s, 1200s]: a 27GB
-/// REMUX gets ~276s of headroom instead of timing out at 30s (BUG-104).
+/// **Pure**: a size-scaled total budget for one ffmpeg pass over the container.
+/// Base 60s + 8s/GB, clamped to [60s, 1200s] (BUG-104).
+///
+/// 现在只给**枚举**（`ffmpeg -i` 读流头，[probeEmbeddedSubtitleTracks]）与音频能量
+/// 探测用。整轨抽取已不吃它（BUG-4838）：抽取要把整个容器读完，耗时 = 体积 ÷ 读盘
+/// 吞吐，这条预算隐含 ≥125 MB/s，慢盘上会杀掉一直在推进的抽取；抽取改为按进度判活
+/// （[kEmbeddedSubtitleExtractStallTimeout]）。
 @visibleForTesting
 Duration subtitleExtractTimeoutForBytes(int sizeBytes) {
   final double gb = sizeBytes / (1024 * 1024 * 1024);
@@ -1499,7 +1910,9 @@ Duration subtitleExtractTimeoutForBytes(int sizeBytes) {
 /// 与主页把字幕拖到视频卡（`attachSubtitleToVideoBook`）共用同一份失败分类，
 /// 不各自 `readAsString` + 解析（那样失败原因会退化成空列表或未捕获异常，BUG-1504）。
 ///
-/// [contentReader] 仅供测试注入（默认 [readTextWithEncoding]）。
+/// [contentReader] 默认 [readTextWithEncoding]；播放页载入链注入自己的读法，同一份
+/// 字节顺手判对齐产物（只读一次盘）。须与 [readTextWithEncoding] 同样任何字节都能解出
+/// 字符串。
 Future<SubtitleCueLoadResult> loadExternalSubtitleCueResult(
   String path,
   String bookUid, {

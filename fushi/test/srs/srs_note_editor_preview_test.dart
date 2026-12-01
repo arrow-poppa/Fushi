@@ -19,6 +19,8 @@ import 'package:fushi/src/pages/implementations/srs/srs_template_editor_page.dar
 import 'package:fushi/src/pages/implementations/srs/srs_ui.dart';
 import 'package:fushi/src/srs/srs_providers.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_platform.dart';
+import 'package:fushi/src/utils/components/fushi_material_components.dart'
+    show kFushiHeaderOverflowMenuKey;
 import 'package:fushi/src/utils/components/glass/fushi_glass_scope.dart';
 import 'package:fushi_core/fushi_core.dart';
 import 'package:fushi_engine/srs/srs_builtin.dart';
@@ -28,6 +30,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../helpers/test_platform_services.dart';
 import 'srs_test_support.dart';
+import 'support/srs_write_settle.dart';
 
 const String _kGlossary =
     '<div class="yomitan-glossary"><ol><li data-dictionary="大辞林">'
@@ -42,12 +45,7 @@ Future<T> _db<T>(WidgetTester tester, Future<T> Function() body) async =>
     (await tester.runAsync(body)) as T;
 
 Future<void> _settle(WidgetTester tester, {int rounds = 12}) async {
-  for (int i = 0; i < rounds; i++) {
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 5)),
-    );
-    await tester.pump(const Duration(milliseconds: 60));
-  }
+  await srsSettle(tester, minRounds: rounds);
 }
 
 Future<SrsDbStore> _open(WidgetTester tester) async {
@@ -307,7 +305,17 @@ void main() {
         apple: apple,
       );
       expect(_key('srs-note-preview'), findsNothing);
-      await tester.tap(_key('srs_note_preview').first);
+      if (apple) {
+        // Apple iOS 窄顶栏只放得下一颗动作 + 「⋯」：保存是编辑器主操作、恒外露
+        // （alwaysVisible），预览 / 历史 / 删除收进「⋯」，从菜单打开预览。
+        expect(_key('srs_note_save'), findsOneWidget);
+        expect(_key('srs_note_preview'), findsNothing);
+        await tester.tap(find.byKey(kFushiHeaderOverflowMenuKey).first);
+        await _settle(tester);
+        await tester.tap(find.text(t.srs_note_types_preview).last);
+      } else {
+        await tester.tap(_key('srs_note_preview').first);
+      }
       await _settle(tester);
       expect(_key('srs-note-preview-sheet'), findsOneWidget);
       expect(_inPreview(find.textContaining('食べる')), findsWidgets);
@@ -373,8 +381,10 @@ void main() {
       '(大辞林) かよう（通う）',
     );
     await tester.pump();
-    await tester.tap(_key('srs_note_save').first);
-    await _settle(tester);
+    await srsUntilWritten(
+      tester,
+      () => tester.tap(_key('srs_note_save').first),
+    );
     final String saved = (await _db(
       tester,
       () => store.note(note),

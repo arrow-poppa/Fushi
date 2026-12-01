@@ -42,17 +42,22 @@ void main() {
       path,
       isMainProcess: false,
     );
-    expect(migrated.schemaVersion, 146);
+    expect(migrated.schemaVersion, kFushiDbSchemaVersion);
+    // 合集端点必须真实存在：v181 起重跑迁移会清掉指向不存在合集的连接（BUG-5457）。
+    final int collection = await migrated.createMediaCollection('A');
     await migrated.upsertManualMediaLink(
       relation: MediaLinkRelation.adaptation,
       from: book,
-      to: anime,
+      to: (kind: MediaLinkKind.videoCollection, key: '$collection'),
       at: 10,
     );
     await migrated.close();
 
     final sqlite.Database probe = sqlite.sqlite3.open(path);
-    expect(probe.select('PRAGMA user_version').first.values.first, 146);
+    expect(
+      probe.select('PRAGMA user_version').first.values.first,
+      kFushiDbSchemaVersion,
+    );
     expect(tableExists(probe, 'media_links'), isTrue);
     final Set<String> columns = <String>{
       for (final sqlite.Row r in probe.select(
@@ -71,6 +76,7 @@ void main() {
       'source',
       'confidence',
       'is_user_confirmed',
+      'confirmed_by',
       'reason',
       'created_at',
       'updated_at',

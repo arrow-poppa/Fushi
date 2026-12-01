@@ -209,11 +209,12 @@ fn c_abi_errors_are_codes_with_messages_not_panics() {
     assert!(unsafe { frwkv_model_load(bytes.as_ptr(), bytes.len() - 1) }.is_null());
 
     let handles = Handles::new(FRWKV_PRECISION_F32, 0);
-    for bad in [1, 16, -2] {
+    // 4 是 ABI 6 及以前的 int4（BUG-5594 删除）。
+    for bad in [1, 4, 16, -2] {
         assert!(unsafe { frwkv_runtime_new(handles.model, bad, 0) }.is_null());
         assert!(last_error().contains("precision"));
     }
-    // ABI 2：模型种类、int4 与按模型取推荐精度。
+    // ABI 2：模型种类与按模型取推荐精度。
     assert_eq!(
         unsafe { frwkv_model_kind(handles.model) },
         FRWKV_MODEL_LARGE
@@ -225,9 +226,6 @@ fn c_abi_errors_are_codes_with_messages_not_panics() {
     let runtime = unsafe { frwkv_runtime_new(handles.model, FRWKV_PRECISION_DEFAULT, 0) };
     assert!(!runtime.is_null());
     unsafe { frwkv_runtime_free(runtime) };
-    // 大模型不支持 int4（见 ModelKind::supports）。
-    assert!(unsafe { frwkv_runtime_new(handles.model, FRWKV_PRECISION_INT4, 0) }.is_null());
-    assert!(last_error().contains("int8"));
     assert!(unsafe { frwkv_runtime_new(std::ptr::null(), 0, 0) }.is_null());
 
     let good = FrwkvReview {
@@ -438,4 +436,43 @@ fn model_handle_can_be_freed_before_its_runtimes() {
         compare(&format!("step {index}"), a, &e, INT8_TOLERANCE);
     }
     unsafe { frwkv_runtime_free(runtime) };
+}
+
+/// `FrwkvReview::parse_rows` 读回 C 布局的字节（example 读 `.bin` 历史用的同一份解析）。
+#[test]
+fn parse_rows_reads_back_the_c_layout() {
+    let rows = [
+        FrwkvReview::from_input(&ReviewInput {
+            card_id: 7,
+            note_id: Some(70),
+            deck_id: Some(3),
+            preset_id: None,
+            ease: Some(3),
+            duration_millis: Some(4_200),
+            card_type: Some(2),
+            day_offset: Some(12),
+            current_elapsed_days: Some(4),
+            current_elapsed_seconds: Some(345_600),
+            is_query: false,
+        }),
+        FrwkvReview::from_input(&ReviewInput {
+            card_id: -9,
+            note_id: None,
+            deck_id: None,
+            preset_id: None,
+            is_query: false,
+            ease: None,
+            duration_millis: None,
+            card_type: None,
+            day_offset: None,
+            current_elapsed_days: None,
+            current_elapsed_seconds: None,
+        }),
+    ];
+    let bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), std::mem::size_of_val(&rows))
+    };
+    assert_eq!(FrwkvReview::parse_rows(bytes).unwrap(), rows);
+    assert!(FrwkvReview::parse_rows(&bytes[..79]).is_err());
+    assert!(FrwkvReview::parse_rows(&[]).unwrap().is_empty());
 }

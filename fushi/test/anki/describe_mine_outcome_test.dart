@@ -45,6 +45,26 @@ void main() {
       expect(r.message, isNot(t.card_exported(deck: 'Deck1')));
     });
 
+    test(
+      'BUG-4287 success + notice: one notice carries both, as a warning',
+      () {
+        final r = describeMineOutcome(
+          const MineOutcome.success(
+            deckName: 'Deck1',
+            notice: 'Save to was reset.',
+          ),
+        );
+        expect(r.success, isTrue);
+        expect(r.record, isTrue);
+        expect(
+          r.message,
+          '${t.card_exported(deck: 'Deck1')} Save to was reset.',
+        );
+        // 关掉「制卡成功提示」也要让用户知道落点变了。
+        expect(r.status, MineToastStatus.addedWithWarning);
+      },
+    );
+
     test('TODO-779 overwrite + audioWarning: 覆盖文案后追加音频失败提示', () {
       const reason = 'HTTP 500 for https://dict.example/a.mp3';
       final r = describeMineOutcome(
@@ -94,6 +114,22 @@ void main() {
         unnamed.message,
         t.srs_mining_background_queued(deck: t.srs_mining_target_srs),
       );
+    });
+
+    test('success 认不出牌组名：用不带牌组名的文案，不出空引号（反馈 OGj5irRpo7）', () {
+      for (final String? deck in <String?>[null, '', '  ']) {
+        final r = describeMineOutcome(MineOutcome.success(deckName: deck));
+        expect(r.message, t.card_exported_no_deck);
+        expect(r.detail, isNull);
+        final o = describeMineOutcome(
+          MineOutcome.success(deckName: deck),
+          overwrite: true,
+        );
+        expect(o.message, t.card_overwritten_no_deck);
+        expect(o.message, isNot(contains('『』')));
+        expect(o.status, MineToastStatus.overwritten);
+        expect(o.record, isFalse);
+      }
     });
 
     test('notConfigured: 未配置文案 + 不成功不记账', () {

@@ -2,7 +2,9 @@
 //!
 //! - 卡的牌组：血统继承的卡片标志（registers.rs `cards_group`）→ 笔记首选牌组 → 默认牌组；不在树里
 //!   （已删 / 还没同步到）的归默认牌组（`effectiveDeckOf`）。
-//! - 步长 / 最大间隔取卡所在牌组自己的；算法 / 参数 / 记忆率取最近一个 own 祖先（顶层恒为 own）。
+//! - 最大间隔取卡所在牌组自己的；算法 / 参数 / 记忆率 / 学习与重学步长取最近一个 own 祖先（顶层恒为 own）。
+//!   步长随参数继承（拍板 design-subdeck-steps-inherit）：「继承上级」的子牌组上写过的步长不生效，
+//!   「单独设置」后才用自己的。
 //! - 成环的父子关系：环上 ID 字典序最小的那个视为顶层。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -11,6 +13,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::registers::{card_lineage_flags, deck_view_of, register_value};
+use crate::store::study::{NewMix, ReviewOrder};
 use crate::sync2::id::Id;
 use crate::sync2::sched::{Config, MemAlg};
 
@@ -72,7 +75,7 @@ pub fn edits_of(
     Ok(out)
 }
 
-fn stored(v: &[(String, Option<i64>)]) -> Vec<crate::registers::StoredEdit<'_>> {
+pub(crate) fn stored(v: &[(String, Option<i64>)]) -> Vec<crate::registers::StoredEdit<'_>> {
     v.iter().map(|(j, s)| (j.as_str(), *s, None)).collect()
 }
 
@@ -93,22 +96,35 @@ impl DeckTree {
         let ids: Vec<String> = payloads.keys().cloned().collect();
         let edits = edits_of(conn, "deck", &ids)?;
         let empty = Vec::new();
-        let mut decks = HashMap::new();
+        let mut views = Vec::with_capacity(payloads.len());
         for (id, payload) in &payloads {
-            let view = deck_view_of(payload, &stored(edits.get(id).unwrap_or(&empty)))?;
+            views.push((
+                id.clone(),
+                deck_view_of(payload, &stored(edits.get(id).unwrap_or(&empty)))?,
+            ));
+        }
+        Ok(DeckTree::of_views(views, default_deck_id(profile)))
+    }
+
+    /// 由每个牌组的视图（`registers::deck_view_of` 的结果）拼树：已删除的（`da` 不为 null）不进树，父子关系按
+    /// [DeckTree::resolve_parents] 收拾。协议 3（[DeckTree::load]）与新代写命令（`store/gen4/cmd/writes.rs`）共用这
+    /// 一处，两边的树规则只有一份。
+    pub(crate) fn of_views(views: Vec<(String, Value)>, default_deck: String) -> DeckTree {
+        let mut decks = HashMap::new();
+        for (id, view) in views {
             if !view["da"].is_null() {
                 continue;
             }
             let parent = view["pa"].as_str().map(str::to_owned);
             let own = view["own"] == Value::Bool(true);
-            decks.insert(id.clone(), DeckNode { parent, own, view });
+            decks.insert(id, DeckNode { parent, own, view });
         }
         let mut tree = DeckTree {
             decks,
-            default_deck: default_deck_id(profile),
+            default_deck,
         };
         tree.resolve_parents();
-        Ok(tree)
+        tree
     }
 
     /// Dart `_resolveParents`：父不在树里 = 顶层；成环时环上最小 ID 视为顶层。
@@ -202,11 +218,35 @@ impl DeckTree {
     /// 只有明确写了 `ignoreLimit: true` 才算开；没有这个键的牌组与新建牌组都按每日复习上限截断）。
     pub fn ignores_review_limit(&self, deck: &str) -> bool {
         let id = self.effective(deck);
-        let Some(owner) = self.params_owner(&id) else {
-            return false;
-        };
-        Self::owner_uses_rwkv(owner)
-            && owner.view["rw"].get("ignoreLimit") == Some(&Value::Bool(true))
+        self.uses_rwkv(&id)
+            && self.params_owner(&id).is_some_and(|owner| {
+                owner.view["rw"].get("ignoreLimit") == Some(&Value::Bool(true))
+            })
+    }
+
+    /// 牌组按 RWKV 排程（参数归属的 own 祖先 `alg` 缺省 / 为 `"rwkv"`）。不能拿 [Self::config] 的 `alg` 判：
+    /// `MemAlg::of_wire` 把 `"rwkv"` 当 FSRS-7。
+    pub fn uses_rwkv(&self, deck: &str) -> bool {
+        let id = self.effective(deck);
+        self.params_owner(&id).is_some_and(Self::owner_uses_rwkv)
+    }
+
+    /// 从 [root] 出卡时的复习顺序（牌组寄存器 `reviewOrder`，视图键 `ro`）：随参数继承取 own 祖先的值；own 祖先
+    /// 按 RWKV 排程时整棵子树固定按可提取度（RWKV 一路的分数只有 R，别的键没有意义），寄存器里存的值照存不改。
+    pub(crate) fn review_order(&self, root: &str) -> ReviewOrder {
+        match self.params_owner(root) {
+            Some(owner) if Self::owner_uses_rwkv(owner) => ReviewOrder::Retrievability,
+            Some(owner) => ReviewOrder::from_wire(owner.view["ro"].as_str()),
+            None => ReviewOrder::default(),
+        }
+    }
+
+    /// 从 [root] 出卡时新卡与复习怎么排（牌组寄存器 `newMix`，视图键 `mx`），随参数继承取 own 祖先的值。
+    pub(crate) fn new_mix(&self, root: &str) -> NewMix {
+        NewMix::from_wire(
+            self.params_owner(root)
+                .and_then(|owner| owner.view["mx"].as_str()),
+        )
     }
 
     /// 某牌组复习时实际用的排程配置（`SrsDeckTree.schedulingConfig`）。
@@ -237,7 +277,8 @@ impl DeckTree {
         } else {
             Vec::new()
         };
-        // 没写过步长的 RWKV 牌组不用步长（`SrsDeckView.learnStepsFor`）。
+        // 步长与算法同一条继承：取 own 祖先上的（`SrsDeckTree.schedulingConfig`）；它没写过步长、又按 RWKV 排程时
+        // 不用步长（`SrsDeckView.learnStepsFor`）。
         let rwkv = Self::owner_uses_rwkv(owner);
         let pick = |v: &Value, default: &[f64]| {
             if rwkv && !v.is_array() {
@@ -247,8 +288,8 @@ impl DeckTree {
             }
         };
         Config {
-            learn_steps: pick(&me.view["ls"], &DEFAULT_LEARN),
-            relearn_steps: pick(&me.view["rs"], &DEFAULT_RELEARN),
+            learn_steps: pick(&owner.view["ls"], &DEFAULT_LEARN),
+            relearn_steps: pick(&owner.view["rs"], &DEFAULT_RELEARN),
             desired_retention: owner.view["ret"].as_f64().unwrap_or(0.8),
             max_interval: me.view["mi"].as_i64().unwrap_or(36500),
             alg,
@@ -281,15 +322,36 @@ pub fn card_deck(
     card: &str,
     note: Option<&str>,
 ) -> Result<String, String> {
+    let note_edits = match note {
+        Some(n) => Some(
+            edits_of(conn, "note", &[n.to_owned()])?
+                .remove(n)
+                .unwrap_or_default(),
+        ),
+        None => None,
+    };
+    card_deck_with(tree, card, note_edits, &mut |c| {
+        Ok(edits_of(conn, "card", &[c.to_owned()])?
+            .remove(c)
+            .unwrap_or_default())
+    })
+}
+
+/// [card_deck] 的规则本体：[note_edits] 是卡所属笔记的修改记录（没有笔记 = None），[card_edits] 给一张卡的修改记录。
+/// 协议 3（读投影表）与新代写命令（`store/gen4/cmd/writes.rs`，按别名类读索引）共用。
+pub(crate) fn card_deck_with(
+    tree: &DeckTree,
+    card: &str,
+    note_edits: Option<Vec<(String, Option<i64>)>>,
+    card_edits: &mut dyn FnMut(&str) -> Result<Vec<(String, Option<i64>)>, String>,
+) -> Result<String, String> {
     // 血统：沿 historyFrom 前身（广度优先，最多 256 张）。先一次取全血统的记录。
     let mut lineage = vec![card.to_owned()];
     let mut i = 0;
     let mut by_card: HashMap<String, Vec<(String, Option<i64>)>> = HashMap::new();
     while i < lineage.len() && lineage.len() < 256 {
         let c = lineage[i].clone();
-        let es = edits_of(conn, "card", std::slice::from_ref(&c))?
-            .remove(&c)
-            .unwrap_or_default();
+        let es = card_edits(&c)?;
         for p in predecessors(&es) {
             if !lineage.contains(&p) {
                 lineage.push(p);
@@ -298,15 +360,10 @@ pub fn card_deck(
         by_card.insert(c, es);
         i += 1;
     }
-    let note_deck = match note {
-        Some(n) => {
-            let es = edits_of(conn, "note", &[n.to_owned()])?
-                .remove(n)
-                .unwrap_or_default();
-            register_value(&stored(&es), "deck")?
-                .as_str()
-                .map(str::to_owned)
-        }
+    let note_deck = match note_edits {
+        Some(es) => register_value(&stored(&es), "deck")?
+            .as_str()
+            .map(str::to_owned),
         None => None,
     };
     let cards: Vec<(String, Vec<crate::registers::StoredEdit<'_>>)> = lineage
@@ -377,4 +434,73 @@ pub fn successors(conn: &Connection, card: &str) -> Result<Vec<String>, String> 
     }
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tree(views: Vec<(&str, Value)>) -> DeckTree {
+        DeckTree::of_views(
+            views
+                .into_iter()
+                .map(|(id, v)| (id.to_owned(), v))
+                .collect(),
+            "root".to_owned(),
+        )
+    }
+
+    /// 用户报的场景：Anki 导入时子牌组写上了重学步长 [10]，父牌组之后改成 RWKV、没写步长。继承上级的子牌组
+    /// 跟着父牌组不用步长（按 Again 不进重学），单独设置的子牌组仍用自己的。
+    #[test]
+    fn learn_and_relearn_steps_follow_the_params_owner() {
+        let t = tree(vec![
+            ("root", json!({"own": true, "alg": "rwkv", "da": null})),
+            (
+                "inherit",
+                json!({"pa": "root", "own": false, "ls": [1.0, 10.0], "rs": [10.0], "mi": 99, "da": null}),
+            ),
+            (
+                "grandchild",
+                json!({"pa": "inherit", "own": false, "ls": [3.0], "rs": [7.0], "da": null}),
+            ),
+            (
+                "own",
+                json!({"pa": "root", "own": true, "alg": "fsrs7", "ls": [2.0], "rs": [5.0], "da": null}),
+            ),
+            (
+                "under_own",
+                json!({"pa": "own", "own": false, "rs": [30.0], "da": null}),
+            ),
+        ]);
+        let c = t.config("inherit");
+        assert!(c.learn_steps.is_empty());
+        assert!(c.relearn_steps.is_empty());
+        assert_eq!(c.max_interval, 99, "最大间隔仍是牌组自己的");
+        let c = t.config("grandchild");
+        assert!(c.learn_steps.is_empty());
+        assert!(c.relearn_steps.is_empty());
+        let c = t.config("own");
+        assert_eq!(c.learn_steps, vec![2.0]);
+        assert_eq!(c.relearn_steps, vec![5.0]);
+        let c = t.config("under_own");
+        assert_eq!(c.learn_steps, vec![2.0]);
+        assert_eq!(c.relearn_steps, vec![5.0]);
+    }
+
+    /// own 祖先是 FSRS、没写过步长：继承的子牌组用 FSRS 默认步长，不用自己写过的。
+    #[test]
+    fn an_fsrs_owner_without_steps_gives_inheriting_children_the_defaults() {
+        let t = tree(vec![
+            ("root", json!({"own": true, "alg": "fsrs7", "da": null})),
+            (
+                "kid",
+                json!({"pa": "root", "own": false, "ls": [], "rs": [], "da": null}),
+            ),
+        ]);
+        let c = t.config("kid");
+        assert_eq!(c.learn_steps, DEFAULT_LEARN.to_vec());
+        assert_eq!(c.relearn_steps, DEFAULT_RELEARN.to_vec());
+    }
 }

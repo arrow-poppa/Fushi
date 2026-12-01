@@ -73,7 +73,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.6'
+          flutter-version: '3.50.0'
           channel: stable
 
       # pdfium_dart 的 build hook 每个新 runner 都会去 GitHub 下 PDFium；与 main.yml

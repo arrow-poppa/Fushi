@@ -3,7 +3,7 @@
 // 1. 复习页不能永远停在「等 RWKV」：
 //    a. 竞态——「就绪」事件在 `_loadNext` 等排队结果时就来了（那时 `_finished` 还是 false，事件被丢掉），
 //       之后再也没有就绪事件。pending 落定时要当场看一次服务，已就绪就重排。
-//    b. 服务就绪但打分失败——服务转「出错」（`SrsRwkvService._scoringFailed`，engine 测试覆盖），复习页
+//    b. 服务就绪但打分失败——服务转「出错」（RWKV 排程内核，engine 的 srs_rwkv_service_test 覆盖），复习页
 //       给出错误与「重试」，重试就绪后自动出卡，而不是一页静默的空白。
 // 2. 牌组列表 / 首页：RWKV 牌组的到期数在等 RWKV 时显示「准备中」而不是 0；RWKV 就绪后列表自己重读。
 //
@@ -22,7 +22,7 @@ import 'package:fushi/src/pages/implementations/home_nav_peek.dart';
 import 'package:fushi/src/pages/implementations/srs/srs_card_face.dart';
 import 'package:fushi/src/pages/implementations/srs/srs_review_page.dart';
 import 'package:fushi/src/pages/implementations/srs/srs_ui.dart';
-import 'package:fushi/src/srs/srs_media_store.dart';
+import 'package:fushi_engine/srs/srs_media_store.dart';
 import 'package:fushi/src/srs/srs_providers.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_platform.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_scope.dart';
@@ -111,12 +111,7 @@ class _FakeRwkvService extends SrsRwkvService {
 }
 
 Future<void> _settle(WidgetTester tester, {int rounds = 16}) async {
-  for (int i = 0; i < rounds; i++) {
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 5)),
-    );
-    await tester.pump(const Duration(milliseconds: 60));
-  }
+  await srsSettle(tester, minRounds: rounds);
 }
 
 /// 复习页的排队 / 读卡 / 渲染是真异步（原生库 + 内存库），完成要多少墙钟取决于机器负载：固定轮数的
@@ -436,6 +431,84 @@ void main() {
     expect(find.text('—'), findsNothing);
     expect(find.textContaining('≈'), findsNothing);
   });
+
+  testWidgets(
+    '启动竞态（BUG-5482）：库已交出、RWKV 服务还没挂上时列表显示「准备中」，不按 FSRS 到期日数；挂上就绪后自己重读',
+    (WidgetTester tester) async {
+      final (FushiDatabase db, SrsDbStore store) = (await tester.runAsync(
+        () => _storeWithReviewCards(2),
+      ))!;
+      addTearDown(() => tester.runAsync(db.close));
+      // 两张卡按存下的 FSRS-7 到期日都已到期：退回到期日排队的话列表会数出 2（重启后的 959 就是这么来的）。
+      await tester.runAsync(() async {
+        for (final SrsCardCacheRow c in await store.allCardRows()) {
+          await store.setDueDay(c.id, 0);
+        }
+      });
+      final SrsDeckSummary fsrsFallback = (await tester.runAsync(
+        () => store.deckSummaries(),
+      ))!.singleWhere((SrsDeckSummary d) => d.deck.id == store.defaultDeckId);
+      expect(
+        fsrsFallback.reviewCount,
+        2,
+        reason: '对照：没有 RWKV 运行时的宿主（离线工具）照旧按到期日排',
+      );
+
+      // app 的接线：库交出之前声明有 RWKV 运行时（srsStoreProvider），服务稍后才挂上。
+      store.hostsRwkv = true;
+      final _FakeRwkvService rwkv = _FakeRwkvService(
+        store: store,
+        dir: Directory.systemTemp.createTempSync('srs_rwkv_startup'),
+      );
+      addTearDown(() => tester.runAsync(rwkv.close));
+      final Completer<void> attach = Completer<void>();
+      final ProviderContainer container = ProviderContainer(
+        overrides: <Override>[
+          appProvider.overrideWith(
+            (Ref ref) => AppModel(testPlatformServices()),
+          ),
+          srsStoreProvider.overrideWith((Ref ref) async => store),
+          srsRwkvServiceProvider.overrideWith((Ref ref) async {
+            await attach.future;
+            store.rwkv = rwkv;
+            unawaited(rwkv.start());
+            return rwkv;
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+      // 只在 runAsync 里读：provider 的构建要真异步（库 / 内核），在假时钟的 zone 里起步会永远等不到。
+      final SrsDeckListData early = (await tester.runAsync<SrsDeckListData?>(
+        () => container.read(srsDeckListProvider.future),
+      ))!;
+      final SrsDeckSummary before = early.decks.singleWhere(
+        (SrsDeckSummary d) => d.deck.id == store.defaultDeckId,
+      );
+      expect(store.rwkv, isNull, reason: '服务还没挂上');
+      expect(before.reviewCount, 0, reason: '不按 FSRS-7 到期日数');
+      expect(before.rwkvPending, isTrue);
+
+      attach.complete();
+      final SrsDeckSummary after = (await tester.runAsync<SrsDeckSummary>(
+        () async {
+          // RWKV 就绪不是 store 的写入（不推进修订号）：列表要自己等它、重读成 RWKV 的计数。
+          for (int i = 0; i < 200; i++) {
+            final SrsDeckListData d = (await container.read(
+              srsDeckListProvider.future,
+            ))!;
+            final SrsDeckSummary root = d.decks.singleWhere(
+              (SrsDeckSummary x) => x.deck.id == store.defaultDeckId,
+            );
+            if (!root.rwkvPending) return root;
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          fail('RWKV 挂上并就绪后列表仍停在「准备中」');
+        },
+      ))!;
+      expect(after.reviewCount, 2);
+      expect(after.rwkvScheduled, isTrue);
+    },
+  );
 
   test('准备中：到期一格的文字跟「(准备中)」，到期 0 不写成「到期 0」', () {
     expect(

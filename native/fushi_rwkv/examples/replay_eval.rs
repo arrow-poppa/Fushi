@@ -6,7 +6,7 @@
 //! 走的是部署路径（本库的特征构造器、ID 编码、批量回放），不是训练仓库的打分器。
 //!
 //! cargo run --release --example replay_eval -- <large.bin> <small.bin> <dir> <config,...> [user ...]
-//!   config：large:f32 / large:int8 / large:int4 / small:f32 / small:int8 / small:int4
+//!   config：large:f32 / large:int8 / small:f32 / small:int8
 //!   不给 user 时评测目录里全部 *.bin（按文件大小升序）。
 //! 输出每用户每配置一行 TSV：user rows scored logloss seconds peak_card peak_note peak_user nonfinite
 
@@ -16,28 +16,7 @@ use std::time::Instant;
 use fushi_rwkv::{FrwkvReview, Model, RwkvRuntime, StatePrecision};
 
 fn read_rows(path: &Path) -> Vec<FrwkvReview> {
-    let bytes = std::fs::read(path).unwrap();
-    assert_eq!(bytes.len() % 80, 0, "{}", path.display());
-    bytes
-        .chunks_exact(80)
-        .map(|b| {
-            let i = |k: usize| i64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap());
-            FrwkvReview {
-                card_id: i(0),
-                note_id: i(1),
-                deck_id: i(2),
-                preset_id: i(3),
-                duration_millis: i(4),
-                card_type: i(5),
-                day_offset: i(6),
-                elapsed_days: i(7),
-                elapsed_seconds: i(8),
-                present: u32::from_le_bytes(b[72..76].try_into().unwrap()),
-                ease: b[76],
-                reserved: [0; 3],
-            }
-        })
-        .collect()
+    FrwkvReview::parse_rows(&std::fs::read(path).unwrap()).unwrap()
 }
 
 fn main() {
@@ -57,7 +36,6 @@ fn main() {
             let precision = match precision {
                 "f32" => StatePrecision::F32,
                 "int8" => StatePrecision::Int8,
-                "int4" => StatePrecision::Int4,
                 other => panic!("unknown precision {other}"),
             };
             (config.to_owned(), model, precision)

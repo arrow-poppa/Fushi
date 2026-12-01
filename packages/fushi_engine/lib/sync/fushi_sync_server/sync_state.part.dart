@@ -47,10 +47,11 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
     if (svc == null) return shelf.Response.notFound('Library service off');
 
     switch (method) {
+      // HBK-AUDIT-028：快照的组装、裁剪、折叠与 JSON 编 / 解码都在 host 服务的
+      // 后台所有者里做（app 里 host 与 UI 同一个 isolate），这里只搬字节。
       case 'GET':
-        final AggregateSnapshot snapshot = await svc.getAggregateSnapshot();
         return shelf.Response.ok(
-          jsonEncode(snapshot.toJson()),
+          await svc.getAggregateBody(),
           // charset=utf-8 必带：快照里的书名/标题/义项含 CJK，client 用
           // package:http `.body` 默认按 latin1 解码会乱码（同 _jsonResponse）。
           headers: <String, String>{
@@ -58,11 +59,15 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
           },
         );
       case 'PUT':
-        final Map<String, dynamic>? json = await readJsonObjectBody(request);
-        if (json == null) return shelf.Response(400, body: 'Invalid JSON');
-        // fromJson 容错：未知高版本 / 缺字段 / 坏行降级为空或跳过，绝不抛。
-        final AggregateSnapshot snapshot = AggregateSnapshot.fromJson(json);
-        await svc.applyAggregateSnapshot(snapshot);
+        final Uint8List body = await readBoundedRequestBody(
+          request.read(),
+          declaredLength: request.contentLength,
+          maxBytes: kInterconnectJsonBodyMaxBytes,
+        );
+        // 非法 UTF-8 / JSON、顶层不是 object（含空体）→ false，什么都没写。
+        if (!await svc.applyAggregateBody(body)) {
+          return shelf.Response(400, body: 'Invalid JSON');
+        }
         return shelf.Response(200);
       default:
         return shelf.Response(405);
@@ -88,6 +93,14 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
   ) async {
     final FushiLibraryHostService? svc = _libraryService;
     if (svc == null) return shelf.Response.notFound('Library service off');
+    if (svc is HostManifestBodyHost) {
+      return _handleManifestBody(
+        request,
+        method,
+        svc as HostManifestBodyHost,
+        HostManifestKind.collections,
+      );
+    }
 
     switch (method) {
       case 'GET':
@@ -123,6 +136,63 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
     }
   }
 
+  /// 清单端点（合集 / 标签 / 作品图谱）的字节进字节出路径：读库、合并、JSON
+  /// 编解码都在 host 服务的后台所有者里做（`host_manifest_bodies.dart`），这里只搬
+  /// 字节——app 当 host 时本 isolate 就是 UI isolate。
+  ///
+  /// GET 带弱 ETag（`W/"…"`，gzip 与明文共用，见 [weakContentEtag]）；请求带的
+  /// `If-None-Match` 按弱比较命中就回 304 空体（老 client 不发这个头，照旧拿 200
+  /// 全量）。POST 回并入后的清单，与旧对象接口同形（400 文案一致）。
+  Future<shelf.Response> _handleManifestBody(
+    shelf.Request request,
+    String method,
+    HostManifestBodyHost host,
+    HostManifestKind kind,
+  ) async {
+    switch (method) {
+      case 'GET':
+        final HostManifestBody body = await host.getManifestBody(kind);
+        final Map<String, String> headers = <String, String>{
+          'ETag': body.etag,
+          // 允许对端缓存，但每次都要带 ETag 回来问（清单随时会变）。
+          'Cache-Control': 'no-cache',
+        };
+        if (ifNoneMatchHits(request.headers['if-none-match'], body.etag)) {
+          return shelf.Response.notModified(headers: headers);
+        }
+        return shelf.Response.ok(
+          body.bytes,
+          headers: <String, String>{
+            ...headers,
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+        );
+      case 'POST':
+        final Uint8List bytes = await readBoundedRequestBody(
+          request.read(),
+          declaredLength: request.contentLength,
+          maxBytes: kInterconnectJsonBodyMaxBytes,
+        );
+        switch (await host.mergeManifestBody(
+          kind,
+          bytes,
+          encodingName: request.encoding?.name,
+        )) {
+          case HostManifestRejected(:final String message):
+            return shelf.Response(400, body: message);
+          case HostManifestMerged(bytes: final Uint8List merged):
+            return shelf.Response.ok(
+              merged,
+              headers: const <String, String>{
+                'Content-Type': 'application/json; charset=utf-8',
+              },
+            );
+        }
+      default:
+        return shelf.Response(405);
+    }
+  }
+
   /// 标签清单跨设备 live 端点（互联标签同步，`tag_sync.dart`）。
   ///
   /// GET /api/library/tags — host 全部宿主的标签时钟清单；
@@ -138,6 +208,14 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
     final Object? svc = _libraryService;
     if (svc is! TagSyncHost) return shelf.Response.notFound('Tag sync off');
     final TagSyncHost host = svc;
+    if (svc is HostManifestBodyHost) {
+      return _handleManifestBody(
+        request,
+        method,
+        svc as HostManifestBodyHost,
+        HostManifestKind.tags,
+      );
+    }
     const Map<String, String> jsonHeaders = <String, String>{
       'Content-Type': 'application/json; charset=utf-8',
     };
@@ -179,6 +257,14 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
       return shelf.Response.notFound('Media link sync off');
     }
     final MediaLinkSyncHost host = svc;
+    if (svc is HostManifestBodyHost) {
+      return _handleManifestBody(
+        request,
+        method,
+        svc as HostManifestBodyHost,
+        HostManifestKind.mediaLinks,
+      );
+    }
     const Map<String, String> jsonHeaders = <String, String>{
       'Content-Type': 'application/json; charset=utf-8',
     };
@@ -202,6 +288,54 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
           incoming,
         );
         return shelf.Response.ok(merged.canonicalJson(), headers: jsonHeaders);
+      default:
+        return shelf.Response(405);
+    }
+  }
+
+  /// 在线源条目清单跨设备端点（`online_library_sync.dart`）。
+  ///
+  /// GET — `{"manifests": [...]}`：host 自己的清单（app 当 host）+ 信箱里各设备的；
+  /// PUT / POST — 一台设备的清单（`deviceId` 必填），host 存进信箱、app 当 host 时
+  /// 并进自己的库，回 204。host 不实现 [OnlineLibrarySyncHost] → 404。
+  Future<shelf.Response> _handleLibraryOnlineItems(
+    shelf.Request request,
+    String method,
+  ) async {
+    final Object? svc = _libraryService;
+    if (svc is! OnlineLibrarySyncHost) {
+      return shelf.Response.notFound('Online library sync off');
+    }
+    final OnlineLibrarySyncHost host = svc;
+    switch (method) {
+      case 'GET':
+        final List<OnlineLibraryManifest> manifests = await host
+            .getOnlineLibraryManifests();
+        return shelf.Response.ok(
+          jsonEncode(<String, Object?>{
+            'manifests': <Map<String, dynamic>>[
+              for (final OnlineLibraryManifest m in manifests) m.toJson(),
+            ],
+          }),
+          headers: const <String, String>{
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+        );
+      case 'PUT':
+      case 'POST':
+        final Map<String, dynamic>? json = await readJsonObjectBody(request);
+        if (json == null) return shelf.Response(400, body: 'Invalid JSON');
+        final OnlineLibraryManifest incoming;
+        try {
+          incoming = OnlineLibraryManifest.fromJson(json);
+        } on FormatException catch (e) {
+          return shelf.Response(400, body: 'Invalid manifest: $e');
+        }
+        if (incoming.deviceId.isEmpty) {
+          return shelf.Response(400, body: 'Missing deviceId');
+        }
+        await host.putOnlineLibraryManifest(incoming);
+        return shelf.Response(204);
       default:
         return shelf.Response(405);
     }
@@ -262,10 +396,14 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
   ) async {
     if (method != 'GET' && method != 'PUT') return shelf.Response(405);
     if (_securityContext == null) {
-      return shelf.Response.forbidden('HTTPS required for profile transfer');
+      return _interconnectProfileDenied(
+        InterconnectProfileDenial.httpsRequired,
+      );
     }
     if (!await _validatePeerAuth(request.headers['authorization'])) {
-      return shelf.Response.forbidden('Paired-device token required');
+      return _interconnectProfileDenied(
+        InterconnectProfileDenial.peerTokenRequired,
+      );
     }
     final FushiLibraryHostService? library = _libraryService;
     if (library is! InterconnectProfileHost) {
@@ -273,15 +411,18 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
     }
     final InterconnectProfileHost host = library as InterconnectProfileHost;
     if (!await host.isInterconnectProfileTransferEnabled()) {
-      return shelf.Response.forbidden('Profile transfer disabled on host');
+      return _interconnectProfileDenied(InterconnectProfileDenial.disabled);
     }
     if (method == 'GET') {
       final String json;
       try {
         json = await host.exportInterconnectProfile();
       } on InterconnectProfileUnavailableException catch (e) {
-        // 懂端点、开关开着、只是眼下没东西可给：409 带原因，client 如实报给用户。
-        return shelf.Response(409, body: e.message);
+        // 懂端点、开关开着、只是眼下没东西可给：409 带结构化码，client 如实报给用户。
+        engineLog.logDiagnostic('InterconnectProfile', e.message);
+        return _interconnectProfileDenied(
+          InterconnectProfileDenial.unavailable,
+        );
       }
       return shelf.Response.ok(
         json,
@@ -291,7 +432,7 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
         },
       );
     }
-    final String body = await request.readAsString();
+    final String body = await readBoundedBodyString(request);
     if (body.trim().isEmpty) {
       return shelf.Response(400, body: 'Empty profile payload');
     }
@@ -304,6 +445,18 @@ extension _FushiSyncServerSyncState on FushiSyncServer {
       return shelf.Response(400, body: 'Invalid profile payload: ${e.message}');
     }
   }
+
+  /// 配置搬运的拒绝响应：`{"error": code}`（反馈 G-ebgSnoK8：不再回英文自由文本，
+  /// client 按码给本地化原因）。
+  shelf.Response _interconnectProfileDenied(InterconnectProfileDenial denial) =>
+      shelf.Response(
+        denial.httpStatus,
+        body: interconnectProfileDenialBody(denial),
+        headers: const <String, String>{
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      );
 
   /// GET `/api/tombstones`：列 host 全部删除墓碑为 JSON 数组，供 client 拉取后与本地
   /// 在库键求交、弹逐条确认删本地（显式确认式删除传播，host→client 消费方向）。走已配对

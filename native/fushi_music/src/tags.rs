@@ -36,6 +36,33 @@ pub fn is_audio_extension(ext: &str) -> bool {
     AUDIO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
+/// 曲库也收的视频容器（小写，不带点）：音乐来源目录里的本地 MV（拍板台 jeNKF9u0WJ，
+/// 维护者 2026-11-16 选 A「音乐库接受视频容器」）。曲库里它们和歌曲一样排队、只放音轨
+/// （音乐引擎 libmpv `vid=no`）；看画面交给视频播放页（ASS 特效字幕 / 暂停识别画面文字）。
+///
+/// = Dart 侧 `kVideoExtensions`（`packages/fushi_engine/lib/media/media_extensions.dart`）
+/// 去掉 `mp4` 再去点号——`mp4` 已在 [AUDIO_EXTENSIONS]。守卫测试
+/// `fushi/test/build/music_audio_extensions_rust_parity_guard_test.dart` 读本表文本钉死同步。
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mkv", "avi", "mov", "webm", "m4v", "ts", "m2ts", "mts", "flv", "wmv", "mpg", "mpeg", "ogv",
+    "rmvb", "rm", "vob",
+];
+
+pub fn is_video_extension(ext: &str) -> bool {
+    VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+/// 曲库扫描收不收这个扩展名：音频，或音乐来源里的视频容器（本地 MV）。
+pub fn is_track_extension(ext: &str) -> bool {
+    is_audio_extension(ext) || is_video_extension(ext)
+}
+
+/// lofty 能按 ISO BMFF 读标签 / 时长的视频容器；其余视频容器 lofty 不认（Matroska /
+/// AVI / MPEG-PS / TS ...），有的还会被误嗅成 MPEG 音频或 Ogg 流，直接按扩展名退化。
+fn video_container_lofty_readable(ext: &str) -> bool {
+    matches!(ext, "m4v" | "mov")
+}
+
 /// 一个文件的标签与属性（CUE 虚拟曲目在此基础上覆盖曲目级字段）。
 #[derive(Debug, Clone, Default)]
 pub struct FileMeta {
@@ -378,17 +405,55 @@ pub fn read_meta_from<R: Read + Seek>(
         return Ok((meta, None));
     }
 
+    if is_video_extension(ext) {
+        if !video_container_lofty_readable(ext) {
+            return Ok((meta_from_extension(ext), None));
+        }
+        // m4v / mov：能读就读（标题、艺人、时长）；读不出也照收——这是一段 MV 而不是
+        // 「读不出标签的坏音频文件」，标题由调用方用文件名补。
+        return Ok(read_lofty(reader, ext, want_cover)
+            .unwrap_or_else(|_| (meta_from_extension(ext), None)));
+    }
+
+    read_lofty(reader, ext, want_cover)
+}
+
+/// lofty 通路（[read_meta_from] 的通用分支）。
+fn read_lofty<R: Read + Seek>(
+    reader: &mut R,
+    ext: &str,
+    want_cover: bool,
+) -> Result<(FileMeta, Option<Vec<u8>>), String> {
     reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let probe = Probe::new(&mut *reader)
         .options(ParseOptions::new())
         .guess_file_type()
         .map_err(|e| e.to_string())?;
-    let Some(file_type) = probe.file_type() else {
-        return Ok((meta_from_extension(ext), None));
+    let (file_type, tagged) = match probe.file_type() {
+        // 内容嗅探认出了类型：解析失败（坏文件 / 截断 / 伪装扩展名）如实报错——扫描器记一条
+        // 错误记录、不入库，不把读不出来的东西当成「无标签的歌」塞进曲库。
+        Some(file_type) => (file_type, probe.read().map_err(|e| e.to_string())?),
+        None => {
+            drop(probe);
+            let Some(hint) = FileType::from_ext(ext) else {
+                return Ok((meta_from_extension(ext), None));
+            };
+            // 嗅探认不出时按扩展名的类型再读一次（BUG-5540）：ID3v2 标签后跟着超过
+            // `max_junk_bytes`（1 KiB）填充的 MP3 找不到帧同步，只靠嗅探整首歌退成字段全空
+            // （艺人 / 专辑 / 码率 / 列表封面都丢，「继续收听」走 embedded_cover 却有封面）。
+            // 这一次读不出来（0 字节 / 并非该格式）照旧退回扩展名推断，与只靠嗅探时同语义：
+            // 嗅探都认不出的文件不升级成扫描错误。
+            reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            match Probe::new(&mut *reader)
+                .options(ParseOptions::new())
+                .set_file_type(hint)
+                .read()
+            {
+                Ok(tagged) => (hint, tagged),
+                Err(_) => return Ok((meta_from_extension(ext), None)),
+            }
+        }
     };
-    // 解析失败（坏文件 / 截断 / 伪装扩展名）如实报错：扫描器记一条错误记录、不入库，
-    // 不把读不出来的东西当成「无标签的歌」塞进曲库。
-    let tagged = probe.read().map_err(|e| e.to_string())?;
 
     let (mut codec, mut lossless) = codec_of(file_type);
     let mut mp4_chapters: Vec<Mp4Chapter> = Vec::new();
@@ -498,7 +563,8 @@ pub fn read_meta_from<R: Read + Seek>(
 }
 
 /// lofty 认不出的容器（TAK / TTA / MKA ...）：扩展名定编码，其余留空（标题由调用方用
-/// 文件名补）。
+/// 文件名补）。视频容器（[VIDEO_EXTENSIONS]）不知道里面是什么音频编码，编码记 `unknown`
+/// （格式徽章不显示），不冒充 MKA。
 pub fn meta_from_extension(ext: &str) -> FileMeta {
     let (codec, lossless) = codec_of_extension(ext).unwrap_or(("unknown", false));
     FileMeta {
@@ -692,6 +758,55 @@ mod tests {
         assert!(fields.contains(&("artist".to_owned(), "ヨルシカ".to_owned())));
     }
 
+    /// EMjx7gJftH（GitHub #3352《鬼ごっこ》）：ID3v2 标签之后、首个 MPEG 帧之前有 2 KiB 零填充
+    /// （超出标签头声明的长度，lofty 嗅探只看 1 KiB 就找不到帧同步）。read_lofty 要按扩展名兜底，
+    /// 照样读出标签、码率与内嵌封面，不退成字段全空。
+    #[test]
+    fn mp3_with_junk_after_id3v2_beyond_sniff_window_still_reads_tags() {
+        let mut apic = b"APIC".to_vec();
+        let body: Vec<u8> = [&[0u8][..], b"image/png\0", &[3u8], b"\0", b"\x89PNGfake"].concat();
+        apic.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        apic.extend_from_slice(&[0, 0]);
+        apic.extend(body);
+        let mut file = id3v23(&[
+            latin1_frame(b"TIT2", b"Onigokko"),
+            latin1_frame(b"TPE1", b"Haruno"),
+            latin1_frame(b"TALB", b"Tag Album"),
+            apic,
+        ]);
+        file.extend(vec![0u8; 2048]);
+        file.extend(bare_mpeg_frames());
+
+        // 前提：纯内容嗅探确实认不出（否则这条用例测不到扩展名兜底）。
+        let sniffed = Probe::new(std::io::Cursor::new(file.clone()))
+            .guess_file_type()
+            .unwrap();
+        assert_eq!(sniffed.file_type(), None);
+
+        let p = write_temp("junk_after_id3.mp3", &file);
+        let meta = read_file_meta(&p).unwrap();
+        assert_eq!(meta.codec.as_deref(), Some("mp3"));
+        assert_eq!(meta.title.as_deref(), Some("Onigokko"));
+        assert_eq!(meta.artists, vec!["Haruno".to_owned()]);
+        assert_eq!(meta.album.as_deref(), Some("Tag Album"));
+        assert!(meta.bitrate_kbps.is_some_and(|b| b > 0));
+        assert!(meta.has_embedded_cover);
+        // 远程曲目走读取器版本，同一判据。
+        let (_, cover) = read_meta_from(&mut std::io::Cursor::new(file), "mp3", true).unwrap();
+        assert_eq!(cover.as_deref(), Some(&b"\x89PNGfake"[..]));
+    }
+
+    /// 嗅探认不出、按扩展名再读也读不出的文件（0 字节的 `.flac` / `.mp3`，视频特典夹具就是
+    /// `touch` 出来的）维持修前语义：退回扩展名推断、不报扫描错误。
+    #[test]
+    fn empty_audio_file_falls_back_to_extension_meta() {
+        for (name, ext) in [("empty.flac", "flac"), ("empty.mp3", "mp3")] {
+            let p = write_temp(name, &[]);
+            let meta = read_file_meta(&p).expect(name);
+            assert_eq!(meta.codec, meta_from_extension(ext).codec, "{name}");
+        }
+    }
+
     #[test]
     fn id3v2_latin1_frames_with_real_latin1_text_stay_latin1() {
         let mut file = id3v23(&[
@@ -724,5 +839,40 @@ mod tests {
         assert_eq!(meta.title.as_deref(), Some("夜に駆ける"));
         assert_eq!(meta.artists, vec!["ヨルシカ".to_owned()]);
         assert_eq!(meta.album.as_deref(), Some("だから僕は"));
+    }
+
+    #[test]
+    fn video_containers_are_library_tracks_without_lofty() {
+        // 拍板台 jeNKF9u0WJ：音乐来源里的本地 MV（mkv 等）进曲库。
+        for ext in [
+            "mkv", "MKV", "webm", "m4v", "mov", "ts", "ogv", "mp4", "flac",
+        ] {
+            assert!(is_track_extension(ext), "{ext}");
+        }
+        assert!(!is_track_extension("png"));
+        assert!(!is_track_extension("srt"));
+        // 视频容器与音频表两两不相交（mp4 只在音频表里）。
+        for v in VIDEO_EXTENSIONS {
+            assert!(!AUDIO_EXTENSIONS.contains(v), "{v} 在两张表里");
+        }
+
+        // Matroska：EBML 头。lofty 不认，按扩展名退化，编码不冒充 MKA。
+        let mut mkv = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01];
+        mkv.extend(vec![0u8; 64]);
+        let (meta, cover) = read_meta_from(&mut std::io::Cursor::new(mkv), "mkv", true).unwrap();
+        assert_eq!(meta.codec.as_deref(), Some("unknown"));
+        assert!(meta.title.is_none());
+        assert!(cover.is_none());
+
+        // Ogg Theora：lofty 认得 Ogg 外壳但不认 Theora，走 lofty 会报错丢文件；视频容器
+        // 不进 lofty。
+        let mut ogv = b"OggS".to_vec();
+        ogv.extend(vec![0u8; 64]);
+        assert!(read_meta_from(&mut std::io::Cursor::new(ogv), "ogv", false).is_ok());
+
+        // m4v 走 lofty；读不出（这里是垃圾字节）也照收，不当坏文件报错。
+        let (m4v, _) =
+            read_meta_from(&mut std::io::Cursor::new(vec![0u8; 64]), "m4v", false).unwrap();
+        assert_eq!(m4v.codec.as_deref(), Some("unknown"));
     }
 }

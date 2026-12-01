@@ -3,7 +3,49 @@
 // （extension 方案在此翻车过）；私有 mixin 不进公共 API 面。
 part of 'database.dart';
 
-mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
+/// [FushiDatabase.removeFromCollectionAutomatically] 的结果。
+enum CollectionAutoRemoveResult {
+  /// 已移出（写了成员墓碑，合集所有权不变）。
+  removed,
+
+  /// 成员行是用户亲手放进来的（`pinned_by_user`），拒绝移出。
+  pinned,
+
+  /// 不是这个合集的成员，什么也没做。
+  notMember,
+}
+
+/// 一条「收养远端主合集成员」请求（[FushiDatabase.adoptRemoteCollectionMember] /
+/// [FushiDatabase.adoptRemoteCollectionMembers] 的参数，字段语义见前者）。
+final class RemoteCollectionMemberAdoption {
+  const RemoteCollectionMemberAdoption({
+    required this.name,
+    required this.collectionType,
+    required this.mediaType,
+    required this.remoteEntryKey,
+    required this.sortIndex,
+    this.localEntryKey,
+    this.userIntent = false,
+    this.organizerRemovedKeys = const <String, int>{},
+  });
+
+  final String name;
+  final String collectionType;
+  final MediaKind mediaType;
+  final String remoteEntryKey;
+  final int sortIndex;
+  final String? localEntryKey;
+  final bool userIntent;
+
+  /// 只在 [userIntent] 时生效：条目键 → 那次 AI 整理自动移出所在运行的结束时刻
+  /// （毫秒，见 [FushiDatabase.adoptRemoteCollectionMember]）。
+  final Map<String, int> organizerRemovedKeys;
+
+  /// 落成成员行的键：本机有入库行时是本机键，否则是远端占位键。
+  String get targetEntryKey => localEntryKey ?? remoteEntryKey;
+}
+
+mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync, _FushiDbMediaLinks {
   // ── media_sources ───────────────────────────────────────────────
   // TODO-817：网络/本地来源库 CRUD。configJson 绝不裸存明文密码（本地恒 NULL，
   // 网络只存凭据引用键，密码本体 M3 才落）。
@@ -274,6 +316,23 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
       (update(mediaSources)..where((t) => t.id.equals(id))).write(
         MediaSourcesCompanion(isPrivate: Value(isPrivate)),
       );
+
+  /// 设置来源的自动扫描开关（v157，`media_sources.auto_scan`）。只写这一列。
+  Future<void> updateMediaSourceAutoScan(int id, bool autoScan) =>
+      (update(mediaSources)..where((t) => t.id.equals(id))).write(
+        MediaSourcesCompanion(autoScan: Value(autoScan)),
+      );
+
+  /// 开着自动扫描的来源（启动 / 回前台的自动扫描调度读它），按来源页同一顺序
+  /// （sortOrder, id）。
+  Future<List<MediaSourceRow>> getAutoScanMediaSources() =>
+      (select(mediaSources)
+            ..where((t) => t.autoScan.equals(true))
+            ..orderBy([
+              (t) => OrderingTerm(expression: t.sortOrder),
+              (t) => OrderingTerm(expression: t.id),
+            ]))
+          .get();
 
   /// 开着隐私开关的来源 id（排行榜 / Bangumi 等出站路径的私密判定读它）。
   Future<Set<int>> privateMediaSourceIds() async => <int>{
@@ -686,6 +745,42 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     return controller.stream;
   }
 
+  /// 书架上「有哪些书」变了：书（[epubBooks]）或有声书（[srtBooks]）行被插入或删除
+  /// （任何导入 / 删除路径）。行内字段更新（进度、读完、改名）不算。
+  ///
+  /// 书架的分卷归组随映射重载才跑，书列表自己订阅了书集合，映射却没有：BUG-4521
+  /// 两卷先后导入后一直是散卡。同 [watchCollectionTablesChanged]：手动
+  /// [StreamController] + [tableUpdates]，不用 drift keyed `.watch()`（BUG-834）。
+  Stream<void> watchShelfBookSetChanged() {
+    late final StreamController<void> controller;
+    StreamSubscription<void>? updatesSub;
+    controller = StreamController<void>(
+      onListen: () {
+        updatesSub =
+            tableUpdates(
+              TableUpdateQuery.allOf(<TableUpdateQuery>[
+                for (final ResultSetImplementation<dynamic, dynamic> table
+                    in <ResultSetImplementation<dynamic, dynamic>>[
+                      epubBooks,
+                      srtBooks,
+                    ])
+                  for (final UpdateKind kind in <UpdateKind>[
+                    UpdateKind.insert,
+                    UpdateKind.delete,
+                  ])
+                    TableUpdateQuery.onTable(table, limitUpdateKind: kind),
+              ]),
+            ).listen((_) {
+              if (!controller.isClosed) controller.add(null);
+            });
+      },
+      onCancel: () async {
+        await updatesSub?.cancel();
+      },
+    );
+    return controller.stream;
+  }
+
   /// 全部合集，按 sortOrder 升序、id 升序（卡片列表稳定排序，同 [getAllSeries] 范式）。
   Future<List<MediaCollectionRow>> getAllMediaCollections() =>
       (select(mediaCollections)..orderBy([
@@ -824,14 +919,7 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     );
     if (existing != null) return existing.id;
     final int nextOrder = await _nextMediaCollectionSortOrder();
-    await (delete(collectionMemberTombstones)..where(
-          (t) =>
-              t.collectionName.equals(name) &
-              t.collectionType.equals(collectionType) &
-              t.mediaType.equals(FushiDatabase.collectionTombstoneSentinel) &
-              t.entryKey.equals(FushiDatabase.collectionTombstoneSentinel),
-        ))
-        .go();
+    await _clearCollectionDeletionTombstone(name, collectionType);
     return into(mediaCollections).insert(
       MediaCollectionsCompanion.insert(
         name: name,
@@ -847,15 +935,24 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
   /// 用户接手整理器管着的合集（schema v124，spec §5.1）：`ai` / `rule` → `user`，
   /// 永不回退。用户写入口（加减成员、改名、手动排序、合并）都经这里；整理器、同步、
   /// 扫描等自动路径传 `userIntent: false` 绕开。已是 `user` / `folder` 的不动。
-  Future<void> _claimCollectionForUser(int id) => customUpdate(
-    'UPDATE media_collections SET origin = ? '
-    "WHERE id = ? AND origin IN ('ai', 'rule')",
-    variables: <Variable<Object>>[
-      Variable<String>(CollectionOrigin.user.dbValue),
-      Variable<int>(id),
-    ],
-    updates: {mediaCollections},
-  );
+  ///
+  /// 走类型化 update：drift 只在真改到行时才发 media_collections 变更通知；
+  /// `customUpdate(updates: …)` 不论改没改都通知，已是 `user` 的合集每次加成员 /
+  /// 手动排序都会白白排一轮合集同步。
+  Future<void> _claimCollectionForUser(int id) =>
+      (update(mediaCollections)..where(
+            (t) =>
+                t.id.equals(id) &
+                t.origin.isIn(<String>[
+                  CollectionOrigin.ai.dbValue,
+                  CollectionOrigin.rule.dbValue,
+                ]),
+          ))
+          .write(
+            MediaCollectionsCompanion(
+              origin: Value<String>(CollectionOrigin.user.dbValue),
+            ),
+          );
 
   /// 写整理身份（同步应用端 / 整理器专用）：来源、分组键、别名原样落库。
   Future<void> setMediaCollectionOrganizeState(
@@ -936,9 +1033,42 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     }
     final String oldName = col.name;
     final String type = col.collectionType;
+    // 成员墓碑跟着合集走：「用户移出过 X」是对这个合集的表态，改个名不该把它忘掉
+    // （否则改名后 AI 整理 / 同步并集会把移出过的成员放回来）。只搬成员行，不搬
+    // 合集级哨兵；新名下已有同一成员的墓碑时取较新的 deletedAt。
+    final List<CollectionMemberTombstoneRow> carried =
+        await (select(collectionMemberTombstones)..where(
+              (t) =>
+                  t.collectionName.equals(oldName) &
+                  t.collectionType.equals(type) &
+                  t.mediaType
+                      .equals(FushiDatabase.collectionTombstoneSentinel)
+                      .not(),
+            ))
+            .get();
     await (update(mediaCollections)..where((t) => t.id.equals(id))).write(
       MediaCollectionsCompanion(name: Value(name)),
     );
+    for (final CollectionMemberTombstoneRow m in carried) {
+      if (m.entryKey.isEmpty) continue;
+      final CollectionMemberTombstoneRow? existing =
+          await (select(collectionMemberTombstones)..where(
+                (t) =>
+                    t.collectionName.equals(name) &
+                    t.collectionType.equals(type) &
+                    t.mediaType.equals(m.mediaType) &
+                    t.entryKey.equals(m.entryKey),
+              ))
+              .getSingleOrNull();
+      if (existing != null && existing.deletedAt >= m.deletedAt) continue;
+      await upsertCollectionMemberTombstone(
+        collectionName: name,
+        collectionType: type,
+        mediaType: m.mediaType,
+        entryKey: m.entryKey,
+        deletedAt: m.deletedAt,
+      );
+    }
     // 旧 (oldName, type)：清其全部墓碑，只留合集级哨兵（镜像删除，让对端删旧名副本）。
     await (delete(collectionMemberTombstones)..where(
           (t) =>
@@ -985,35 +1115,44 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
         MediaCollectionsCompanion(coverPath: Value(coverPath)),
       );
 
-  /// 私密合集（v122 `media_privacy_flags`）的成员离开它之前，把私密落到成员自己
-  /// 身上（fail-closed）。成员的私密原本只是「在私密合集里」继承来的：合集被删 /
-  /// 合并解散 / 按季或按 AniDB 作品拆走 / 成员被移出时，继承随成员关系一起消失，
-  /// 那部作品就会在下一轮排行榜上传、Bangumi 推送里静默变回公开——其中 AniDB 拆分
-  /// 是刮削后台自动做的，用户根本没表达过「公开」。取消私密只认用户在作品自己的私密
-  /// 开关上拨回去。合集本身不私密时什么都不做；成员已私密的不重写（不推进时钟）。
+  /// 私密 / 上锁合集（v122 `media_privacy_flags` / v171 `media_locked_flags`）的
+  /// 成员离开它之前，把私密 / 上锁落到成员自己身上（fail-closed）。成员的私密 /
+  /// 上锁原本只是「在合集里」继承来的：合集被删 / 合并解散 / 按季或按 AniDB 作品
+  /// 拆走 / 成员被移出时，继承随成员关系一起消失，那部作品就会在下一轮排行榜上传、
+  /// Bangumi 推送里静默变回公开，或者在库里突然露出来——其中 AniDB 拆分是刮削后台
+  /// 自动做的，用户根本没表达过「公开」。取消只认用户在作品自己的隐私分级上改回去。
+  /// 合集本身两样都没有时什么都不做；成员已有的不重写（不推进时钟）。
   Future<void> _carryCollectionPrivacyToMembers(
     int collectionId,
     Iterable<({String mediaType, String entryKey})> leaving,
   ) async {
-    if (!await isMediaPrivate(
+    final String collectionKey = collectionTagEntryKey(collectionId);
+    final bool private = await isMediaPrivate(
       TagHostKind.collection,
-      collectionTagEntryKey(collectionId),
-    )) {
-      return;
-    }
+      collectionKey,
+    );
+    final bool locked = await isMediaLocked(
+      TagHostKind.collection,
+      collectionKey,
+    );
+    if (!private && !locked) return;
     final int now = DateTime.now().millisecondsSinceEpoch;
     for (final (:String mediaType, :String entryKey) in leaving) {
       final MediaKind? kind = MediaKind.tryParse(mediaType);
       // 对端未知种类：本机没有对应宿主、也没有出站路径，无从落标记。
       if (kind == null) continue;
-      // EPUB 成员键 v83 起是 uid，私密标记键是 bookKey；反查不上 = 透传行（原值
-      // 本就是 bookKey），照抄。
+      // EPUB 成员键 v83 起是 uid，私密 / 上锁标记键是 bookKey；反查不上 = 透传行
+      // （原值本就是 bookKey），照抄。
       final String hostKey = kind == MediaKind.epub
           ? (await resolveEpubBookKeyByUid(entryKey) ?? entryKey)
           : entryKey;
       final TagHostKind host = tagHostKindOfMediaKind(kind);
-      if (await isMediaPrivate(host, hostKey)) continue;
-      await setMediaPrivate(host, hostKey, true, at: now);
+      if (private && !await isMediaPrivate(host, hostKey)) {
+        await setMediaPrivate(host, hostKey, true, at: now);
+      }
+      if (locked && !await isMediaLocked(host, hostKey)) {
+        await setMediaLocked(host, hostKey, true, at: now);
+      }
     }
   }
 
@@ -1024,6 +1163,9 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
   ///
   /// [deletedAt]（缺省 now）：合集级墓碑时刻。整理收敛在同步基线推进后删败方时传
   /// 「严格晚于基线」的值——同毫秒的墓碑会被下一轮判成旧闻（v124）。
+  ///
+  /// [linksMovedTo]：本合集被并进 / 整体搬进的另一个合集 id，作品图谱连接改挂到
+  /// 那里；缺省（或目标不存在）= 连接随合集一起删。
   ///
   /// [organizeMerged]：整理器把它并进别的合集时传 true（删除哨兵记下「并掉」，不算
   /// 用户拒绝这个分组）。
@@ -1036,8 +1178,26 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     int? deletedAt,
     bool organizeMerged = false,
     bool userIntent = true,
+    int? linksMovedTo,
   }) => transaction(() async {
     final MediaCollectionRow? col = await getMediaCollectionById(id);
+    // 作品图谱：给了 [linksMovedTo]（本合集被并进 / 整体搬进的合集）就先把连着本合集
+    // 的连接改挂过去；必须在 [_dropMediaCollectionRow] 之前——它会物理删掉以本合集
+    // 为端点的全部连接（没改挂的那些随合集删，BUG-5457 / BUG-5462）。
+    if (linksMovedTo != null &&
+        linksMovedTo != id &&
+        await getMediaCollectionById(linksMovedTo) != null) {
+      await retargetMediaLinks(
+        from: (
+          kind: MediaLinkKind.videoCollection,
+          key: collectionTagEntryKey(id),
+        ),
+        to: (
+          kind: MediaLinkKind.videoCollection,
+          key: collectionTagEntryKey(linksMovedTo),
+        ),
+      );
+    }
     await _carryCollectionPrivacyToMembers(
       id,
       <({String mediaType, String entryKey})>[
@@ -1048,13 +1208,7 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     await (delete(
       mediaCollectionItems,
     )..where((t) => t.collectionId.equals(id))).go();
-    await deleteTagAssignmentsForHost(
-      TagHostKind.collection,
-      collectionTagEntryKey(id),
-    );
-    final int deleted = await (delete(
-      mediaCollections,
-    )..where((t) => t.id.equals(id))).go();
+    final int deleted = await _dropMediaCollectionRow(id);
     if (col != null && deleted > 0) {
       await (delete(collectionMemberTombstones)..where(
             (t) =>
@@ -1103,6 +1257,38 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
             ]))
           .get();
 
+  /// 视频库（`video_books`）里每条视频的**主合集名**：bookUid → 它所在的 id 最小的
+  /// 现存合集的名字（最早建立的那个，一般就是下载 / 导入时自动建的作品合集）。
+  /// 不在任何合集里的视频不出现。
+  ///
+  /// 过滤、连表与分组全在 SQL 侧做，只把「库里每条视频一行」拷回调用方 isolate。
+  /// 设置 → 存储页曾为此整表读 [getAllCollectionItems] + [getAllMediaCollections]
+  /// 到 UI isolate 再内存过滤——用户库 85k 成员行（几乎全是已不在视频库里的
+  /// `video` 成员）/ 3k 合集，真正用得上的只有几百行（BUG-5536）。
+  Future<Map<String, String>> videoBookPrimaryCollectionNames() async {
+    final List<QueryRow> rows = await customSelect(
+      'SELECT g.entry_key AS entry_key, c.name AS name '
+      'FROM (SELECT i.entry_key AS entry_key, '
+      'MIN(i.collection_id) AS collection_id '
+      'FROM media_collection_items i '
+      'JOIN video_books v ON v.book_uid = i.entry_key '
+      'JOIN media_collections c0 ON c0.id = i.collection_id '
+      'WHERE i.media_type = ? '
+      'GROUP BY i.entry_key) g '
+      'JOIN media_collections c ON c.id = g.collection_id',
+      variables: <Variable<Object>>[Variable<String>(MediaKind.video.dbValue)],
+      readsFrom: <ResultSetImplementation<dynamic, dynamic>>{
+        mediaCollectionItems,
+        mediaCollections,
+        videoBooks,
+      },
+    ).get();
+    return <String, String>{
+      for (final QueryRow r in rows)
+        r.read<String>('entry_key'): r.read<String>('name'),
+    };
+  }
+
   /// 全部合集成员行（一次查询，供渲染层内存分组算组内 sortIndex，替代逐合集
   /// [getCollectionItems] 的 N+1）。按 collectionId、sortIndex、entryKey、mediaType
   /// 升序，与 [getCollectionItems] 同口径（含末位 mediaType 的全序兜底）——同一
@@ -1117,13 +1303,133 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
           ]))
           .get();
 
+  /// 只取 [kinds] 这几种条目的合集成员行，排序同 [getAllCollectionItems]。书架 /
+  /// 游戏页按自己的条目种类分组用，不读别的种类（媒体服务器镜像的播放列表成员
+  /// 可达数万行）。
+  Future<List<MediaCollectionItemRow>> getCollectionItemsOfKinds(
+    Set<MediaKind> kinds,
+  ) =>
+      (select(mediaCollectionItems)
+            ..where(
+              (t) => t.mediaType.isIn(<String>[
+                for (final MediaKind k in kinds) k.dbValue,
+              ]),
+            )
+            ..orderBy([
+              (t) => OrderingTerm(expression: t.collectionId),
+              (t) => OrderingTerm(expression: t.sortIndex),
+              (t) => OrderingTerm(expression: t.entryKey),
+              (t) => OrderingTerm(expression: t.mediaType),
+            ]))
+          .get();
+
+  /// 「至少含一部库内视频（`video_books` 行）」的合集 id，作子查询用（不出库）。
+  JoinedSelectStatement<HasResultSet, dynamic> _libraryVideoCollectionIds() =>
+      selectOnly(mediaCollectionItems, distinct: true)
+        ..addColumns(<Expression<Object>>[mediaCollectionItems.collectionId])
+        ..where(
+          mediaCollectionItems.mediaType.equals(MediaKind.video.dbValue) &
+              mediaCollectionItems.entryKey.isInQuery(
+                selectOnly(videoBooks)
+                  ..addColumns(<Expression<Object>>[videoBooks.bookUid]),
+              ),
+        );
+
+  /// 含库内视频的合集的**全部**成员行（含这些合集里的书 / 别的条目，「成员数按
+  /// 合集全部成员计」的判据照常成立），排序同 [getAllCollectionItems]。
+  ///
+  /// 只按库内视频回答问题的调用方（追踪的未关联清单、来源刮削计划）用它代替
+  /// 全表：成员不是库内视频的合集对它们没有贡献。媒体服务器同步来的播放列表
+  /// 成员可达数万行，从前每次都整表复制进调用方 isolate，启动期间被反复触发，
+  /// 整段时间掉帧。
+  Future<List<MediaCollectionItemRow>> getCollectionItemsOfLibraryVideos() =>
+      (select(mediaCollectionItems)
+            ..where(
+              (t) => t.collectionId.isInQuery(_libraryVideoCollectionIds()),
+            )
+            ..orderBy([
+              (t) => OrderingTerm(expression: t.collectionId),
+              (t) => OrderingTerm(expression: t.sortIndex),
+              (t) => OrderingTerm(expression: t.entryKey),
+              (t) => OrderingTerm(expression: t.mediaType),
+            ]))
+          .get();
+
+  /// 含 [videoUids] 中任一视频的合集的**全部**成员行（无序）。逐本处理的调用方
+  /// （自动封面刮削一次一本）只为手上这几部问「是不是多成员合集的子篇」，不必
+  /// 读含库内视频的全部合集。按块查，免得撞 SQLite 变量上限。
+  Future<List<MediaCollectionItemRow>> getCollectionItemsOfVideos(
+    Iterable<String> videoUids,
+  ) async {
+    final List<String> uids = videoUids.toSet().toList();
+    final Set<int> ids = <int>{};
+    for (int i = 0; i < uids.length; i += 500) {
+      final List<String> chunk = uids.sublist(
+        i,
+        i + 500 < uids.length ? i + 500 : uids.length,
+      );
+      ids.addAll(
+        await (selectOnly(mediaCollectionItems, distinct: true)
+              ..addColumns(<Expression<Object>>[
+                mediaCollectionItems.collectionId,
+              ])
+              ..where(
+                mediaCollectionItems.mediaType.equals(MediaKind.video.dbValue) &
+                    mediaCollectionItems.entryKey.isIn(chunk),
+              ))
+            .map((TypedResult r) => r.read(mediaCollectionItems.collectionId)!)
+            .get(),
+      );
+    }
+    final List<int> idList = ids.toList();
+    final List<MediaCollectionItemRow> rows = <MediaCollectionItemRow>[];
+    for (int i = 0; i < idList.length; i += 500) {
+      final List<int> chunk = idList.sublist(
+        i,
+        i + 500 < idList.length ? i + 500 : idList.length,
+      );
+      rows.addAll(
+        await (select(
+          mediaCollectionItems,
+        )..where((t) => t.collectionId.isIn(chunk))).get(),
+      );
+    }
+    return rows;
+  }
+
+  /// [getCollectionItemsOfLibraryVideos] 那些合集的行，排序同
+  /// [getAllMediaCollections]。
+  Future<List<MediaCollectionRow>> getCollectionsOfLibraryVideos() =>
+      (select(mediaCollections)
+            ..where((t) => t.id.isInQuery(_libraryVideoCollectionIds()))
+            ..orderBy([
+              (t) => OrderingTerm(expression: t.sortOrder),
+              (t) => OrderingTerm(expression: t.id),
+            ]))
+          .get();
+
   /// `'<mediaType>|<entryKey>'` → 该条目所属的**最小** collectionId（折叠归属：库网格
   /// 里一条目折进 id 最小的合集卡；其余合集卡照常显示、详情页照常含该条目）。单查询
   /// GROUP BY MIN 避免 N+1。
-  Future<Map<String, int>> getPrimaryCollectionIdByEntry() async {
+  ///
+  /// [kinds] 给了就只算这几种条目（各种类互不影响：键里带 mediaType，MIN 按
+  /// (mediaType, entryKey) 分组）。书架 / 游戏页只问自己那几种，不必把媒体服务器
+  /// 镜像的数万条视频成员也搬进 Dart。
+  Future<Map<String, int>> getPrimaryCollectionIdByEntry({
+    Set<MediaKind>? kinds,
+  }) async {
+    final List<String> types = <String>[
+      for (final MediaKind k in kinds ?? const <MediaKind>{}) k.dbValue,
+    ];
     final List<QueryRow> rows = await customSelect(
       'SELECT media_type, entry_key, MIN(collection_id) AS cid '
-      'FROM media_collection_items GROUP BY media_type, entry_key',
+      'FROM media_collection_items '
+      '${kinds == null ? '' : 'WHERE media_type IN (${List<String>.filled(types.length, '?').join(', ')}) '}'
+      'GROUP BY media_type, entry_key',
+      variables: <Variable<Object>>[
+        for (final String t in types) Variable<String>(t),
+      ],
+      readsFrom: {mediaCollectionItems},
     ).get();
     return <String, int>{
       for (final QueryRow r in rows)
@@ -1131,6 +1437,60 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
             .read<int>('cid'),
     };
   }
+
+  /// [kind] 条目的折叠主归属（与 [getPrimaryCollectionIdByEntry] 同口径的
+  /// MIN(collection_id)）及其在主合集里的组内 sortIndex，一条查询、每条目一行。
+  ///
+  /// 视频库要给远端主机的视频（不在本机 `video_books`）也按合集归组，不能只按本机
+  /// 条目收窄；但它只要「主合集 + 组内序」，不必把整张成员表（再加一遍整表
+  /// GROUP BY）搬进 Dart。键形同 [getPrimaryCollectionIdByEntry]。
+  Future<Map<String, ({int collectionId, int sortIndex})>>
+  getPrimaryCollectionMembershipOfKind(MediaKind kind) async {
+    final List<QueryRow> rows = await customSelect(
+      'SELECT i.entry_key, i.collection_id, i.sort_index '
+      'FROM ('
+      '  SELECT entry_key, MIN(collection_id) AS cid '
+      '  FROM media_collection_items WHERE media_type = ? '
+      '  GROUP BY entry_key'
+      ') p '
+      'JOIN media_collection_items i '
+      '  ON i.collection_id = p.cid '
+      ' AND i.media_type = ? '
+      ' AND i.entry_key = p.entry_key',
+      variables: <Variable<Object>>[
+        Variable<String>(kind.dbValue),
+        Variable<String>(kind.dbValue),
+      ],
+      readsFrom: {mediaCollectionItems},
+    ).get();
+    return <String, ({int collectionId, int sortIndex})>{
+      for (final QueryRow r in rows)
+        kind.compositeKey(r.read<String>('entry_key')): (
+          collectionId: r.read<int>('collection_id'),
+          sortIndex: r.read<int>('sort_index'),
+        ),
+    };
+  }
+
+  /// 本机视频（`video_books` 行）自己的合集成员行（每部视频在各合集里的那一行，
+  /// 不含合集里别的成员）。视频库的目录合集策略只改本机视频的归属，喂它这些行
+  /// 与喂整张成员表结果相同。
+  Future<List<MediaCollectionItemRow>> getLibraryVideoMemberRows() =>
+      (select(mediaCollectionItems)
+            ..where(
+              (t) =>
+                  t.mediaType.equals(MediaKind.video.dbValue) &
+                  t.entryKey.isInQuery(
+                    selectOnly(videoBooks)
+                      ..addColumns(<Expression<Object>>[videoBooks.bookUid]),
+                  ),
+            )
+            ..orderBy([
+              (t) => OrderingTerm(expression: t.collectionId),
+              (t) => OrderingTerm(expression: t.sortIndex),
+              (t) => OrderingTerm(expression: t.entryKey),
+            ]))
+          .get();
 
   /// 首页 dashboard 专用：**只为本机库里还存在的条目**（视频 / EPUB / SRT 书 /
   /// 游戏）一次查出折叠归属主合集（与 [getPrimaryCollectionIdByEntry] 同口径的
@@ -1217,7 +1577,387 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
       ),
       mode: InsertMode.insertOrIgnore,
     );
+    final CollectionBookAliasRow? bound =
+        await (select(collectionBookAliases)..where(
+              (t) =>
+                  t.localUid.equals(localUid) & t.remoteKey.equals(remoteKey),
+            ))
+            .getSingleOrNull();
+    if (bound != null && remoteKey != localUid) {
+      await _promoteEpubCollectionPassthroughInTx(
+        uid: localUid,
+        wireKeys: <String>{remoteKey},
+      );
+    }
   });
+
+  /// 单本 EPUB 入库或建立别名后，把合集成员表与自定义封面来源中同一本书的 wire 透传键
+  /// 升格成本机 `uid`；若同一合集已同时存在 `uid` 行则合并 `pinnedByUser` 并删冗余行。
+  Future<int> _promoteEpubCollectionPassthroughInTx({
+    required String uid,
+    required Iterable<String> wireKeys,
+  }) async {
+    if (uid.isEmpty) return 0;
+    final Set<String> keys = <String>{
+      for (final String k in wireKeys)
+        if (k.isNotEmpty && k != uid) k,
+    };
+    if (keys.isEmpty) return 0;
+    final List<MediaCollectionItemRow> passthroughRows =
+        await (select(mediaCollectionItems)
+              ..where(
+                (t) =>
+                    t.mediaType.equals(MediaKind.epub.dbValue) &
+                    t.entryKey.isIn(keys),
+              )
+              ..orderBy([
+                (t) => OrderingTerm(expression: t.collectionId),
+                (t) => OrderingTerm(expression: t.sortIndex),
+                (t) => OrderingTerm(expression: t.entryKey),
+              ]))
+            .get();
+    int changed = 0;
+    if (passthroughRows.isNotEmpty) {
+      final Map<int, List<MediaCollectionItemRow>> byCollection =
+          <int, List<MediaCollectionItemRow>>{};
+      for (final MediaCollectionItemRow row in passthroughRows) {
+        byCollection
+            .putIfAbsent(row.collectionId, () => <MediaCollectionItemRow>[])
+            .add(row);
+      }
+      for (final MapEntry<int, List<MediaCollectionItemRow>> entry
+          in byCollection.entries) {
+        await _mergeEpubCollectionPassthroughGroupInTx(
+          collectionId: entry.key,
+          targetUid: uid,
+          passthroughRows: entry.value,
+        );
+        changed += entry.value.length;
+      }
+    }
+    final Set<String> oldCoverSources = <String>{
+      for (final String k in keys) MediaKind.epub.compositeKey(k),
+    };
+    final List<MediaCollectionRow> coverMatches = await (select(
+      mediaCollections,
+    )..where((t) => t.coverSource.isIn(oldCoverSources))).get();
+    if (coverMatches.isNotEmpty) {
+      await (update(mediaCollections)..where(
+            (t) => t.id.isIn(<int>[
+              for (final MediaCollectionRow c in coverMatches) c.id,
+            ]),
+          ))
+          .write(
+            MediaCollectionsCompanion(
+              coverSource: Value<String?>(MediaKind.epub.compositeKey(uid)),
+            ),
+          );
+    }
+    return changed;
+  }
+
+  /// 在同一个合集内把若干指向 [targetUid] 的 EPUB 透传成员行合并到 `targetUid`：
+  /// 目标不存在时继承最早透传行的 `sortIndex`，目标已存在时仅按或提升 `pinnedByUser`，
+  /// 最后删掉冗余旧键行。
+  Future<void> _mergeEpubCollectionPassthroughGroupInTx({
+    required int collectionId,
+    required String targetUid,
+    required List<MediaCollectionItemRow> passthroughRows,
+  }) async {
+    if (passthroughRows.isEmpty) return;
+    final List<MediaCollectionItemRow> sorted =
+        List<MediaCollectionItemRow>.of(passthroughRows)..sort((a, b) {
+          final int s = a.sortIndex.compareTo(b.sortIndex);
+          return s != 0 ? s : a.entryKey.compareTo(b.entryKey);
+        });
+    final MediaCollectionItemRow? existing =
+        await (select(mediaCollectionItems)..where(
+              (t) =>
+                  t.collectionId.equals(collectionId) &
+                  t.mediaType.equals(MediaKind.epub.dbValue) &
+                  t.entryKey.equals(targetUid),
+            ))
+            .getSingleOrNull();
+    final bool mergedPinned =
+        (existing?.pinnedByUser ?? false) ||
+        sorted.any((MediaCollectionItemRow r) => r.pinnedByUser);
+    if (existing == null) {
+      await into(mediaCollectionItems).insert(
+        MediaCollectionItemsCompanion.insert(
+          collectionId: collectionId,
+          mediaType: MediaKind.epub.dbValue,
+          entryKey: targetUid,
+          sortIndex: Value<int>(sorted.first.sortIndex),
+          pinnedByUser: Value<bool>(mergedPinned),
+        ),
+        mode: InsertMode.insertOrIgnore,
+      );
+    } else if (mergedPinned && !existing.pinnedByUser) {
+      await (update(mediaCollectionItems)..where(
+            (t) =>
+                t.collectionId.equals(collectionId) &
+                t.mediaType.equals(MediaKind.epub.dbValue) &
+                t.entryKey.equals(targetUid),
+          ))
+          .write(
+            const MediaCollectionItemsCompanion(
+              pinnedByUser: Value<bool>(true),
+            ),
+          );
+    }
+    final Set<String> oldKeys = <String>{
+      for (final MediaCollectionItemRow r in sorted)
+        if (r.entryKey != targetUid) r.entryKey,
+    };
+    if (oldKeys.isNotEmpty) {
+      await (delete(mediaCollectionItems)..where(
+            (t) =>
+                t.collectionId.equals(collectionId) &
+                t.mediaType.equals(MediaKind.epub.dbValue) &
+                t.entryKey.isIn(oldKeys),
+          ))
+          .go();
+    }
+  }
+
+  /// 全库幂等自愈：把 `media_collection_items` 里已可在本地解析到 `epub_books.uid`
+  /// 的滞留 EPUB 透传键（`book_key` / 别名 `remote_key` / 在线漫画远端键）升格为
+  /// `uid` 并去重（`cover_source` 同理）。稳态时先做只读 SQL 检查，无滞留行直接返回
+  /// `0`（不开写事务、不发 `tableUpdates`）。
+  Future<int> reconcileEpubCollectionMemberKeys() async {
+    final ({
+      Map<({int collectionId, String targetUid}), List<MediaCollectionItemRow>>
+      groups,
+      Map<int, String> coverUpdates,
+    })
+    probe = await _loadEpubCollectionReconcilePlan();
+    if (probe.groups.isEmpty && probe.coverUpdates.isEmpty) return 0;
+
+    return transaction(() async {
+      final ({
+        Map<
+          ({int collectionId, String targetUid}),
+          List<MediaCollectionItemRow>
+        >
+        groups,
+        Map<int, String> coverUpdates,
+      })
+      plan = await _loadEpubCollectionReconcilePlan();
+      int changed = 0;
+      for (final MapEntry<
+            ({int collectionId, String targetUid}),
+            List<MediaCollectionItemRow>
+          >
+          entry
+          in plan.groups.entries) {
+        await _mergeEpubCollectionPassthroughGroupInTx(
+          collectionId: entry.key.collectionId,
+          targetUid: entry.key.targetUid,
+          passthroughRows: entry.value,
+        );
+        changed += entry.value.length;
+      }
+      for (final MapEntry<int, String> cover in plan.coverUpdates.entries) {
+        await (update(
+          mediaCollections,
+        )..where((t) => t.id.equals(cover.key))).write(
+          MediaCollectionsCompanion(coverSource: Value<String?>(cover.value)),
+        );
+      }
+      return changed;
+    });
+  }
+
+  Future<
+    ({
+      Map<({int collectionId, String targetUid}), List<MediaCollectionItemRow>>
+      groups,
+      Map<int, String> coverUpdates,
+    })
+  >
+  _loadEpubCollectionReconcilePlan() async {
+    final String epubType = MediaKind.epub.dbValue;
+    final List<QueryRow> directRows = await customSelect(
+      'SELECT mci.collection_id, mci.entry_key, mci.sort_index, '
+      '       mci.pinned_by_user, '
+      '       COALESCE(eb_alias.uid, eb_direct.uid) AS target_uid '
+      'FROM media_collection_items mci '
+      'LEFT JOIN collection_book_aliases cba '
+      '  ON cba.remote_key = mci.entry_key '
+      'LEFT JOIN epub_books eb_alias '
+      "  ON eb_alias.uid = cba.local_uid AND eb_alias.uid <> '' "
+      'LEFT JOIN epub_books eb_direct '
+      "  ON eb_direct.book_key = mci.entry_key AND eb_direct.uid <> '' "
+      'WHERE mci.media_type = ?1 '
+      '  AND COALESCE(eb_alias.uid, eb_direct.uid) IS NOT NULL '
+      '  AND mci.entry_key <> COALESCE(eb_alias.uid, eb_direct.uid) '
+      'ORDER BY mci.collection_id, mci.sort_index, mci.entry_key',
+      variables: <Variable<Object>>[Variable<String>(epubType)],
+      readsFrom: <ResultSetImplementation<dynamic, dynamic>>{
+        mediaCollectionItems,
+        collectionBookAliases,
+        epubBooks,
+      },
+    ).get();
+
+    final Map<
+      ({int collectionId, String targetUid}),
+      List<MediaCollectionItemRow>
+    >
+    groups =
+        <
+          ({int collectionId, String targetUid}),
+          List<MediaCollectionItemRow>
+        >{};
+    final Set<(int, String)> seenItems = <(int, String)>{};
+    for (final QueryRow r in directRows) {
+      final int cid = r.read<int>('collection_id');
+      final String entryKey = r.read<String>('entry_key');
+      final String targetUid = r.read<String>('target_uid');
+      if (targetUid.isEmpty || entryKey == targetUid) continue;
+      seenItems.add((cid, entryKey));
+      groups
+          .putIfAbsent((
+            collectionId: cid,
+            targetUid: targetUid,
+          ), () => <MediaCollectionItemRow>[])
+          .add(
+            MediaCollectionItemRow(
+              collectionId: cid,
+              mediaType: epubType,
+              entryKey: entryKey,
+              sortIndex: r.read<int>('sort_index'),
+              pinnedByUser: r.read<bool>('pinned_by_user'),
+            ),
+          );
+    }
+
+    final List<QueryRow> onlineMangaBooks = await customSelect(
+      'SELECT book_key, uid, source_metadata FROM epub_books '
+      "WHERE uid <> '' AND source_metadata LIKE '%hibiki-online-manga%'",
+      readsFrom: <ResultSetImplementation<dynamic, dynamic>>{epubBooks},
+    ).get();
+    final Map<String, String> onlineUidByWireKey = <String, String>{};
+    for (final QueryRow r in onlineMangaBooks) {
+      final String bookKey = r.read<String>('book_key');
+      final String uid = r.read<String>('uid');
+      final String? meta = r.readNullable<String>('source_metadata');
+      final String wireKey = collectionBookWireKey(
+        bookKey: bookKey,
+        sourceMetadata: meta,
+      );
+      if (wireKey.isNotEmpty && wireKey != bookKey && wireKey != uid) {
+        onlineUidByWireKey.putIfAbsent(wireKey, () => uid);
+      }
+    }
+    if (onlineUidByWireKey.isNotEmpty) {
+      final List<String> wireKeys = onlineUidByWireKey.keys.toList();
+      const int chunkSize = 500;
+      for (int i = 0; i < wireKeys.length; i += chunkSize) {
+        final List<String> chunk = wireKeys.sublist(
+          i,
+          i + chunkSize > wireKeys.length ? wireKeys.length : i + chunkSize,
+        );
+        final List<MediaCollectionItemRow> rows =
+            await (select(mediaCollectionItems)..where(
+                  (t) => t.mediaType.equals(epubType) & t.entryKey.isIn(chunk),
+                ))
+                .get();
+        for (final MediaCollectionItemRow row in rows) {
+          if (seenItems.contains((row.collectionId, row.entryKey))) continue;
+          final String? targetUid = onlineUidByWireKey[row.entryKey];
+          if (targetUid == null ||
+              targetUid.isEmpty ||
+              row.entryKey == targetUid) {
+            continue;
+          }
+          seenItems.add((row.collectionId, row.entryKey));
+          groups
+              .putIfAbsent((
+                collectionId: row.collectionId,
+                targetUid: targetUid,
+              ), () => <MediaCollectionItemRow>[])
+              .add(row);
+        }
+      }
+    }
+
+    final Map<int, String> coverUpdates = <int, String>{};
+    final String epubPrefix = '$epubType|';
+    final List<MediaCollectionRow> coverRows = await (select(
+      mediaCollections,
+    )..where((t) => t.coverSource.like('$epubPrefix%'))).get();
+    if (coverRows.isNotEmpty) {
+      final List<String> rawKeys = <String>{
+        for (final MediaCollectionRow c in coverRows)
+          if (c.coverSource != null &&
+              c.coverSource!.length > epubPrefix.length)
+            c.coverSource!.substring(epubPrefix.length),
+      }.toList();
+      if (rawKeys.isNotEmpty) {
+        final Set<String> validUids = <String>{};
+        final Map<String, String> uidByAlias = <String, String>{};
+        final Map<String, String> uidByBookKey = <String, String>{};
+        const int chunkSize = 500;
+        for (int i = 0; i < rawKeys.length; i += chunkSize) {
+          final List<String> chunk = rawKeys.sublist(
+            i,
+            i + chunkSize > rawKeys.length ? rawKeys.length : i + chunkSize,
+          );
+          for (final String u
+              in await (selectOnly(epubBooks)
+                    ..addColumns([epubBooks.uid])
+                    ..where(
+                      epubBooks.uid.isIn(chunk) &
+                          epubBooks.uid.equals('').not(),
+                    ))
+                  .map((r) => r.read(epubBooks.uid)!)
+                  .get()) {
+            validUids.add(u);
+          }
+          for (final QueryRow r in await customSelect(
+            'SELECT cba.remote_key, eb.uid '
+            'FROM collection_book_aliases cba '
+            'JOIN epub_books eb ON eb.uid = cba.local_uid '
+            "WHERE eb.uid <> '' "
+            '  AND cba.remote_key IN (SELECT value FROM json_each(?1))',
+            variables: <Variable<Object>>[Variable<String>(jsonEncode(chunk))],
+            readsFrom: <ResultSetImplementation<dynamic, dynamic>>{
+              collectionBookAliases,
+              epubBooks,
+            },
+          ).get()) {
+            uidByAlias[r.read<String>('remote_key')] = r.read<String>('uid');
+          }
+          for (final TypedResult r
+              in await (selectOnly(epubBooks)
+                    ..addColumns([epubBooks.bookKey, epubBooks.uid])
+                    ..where(
+                      epubBooks.bookKey.isIn(chunk) &
+                          epubBooks.uid.equals('').not(),
+                    ))
+                  .get()) {
+            uidByBookKey[r.read(epubBooks.bookKey)!] = r.read(epubBooks.uid)!;
+          }
+        }
+        for (final MediaCollectionRow c in coverRows) {
+          final String rawKey = c.coverSource!.substring(epubPrefix.length);
+          if (rawKey.isEmpty || validUids.contains(rawKey)) continue;
+          final String? targetUid =
+              uidByAlias[rawKey] ??
+              uidByBookKey[rawKey] ??
+              onlineUidByWireKey[rawKey];
+          if (targetUid != null &&
+              targetUid.isNotEmpty &&
+              targetUid != rawKey) {
+            coverUpdates[c.id] = MediaKind.epub.compositeKey(targetUid);
+          }
+        }
+      }
+    }
+
+    return (groups: groups, coverUpdates: coverUpdates);
+  }
 
   /// 只返回父书仍存在的 remoteKey → 本地 UID 映射。
   Future<Map<String, String>> getCollectionBookAliases() async {
@@ -1265,6 +2005,19 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
   /// 收养 DTO 携带的主合集成员；远端刷新没有撤销删除或覆盖手动排序的权限。
   /// 返回自然键对应的最小合集 ID；任一身份被墓碑阻止时返回 null。
   /// 占位提升和去重在同一事务完成，不产生用户删除墓碑。
+  ///
+  /// [userIntent]：用户**亲手**把这部作品加进库 / 下载它（作品页「加入媒体库」、
+  /// 下载完成入库）时传 true——同事务先清该自然键的合集级删除墓碑，与
+  /// [createMediaCollection]「重建 = 撤销删除」同一语义；否则删过一次合集后，
+  /// 用户再怎么显式加入，集都只会散落在库里、永不归组（BUG-5016）。成员级墓碑
+  /// （用户把某一集单独移出合集）仍照常拦，只有 [addToCollection] 逐键撤销。
+  /// 同步 / 目录刷新 / 后台库更新探针等被动路径保持默认 false，墓碑让路。
+  ///
+  /// [organizerRemovedKeys]：只在 [userIntent] 时生效——条目键 → 那次 **AI 整理
+  /// 自动移出**所在运行的结束时刻（毫秒，墓碑 `deletedAt` 的上界；调用方按本机整理
+  /// 记录认出，DAO 不解析整理记录的载荷）。AI 的移出不是用户否决，用户亲手再加入
+  /// 这部作品就清掉它留下的成员墓碑、让集回到合集里。只清 `deletedAt <=` 上界的：
+  /// 用户之后（加回又）亲手移出写下的新墓碑更晚，照常拦（BUG-5016 / BUG-5518）。
   Future<int?> adoptRemoteCollectionMember({
     required String name,
     required String collectionType,
@@ -1272,9 +2025,130 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     required String remoteEntryKey,
     required int sortIndex,
     String? localEntryKey,
+    bool userIntent = false,
+    Map<String, int> organizerRemovedKeys = const <String, int>{},
   }) => transaction(() async {
-    if (await hasCollectionDeletionTombstone(name, collectionType)) {
-      return null;
+    final ({int? collectionId, bool wrote}) result =
+        await _adoptRemoteCollectionMemberInTransaction(
+          RemoteCollectionMemberAdoption(
+            name: name,
+            collectionType: collectionType,
+            mediaType: mediaType,
+            remoteEntryKey: remoteEntryKey,
+            sortIndex: sortIndex,
+            localEntryKey: localEntryKey,
+            userIntent: userIntent,
+            organizerRemovedKeys: organizerRemovedKeys,
+          ),
+        );
+    return result.collectionId;
+  });
+
+  /// 整份远端清单的主合集收养：只写**真的变了**的那几条，且全部在一个事务里。
+  ///
+  /// 库页每拿到一份新清单都要收养一遍。此前逐条调 [adoptRemoteCollectionMember]
+  /// ——每条一个事务、四五条语句，清单没变时也照跑一整轮（几千集的媒体服务器库
+  /// 就是几千个事务压在打开视频页的路上）。现在先用**一次只读查询**筛掉「收养了
+  /// 也不会写任何东西」的条目（见 [_pendingRemoteCollectionAdoptions]），剩下的才进
+  /// 同一个事务、逐条走与单条入口**同一份**规则（[_adoptRemoteCollectionMemberInTransaction]），
+  /// 墓碑 / 自然键 / 排序 / 占位提升的裁决只有一份实现。
+  ///
+  /// 返回真的改了库的条数（0 = 本轮无任何写入，调用方不必重载合集映射）。被墓碑
+  /// 挡下的条目会进事务重新裁决（规则只有一份，差分不复刻墓碑判据），但不计数。
+  Future<int> adoptRemoteCollectionMembers(
+    Iterable<RemoteCollectionMemberAdoption> requests,
+  ) async {
+    final List<RemoteCollectionMemberAdoption> pending =
+        await _pendingRemoteCollectionAdoptions(requests.toList());
+    if (pending.isEmpty) return 0;
+    return transaction(() async {
+      int written = 0;
+      for (final RemoteCollectionMemberAdoption request in pending) {
+        final ({int? collectionId, bool wrote}) result =
+            await _adoptRemoteCollectionMemberInTransaction(request);
+        if (result.wrote) written++;
+      }
+      return written;
+    });
+  }
+
+  /// [adoptRemoteCollectionMembers] 的差分：返回跑一遍规则**可能写库**的请求。
+  ///
+  /// 一条非用户意图的请求在规则里不写任何东西，当且仅当：自然键对应的合集（重名取
+  /// id 最小行，与 [getMediaCollectionByNaturalKey] 同口径）里已有 `targetEntryKey`
+  /// 这一成员行，且没有待提升的远端占位行（目标键就是远端键，或远端键那行不在）。
+  /// 此时规则要么被墓碑挡下返回 null、要么命中「已在」返回合集 id，两条路都不写。
+  /// 用户意图（`userIntent`）的请求总要清合集删除墓碑，一律进写路径。
+  ///
+  /// 只发**一条**查询：所有相关键经 `json_each` 一次带进去（不受绑定参数个数上限
+  /// 约束，也不按块拆成多次查询）。
+  Future<List<RemoteCollectionMemberAdoption>>
+  _pendingRemoteCollectionAdoptions(
+    List<RemoteCollectionMemberAdoption> requests,
+  ) async {
+    final Set<String> keys = <String>{
+      for (final RemoteCollectionMemberAdoption r in requests)
+        if (!r.userIntent) ...<String>[r.remoteEntryKey, r.targetEntryKey],
+    };
+    final Set<(String, String, String, String)> present =
+        <(String, String, String, String)>{};
+    if (keys.isNotEmpty) {
+      final List<QueryRow> rows = await customSelect(
+        'WITH primary_collections AS ('
+        ' SELECT MIN(id) AS id, name, collection_type FROM media_collections'
+        ' GROUP BY name, collection_type) '
+        'SELECT p.name AS name, p.collection_type AS collection_type,'
+        ' i.media_type AS media_type, i.entry_key AS entry_key '
+        'FROM media_collection_items i '
+        'INNER JOIN primary_collections p ON p.id = i.collection_id '
+        'WHERE i.entry_key IN (SELECT value FROM json_each(?))',
+        variables: <Variable<Object>>[
+          Variable<String>(jsonEncode(keys.toList())),
+        ],
+        readsFrom: {mediaCollections, mediaCollectionItems},
+      ).get();
+      for (final QueryRow row in rows) {
+        present.add((
+          row.read<String>('name'),
+          row.read<String>('collection_type'),
+          row.read<String>('media_type'),
+          row.read<String>('entry_key'),
+        ));
+      }
+    }
+    bool has(RemoteCollectionMemberAdoption r, String entryKey) => present
+        .contains((r.name, r.collectionType, r.mediaType.dbValue, entryKey));
+    return <RemoteCollectionMemberAdoption>[
+      for (final RemoteCollectionMemberAdoption r in requests)
+        if (r.userIntent ||
+            !has(r, r.targetEntryKey) ||
+            (r.targetEntryKey != r.remoteEntryKey && has(r, r.remoteEntryKey)))
+          r,
+    ];
+  }
+
+  /// [adoptRemoteCollectionMember] 的规则本体（调用方负责外层事务）。单条入口与
+  /// 批量入口共用这一份，墓碑 / 自然键 / 排序 / 占位提升只在这里裁决。
+  ///
+  /// `collectionId` 是单条入口的返回值；`wrote` = 本条真的改了库（清了合集删除
+  /// 墓碑、建了合集、插了成员行或删了占位行），批量入口据此告诉调用方要不要重载。
+  Future<({int? collectionId, bool wrote})>
+  _adoptRemoteCollectionMemberInTransaction(
+    RemoteCollectionMemberAdoption request,
+  ) async {
+    final String name = request.name;
+    final String collectionType = request.collectionType;
+    final MediaKind mediaType = request.mediaType;
+    final String remoteEntryKey = request.remoteEntryKey;
+    final int sortIndex = request.sortIndex;
+    final String? localEntryKey = request.localEntryKey;
+    final bool userIntent = request.userIntent;
+    final Map<String, int> organizerRemovedKeys = request.organizerRemovedKeys;
+    bool wrote = false;
+    if (request.userIntent) {
+      wrote = await _clearCollectionDeletionTombstone(name, collectionType) > 0;
+    } else if (await hasCollectionDeletionTombstone(name, collectionType)) {
+      return (collectionId: null, wrote: false);
     }
     final Set<String> keys = <String>{remoteEntryKey};
     if (localEntryKey != null) {
@@ -1289,6 +2163,36 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
         if (book != null) keys.add(book.bookKey);
       }
     }
+    if (userIntent && organizerRemovedKeys.isNotEmpty) {
+      // 只看本条目自己的键（远端键 / 本机键）是否被 AI 移出过：整理记录记的是成员
+      // 行的条目键，墓碑记的是它的墓碑键域，两个都清——但只清不晚于那次运行结束的
+      // 墓碑，用户后来亲手移出的那条更新、不是 AI 写的。
+      final Map<String, int> clearable = <String, int>{};
+      void bound(String key, int until) {
+        final int? prev = clearable[key];
+        if (prev == null || until > prev) clearable[key] = until;
+      }
+
+      for (final String k in <String>{remoteEntryKey, ?localEntryKey}) {
+        final int? until = organizerRemovedKeys[k];
+        if (until == null) continue;
+        bound(k, until);
+        bound(await _tombstoneEntryKeyOf(mediaType.dbValue, k), until);
+      }
+      for (final MapEntry<String, int> e in clearable.entries) {
+        final int cleared =
+            await (delete(collectionMemberTombstones)..where(
+                  (t) =>
+                      t.collectionName.equals(name) &
+                      t.collectionType.equals(collectionType) &
+                      t.mediaType.equals(mediaType.dbValue) &
+                      t.entryKey.equals(e.key) &
+                      t.deletedAt.isSmallerOrEqualValue(e.value),
+                ))
+                .go();
+        if (cleared > 0) wrote = true;
+      }
+    }
     final CollectionMemberTombstoneRow? removed =
         await (select(collectionMemberTombstones)
               ..where(
@@ -1300,22 +2204,26 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
               )
               ..limit(1))
             .getSingleOrNull();
-    if (removed != null) return null;
+    if (removed != null) return (collectionId: null, wrote: wrote);
 
     final MediaCollectionRow? existing = await getMediaCollectionByNaturalKey(
       name,
       collectionType,
     );
-    final int collectionId =
-        existing?.id ??
-        await into(mediaCollections).insert(
-          MediaCollectionsCompanion.insert(
-            name: name,
-            collectionType: Value(collectionType),
-            sortOrder: Value(await _nextMediaCollectionSortOrder()),
-            createdAt: DateTime.now().millisecondsSinceEpoch,
-          ),
-        );
+    final int collectionId;
+    if (existing != null) {
+      collectionId = existing.id;
+    } else {
+      collectionId = await into(mediaCollections).insert(
+        MediaCollectionsCompanion.insert(
+          name: name,
+          collectionType: Value(collectionType),
+          sortOrder: Value(await _nextMediaCollectionSortOrder()),
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      wrote = true;
+    }
     final String targetKey = localEntryKey ?? remoteEntryKey;
     final List<MediaCollectionItemRow> members =
         await (select(mediaCollectionItems)..where(
@@ -1343,9 +2251,12 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
           mediaType: mediaType.dbValue,
           entryKey: targetKey,
           sortIndex: Value(index),
+          // 远端占位行换成本机键：「用户亲手放进来」跟着搬（v159）。
+          pinnedByUser: Value<bool>(placeholder?.pinnedByUser ?? false),
         ),
         mode: InsertMode.insertOrIgnore,
       );
+      wrote = true;
     }
     if (targetKey != remoteEntryKey && placeholder != null) {
       await deleteCollectionItemRaw(
@@ -1353,9 +2264,10 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
         mediaType.dbValue,
         remoteEntryKey,
       );
+      wrote = true;
     }
-    return collectionId;
-  });
+    return (collectionId: collectionId, wrote: wrote);
+  }
 
   /// 加条目进合集（尾插；重复成员 INSERT OR IGNORE 幂等）。同事务清同键成员墓碑
   /// （schema v40：重新加入 = 撤销移出——否则跨端同步的成员墓碑会把刚加回的成员
@@ -1380,23 +2292,120 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
   /// [addToCollection] 的裸串版：合集合并/转移把**现有成员行原样搬家**时用——
   /// 行值可能是对端未来新增的未知种类（或旧值域残留），tryParse 丢弃会静默丢
   /// 成员（Never break userspace）。新增本机成员一律走类型化 [addToCollection]。
+  ///
+  /// [pinnedByUser]（v159，缺省跟随 [userIntent]）：成员行记成「用户亲手放进来」，
+  /// AI 整理不再移出（[removeFromCollectionAutomatically]）。只升不降：传 false 时
+  /// 新插入的行为 0，已是 1 的行不改回 0。整理撤销「移出」传 `userIntent: false,
+  /// pinnedByUser: true`（用户否决了这次移出，但不接手合集所有权）；合并 / 收敛把
+  /// 成员搬家时传源行的值。
   Future<void> addToCollectionRaw(
     int collectionId,
     String mediaType,
     String entryKey, {
     bool userIntent = true,
+    bool? pinnedByUser,
   }) => transaction(() async {
     if (userIntent) await _claimCollectionForUser(collectionId);
-    final int next = await _nextCollectionSortIndex(collectionId);
-    await into(mediaCollectionItems).insert(
-      MediaCollectionItemsCompanion.insert(
-        collectionId: collectionId,
-        mediaType: mediaType,
-        entryKey: entryKey,
-        sortIndex: Value(next),
-      ),
-      mode: InsertMode.insertOrIgnore,
-    );
+    final bool pin = pinnedByUser ?? userIntent;
+    bool effectivePin = pin;
+    List<MediaCollectionItemRow> stalePassthrough =
+        const <MediaCollectionItemRow>[];
+    if (mediaType == MediaKind.epub.dbValue && entryKey.isNotEmpty) {
+      final EpubBookRow? book = await (select(
+        epubBooks,
+      )..where((t) => t.uid.equals(entryKey))).getSingleOrNull();
+      if (book != null) {
+        final List<CollectionBookAliasRow> aliases = await (select(
+          collectionBookAliases,
+        )..where((t) => t.localUid.equals(book.uid))).get();
+        final Set<String> staleKeys = <String>{
+          book.bookKey,
+          collectionBookWireKey(
+            bookKey: book.bookKey,
+            sourceMetadata: book.sourceMetadata,
+          ),
+          for (final CollectionBookAliasRow a in aliases) a.remoteKey,
+        }..removeWhere((String k) => k.isEmpty || k == book.uid);
+        if (staleKeys.isNotEmpty) {
+          stalePassthrough =
+              await (select(mediaCollectionItems)
+                    ..where(
+                      (t) =>
+                          t.collectionId.equals(collectionId) &
+                          t.mediaType.equals(mediaType) &
+                          t.entryKey.isIn(staleKeys),
+                    )
+                    ..orderBy([
+                      (t) => OrderingTerm(expression: t.sortIndex),
+                      (t) => OrderingTerm(expression: t.entryKey),
+                    ]))
+                  .get();
+          if (stalePassthrough.any(
+            (MediaCollectionItemRow r) => r.pinnedByUser,
+          )) {
+            effectivePin = true;
+          }
+        }
+      }
+    }
+    // 已是成员就不发 INSERT：drift 的 insert 即便 OR IGNORE 整条无操作也发
+    // media_collection_items 变更通知，扫描 / 规则归组每轮对全部既有成员重调本
+    // 方法，合集观察者就每轮白跑一次合集同步。本方法在事务里，查与插之间插不进
+    // 别的写；查不到时仍走 INSERT OR IGNORE 兜住主键。
+    final bool alreadyMember =
+        await (selectOnly(mediaCollectionItems)
+              ..addColumns(<Expression<Object>>[
+                mediaCollectionItems.collectionId,
+              ])
+              ..where(
+                mediaCollectionItems.collectionId.equals(collectionId) &
+                    mediaCollectionItems.mediaType.equals(mediaType) &
+                    mediaCollectionItems.entryKey.equals(entryKey),
+              )
+              ..limit(1))
+            .getSingleOrNull() !=
+        null;
+    if (!alreadyMember) {
+      final int insertSortIndex = stalePassthrough.isNotEmpty
+          ? stalePassthrough.first.sortIndex
+          : await _nextCollectionSortIndex(collectionId);
+      await into(mediaCollectionItems).insert(
+        MediaCollectionItemsCompanion.insert(
+          collectionId: collectionId,
+          mediaType: mediaType,
+          entryKey: entryKey,
+          sortIndex: Value(insertSortIndex),
+          pinnedByUser: Value<bool>(effectivePin),
+        ),
+        mode: InsertMode.insertOrIgnore,
+      );
+    }
+    if (effectivePin) {
+      await (update(mediaCollectionItems)..where(
+            (t) =>
+                t.collectionId.equals(collectionId) &
+                t.mediaType.equals(mediaType) &
+                t.entryKey.equals(entryKey) &
+                t.pinnedByUser.equals(false),
+          ))
+          .write(
+            const MediaCollectionItemsCompanion(
+              pinnedByUser: Value<bool>(true),
+            ),
+          );
+    }
+    if (stalePassthrough.isNotEmpty) {
+      final Set<String> staleKeys = <String>{
+        for (final MediaCollectionItemRow r in stalePassthrough) r.entryKey,
+      };
+      await (delete(mediaCollectionItems)..where(
+            (t) =>
+                t.collectionId.equals(collectionId) &
+                t.mediaType.equals(mediaType) &
+                t.entryKey.isIn(staleKeys),
+          ))
+          .go();
+    }
     final MediaCollectionRow? col = await getMediaCollectionById(collectionId);
     if (col != null) {
       await deleteCollectionMemberTombstone(
@@ -1406,6 +2415,124 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
         entryKey: await _tombstoneEntryKeyOf(mediaType, entryKey),
       );
     }
+  });
+
+  /// 配对有声书（`srt_books.book_key` 非空，书架上由 SRT 卡顶替原书卡）继承原书
+  /// （`epub|<uid>`，旧行 `epub|<bookKey>`）所属合集：每个「原书在、SRT 不在、且该
+  /// 合集没有 `('srt', srtUid)` 成员移出墓碑」的合集补一行 `('srt', srtUid)`，紧邻
+  /// 原书之后，全表落成致密 `sortIndex`。
+  ///
+  /// 为什么落库而不是在渲染层把 SRT 卡映射到原书的归属：合集归属的消费方遍布书架
+  /// 折叠、合集详情、首页、互联 host、操作目录、制卡溯源……每处都得记得「被顶替的
+  /// 书去查原书键」是纪律不是结构；成员行在库里，所有消费方天然一致。
+  ///
+  /// 判据按**合集逐个**算，不是「SRT 已在任一合集就整体跳过」：原书同属 A、B 而 SRT
+  /// 只在 A 时 B 里同样要补，否则 B 的书架卡与详情页少这一卷。用户意图由成员墓碑
+  /// 表达——用户从某合集移出过这张卡（墓碑键非 epub 域原样 = srt uid）就不再加回。
+  /// 只对支持有声书的格式（[BookFormat.supportsAudiobook]，与顶替规则同口径）生效。
+  ///
+  /// 自动整理：不 bump `orderUpdatedAt`、不接管合集（[reorderCollectionItemsAutomatically]
+  /// 同一不变量）；`pinnedByUser` 继承原书行（SRT 卡是原书在书架上的替身）。
+  ///
+  /// 一条集合查询选出全部缺口（稳态返回空集，可放在 `BookSeriesGrouper.groupAll`
+  /// 这种热路径上），只对真缺的合集写。[srtUid] 给定时只处理这一本（导入 / 制作
+  /// 落库后调用，须在 `srt_books` 行写好 `book_key` 之后）。返回实际补过行的合集 id。
+  Future<List<int>> inheritPairedSrtCollections({
+    String? srtUid,
+  }) => transaction(() async {
+    final String epub = MediaKind.epub.dbValue;
+    final String srt = MediaKind.srt.dbValue;
+    final List<QueryRow> rows = await customSelect(
+      'SELECT i.collection_id AS cid, s.uid AS srt_uid, '
+      '       i.entry_key AS anchor, i.pinned_by_user AS pinned, '
+      '       e.format AS format '
+      'FROM srt_books s '
+      'JOIN epub_books e ON e.book_key = s.book_key '
+      'JOIN media_collection_items i '
+      '  ON i.media_type = ?1 '
+      " AND (i.entry_key = e.book_key OR (e.uid <> '' AND i.entry_key = e.uid)) "
+      'JOIN media_collections c ON c.id = i.collection_id '
+      "WHERE s.book_key <> '' AND s.uid <> '' "
+      '${srtUid == null ? '' : 'AND s.uid = ?3 '}'
+      'AND NOT EXISTS (SELECT 1 FROM media_collection_items x '
+      '  WHERE x.collection_id = i.collection_id '
+      '    AND x.media_type = ?2 AND x.entry_key = s.uid) '
+      'AND NOT EXISTS (SELECT 1 FROM collection_member_tombstones t '
+      '  WHERE t.collection_name = c.name '
+      '    AND t.collection_type = c.collection_type '
+      '    AND t.media_type = ?2 AND t.entry_key = s.uid) '
+      'ORDER BY i.collection_id, s.uid, i.sort_index, i.entry_key',
+      variables: <Variable<Object>>[
+        Variable<String>(epub),
+        Variable<String>(srt),
+        if (srtUid != null) Variable<String>(srtUid),
+      ],
+      readsFrom: <ResultSetImplementation<dynamic, dynamic>>{
+        srtBooks,
+        epubBooks,
+        mediaCollectionItems,
+        mediaCollections,
+        collectionMemberTombstones,
+      },
+    ).get();
+    // collectionId → srtUid → (原书成员键, pinned)。原书同时挂 uid 与 bookKey
+    // 两行时取排序靠前那行当锚点，pinned 取或。
+    final Map<int, Map<String, ({String anchor, bool pinned})>> gaps =
+        <int, Map<String, ({String anchor, bool pinned})>>{};
+    for (final QueryRow r in rows) {
+      if (!BookFormat.parseOrEpub(r.read<String>('format')).supportsAudiobook) {
+        continue;
+      }
+      final Map<String, ({String anchor, bool pinned})> byUid = gaps
+          .putIfAbsent(
+            r.read<int>('cid'),
+            () => <String, ({String anchor, bool pinned})>{},
+          );
+      final String uid = r.read<String>('srt_uid');
+      final bool pinned = r.read<bool>('pinned');
+      final ({String anchor, bool pinned})? prev = byUid[uid];
+      byUid[uid] = prev == null
+          ? (anchor: r.read<String>('anchor'), pinned: pinned)
+          : (anchor: prev.anchor, pinned: prev.pinned || pinned);
+    }
+    final List<int> updated = gaps.keys.toList()..sort();
+    for (final int collectionId in updated) {
+      final Map<String, ({String anchor, bool pinned})> byUid =
+          gaps[collectionId]!;
+      final Map<String, List<CollectionMemberKey>> afterAnchor =
+          <String, List<CollectionMemberKey>>{};
+      for (final MapEntry<String, ({String anchor, bool pinned})> g
+          in byUid.entries) {
+        await into(mediaCollectionItems).insert(
+          MediaCollectionItemsCompanion.insert(
+            collectionId: collectionId,
+            mediaType: srt,
+            entryKey: g.key,
+            pinnedByUser: Value<bool>(g.value.pinned),
+          ),
+          mode: InsertMode.insertOrIgnore,
+        );
+        afterAnchor
+            .putIfAbsent(g.value.anchor, () => <CollectionMemberKey>[])
+            .add((mediaType: srt, entryKey: g.key));
+      }
+      final List<CollectionMemberKey> order = <CollectionMemberKey>[];
+      for (final MediaCollectionItemRow item in await getCollectionItems(
+        collectionId,
+      )) {
+        if (item.mediaType == srt && byUid.containsKey(item.entryKey)) {
+          continue; // 新插入的行由下面的锚点带入。
+        }
+        order.add((mediaType: item.mediaType, entryKey: item.entryKey));
+        if (item.mediaType == epub) {
+          order.addAll(
+            afterAnchor[item.entryKey] ?? const <CollectionMemberKey>[],
+          );
+        }
+      }
+      await _writeDenseCollectionOrder(collectionId, order);
+    }
+    return updated;
   });
 
   /// uid → bookKey 反向换算口（v83；resolveEpubBookUid 的对偶，住本 mixin 是
@@ -1421,6 +2548,46 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
             .map((r) => r.read(epubBooks.bookKey))
             .getSingleOrNull();
     return bookKey;
+  }
+
+  /// 合集 epub 成员行键 → 本机书 bookKey 的批量换算（[resolveEpubBookKeyByUid] 的
+  /// 批量版）。v83 起成员行 entryKey 是书行 uid，v83 前的存量行是 bookKey：两种都认。
+  /// 不在本机库的键（远端透传行）不出现在结果里。按 bookKey 读书的消费者（书图刮削层
+  /// 等）拿合集成员前必须经此换算，不能把 entryKey 当 bookKey 用。
+  Future<Map<String, String>> resolveEpubBookKeysForMembers(
+    Iterable<String> entryKeys,
+  ) async {
+    final List<String> keys = <String>{
+      for (final String k in entryKeys)
+        if (k.isNotEmpty) k,
+    }.toList();
+    final Map<String, String> out = <String, String>{};
+    // 分批绑定参数（每批两组 IN），不撞 SQLite 变量上限。
+    const int chunk = 400;
+    for (int i = 0; i < keys.length; i += chunk) {
+      final List<String> part = keys.sublist(
+        i,
+        i + chunk < keys.length ? i + chunk : keys.length,
+      );
+      final Set<String> wanted = part.toSet();
+      final List<TypedResult> rows =
+          await (selectOnly(epubBooks)
+                ..addColumns(<Expression<Object>>[
+                  epubBooks.bookKey,
+                  epubBooks.uid,
+                ])
+                ..where(
+                  epubBooks.uid.isIn(part) | epubBooks.bookKey.isIn(part),
+                ))
+              .get();
+      for (final TypedResult r in rows) {
+        final String bookKey = r.read(epubBooks.bookKey)!;
+        final String? uid = r.read(epubBooks.uid);
+        if (uid != null && wanted.contains(uid)) out[uid] = bookKey;
+        if (wanted.contains(bookKey)) out[bookKey] = bookKey;
+      }
+    }
+    return out;
   }
 
   /// 成员墓碑键域归一（v83）：墓碑冻结在 **bookKey 域**（= wire 域）——它是
@@ -1533,6 +2700,38 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     userIntent: userIntent,
   );
 
+  /// 自动路径（AI 整理）移出一个成员（AI 库管家设计稿 §7）。成员行
+  /// `pinned_by_user == 1`（用户亲手放进来 / 撤销过 AI 的移出）→ 拒绝，返回
+  /// [CollectionAutoRemoveResult.pinned]；不是成员 → [CollectionAutoRemoveResult.
+  /// notMember]；否则按 [removeFromCollectionRaw]（`userIntent: false`）移出：写成员
+  /// 墓碑（防同步把它并回来）、**不改合集所有权**（不把 `origin` 转成 `user`，见
+  /// `docs/specs/2026-10-20-ai-library-organize-design.md` §5.1）。移空自删沿用
+  /// [removeFromCollectionRaw] 的语义（合集清单里 0 成员的活合集会被各端同步删掉，
+  /// 本机单独保留空壳也留不住）。
+  Future<CollectionAutoRemoveResult> removeFromCollectionAutomatically(
+    int collectionId,
+    String mediaType,
+    String entryKey,
+  ) => transaction(() async {
+    final MediaCollectionItemRow? row =
+        await (select(mediaCollectionItems)..where(
+              (t) =>
+                  t.collectionId.equals(collectionId) &
+                  t.mediaType.equals(mediaType) &
+                  t.entryKey.equals(entryKey),
+            ))
+            .getSingleOrNull();
+    if (row == null) return CollectionAutoRemoveResult.notMember;
+    if (row.pinnedByUser) return CollectionAutoRemoveResult.pinned;
+    await removeFromCollectionRaw(
+      collectionId,
+      mediaType,
+      entryKey,
+      userIntent: false,
+    );
+    return CollectionAutoRemoveResult.removed;
+  });
+
   /// [removeFromCollection] 的裸串版：详情页按现有成员行移出时，行值可能是对端
   /// 未来新增的未知种类——必须能原样移出，tryParse 丢弃会让该成员永远移不掉。
   Future<void> removeFromCollectionRaw(
@@ -1571,15 +2770,7 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     final List<MediaCollectionItemRow> remaining = await (select(
       mediaCollectionItems,
     )..where((t) => t.collectionId.equals(collectionId))).get();
-    if (remaining.isEmpty) {
-      await deleteTagAssignmentsForHost(
-        TagHostKind.collection,
-        collectionTagEntryKey(collectionId),
-      );
-      await (delete(
-        mediaCollections,
-      )..where((t) => t.id.equals(collectionId))).go();
-    }
+    if (remaining.isEmpty) await _dropMediaCollectionRow(collectionId);
   });
 
   /// 合集内重排：[ordered] 表达**它点名的那批成员之间的新相对顺序**，本方法负责把它
@@ -1638,15 +2829,7 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
       subset: ordered,
       keyOf: (CollectionMemberKey k) => k,
     );
-    for (int i = 0; i < merged.length; i++) {
-      await (update(mediaCollectionItems)..where(
-            (t) =>
-                t.collectionId.equals(collectionId) &
-                t.mediaType.equals(merged[i].mediaType) &
-                t.entryKey.equals(merged[i].entryKey),
-          ))
-          .write(MediaCollectionItemsCompanion(sortIndex: Value(i)));
-    }
+    await _writeDenseCollectionOrder(collectionId, merged);
     if (bumpOrderUpdatedAt) {
       await (update(
         mediaCollections,
@@ -1657,6 +2840,27 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
       );
     }
   });
+
+  /// 把 [order]（须是该合集**全表**成员的新顺序）落成致密 `sortIndex = 0..n-1`。
+  /// 合集成员序的唯一写入口：手动 / 自动重排与配对有声书继承合集
+  /// （[inheritPairedSrtCollections]）共用，不变量只在这一处。调用方负责事务。
+  Future<void> _writeDenseCollectionOrder(
+    int collectionId,
+    List<CollectionMemberKey> order,
+  ) async {
+    for (int i = 0; i < order.length; i++) {
+      // 只改槽位真变了的行：UPDATE 同值也算命中行、drift 照发变更通知，规则归组
+      // 每轮自动补排一个已排好的合集就会白排一轮合集同步。
+      await (update(mediaCollectionItems)..where(
+            (t) =>
+                t.collectionId.equals(collectionId) &
+                t.mediaType.equals(order[i].mediaType) &
+                t.entryKey.equals(order[i].entryKey) &
+                t.sortIndex.equals(i).not(),
+          ))
+          .write(MediaCollectionItemsCompanion(sortIndex: Value<int>(i)));
+    }
+  }
 
   /// 删条目时清其全部合集引用（逻辑外键无 DB cascade，删书路径主动调用）；被清空的
   /// 合集随之删除。
@@ -1708,11 +2912,7 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
       );
     }
     for (final int cid in ids.difference(stillPopulated)) {
-      await deleteTagAssignmentsForHost(
-        TagHostKind.collection,
-        collectionTagEntryKey(cid),
-      );
-      await (delete(mediaCollections)..where((t) => t.id.equals(cid))).go();
+      await _dropMediaCollectionRow(cid);
     }
   });
 
@@ -1764,6 +2964,22 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
             ..limit(1))
           .getSingleOrNull() !=
       null;
+
+  /// 删掉该自然键的**合集级**删除墓碑（空哨兵行）＝撤销「用户删了这个合集」。
+  /// 只供用户显式重建 / 显式加入的入口用（[createMediaCollection]、
+  /// [adoptRemoteCollectionMember] 的 `userIntent`）；成员墓碑不动。
+  Future<int> _clearCollectionDeletionTombstone(
+    String name,
+    String collectionType,
+  ) =>
+      (delete(collectionMemberTombstones)..where(
+            (t) =>
+                t.collectionName.equals(name) &
+                t.collectionType.equals(collectionType) &
+                t.mediaType.equals(FushiDatabase.collectionTombstoneSentinel) &
+                t.entryKey.equals(FushiDatabase.collectionTombstoneSentinel),
+          ))
+          .go();
 
   /// upsert 一条墓碑（重复移出刷新 deletedAt，单行 LWW）。
   Future<void> upsertCollectionMemberTombstone({
@@ -1832,17 +3048,28 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
 
   /// 同步应用端专用：按显式 sortIndex upsert 一条成员行（不走尾插、不清墓碑——
   /// 墓碑状态由清单镜像 [replaceCollectionTombstonesFor] 统一处理）。
+  ///
+  /// [pinnedByUser]（v159）与本机已有值取或：清单说了 1 就升到 1，清单没说（0 /
+  /// 旧对端缺字段）不把本机的 1 改回 0。
   Future<void> upsertCollectionItemAt(
     int collectionId,
     String mediaType,
     String entryKey,
-    int sortIndex,
-  ) => into(mediaCollectionItems).insertOnConflictUpdate(
+    int sortIndex, {
+    bool pinnedByUser = false,
+  }) => into(mediaCollectionItems).insert(
     MediaCollectionItemsCompanion.insert(
       collectionId: collectionId,
       mediaType: mediaType,
       entryKey: entryKey,
       sortIndex: Value(sortIndex),
+      pinnedByUser: Value<bool>(pinnedByUser),
+    ),
+    onConflict: DoUpdate(
+      (old) => MediaCollectionItemsCompanion.custom(
+        sortIndex: Variable<int>(sortIndex),
+        pinnedByUser: old.pinnedByUser | Variable<bool>(pinnedByUser),
+      ),
     ),
   );
 
@@ -1875,12 +3102,31 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     await (delete(
       mediaCollectionItems,
     )..where((t) => t.collectionId.equals(id))).go();
-    await deleteTagAssignmentsForHost(
-      TagHostKind.collection,
-      collectionTagEntryKey(id),
-    );
-    await (delete(mediaCollections)..where((t) => t.id.equals(id))).go();
+    await _dropMediaCollectionRow(id);
   });
+
+  /// 删一行合集，连同按合集 id 挂着、没有外键 cascade 的引用：合集标签映射与作品
+  /// 图谱里以它为端点（`video_collection:<id>`）的连接（BUG-5462）。全部删合集路径
+  /// （用户删除、移空自删、删条目连带清空、同步解散）都经这里，调用方负责事务与成员行。
+  ///
+  /// 连接**物理删除**而不是写墓碑：本机合集 id 自增不复用，端点一旦删掉就再也解析
+  /// 不回来，留着只是「不在库中」的死卡；墓碑在这里也不对——它的语义是「用户否决了
+  /// 这一对」。跨端不受影响：作品图谱同步按合集自然键 `<type>:<name>` 对齐，本机没有
+  /// 该合集的连接本来就不发出、对端发来也跳过（`media_link_sync.dart`）；同名合集
+  /// 以后再出现，对端的连接会照常同步回来。整理器撤销要还原的连接由
+  /// [FushiDatabase.captureMediaCollectionSnapshot] 在删之前记下。返回删掉的合集行数。
+  Future<int> _dropMediaCollectionRow(int id) async {
+    final String key = collectionTagEntryKey(id);
+    await deleteTagAssignmentsForHost(TagHostKind.collection, key);
+    final String kind = MediaLinkKind.videoCollection.dbValue;
+    await (delete(mediaLinks)..where(
+          (t) =>
+              (t.fromKind.equals(kind) & t.fromKey.equals(key)) |
+              (t.toKind.equals(kind) & t.toKey.equals(key)),
+        ))
+        .go();
+    return (delete(mediaCollections)..where((t) => t.id.equals(id))).go();
+  }
 
   // ── audio cues ──────────────────────────────────────────────────
   // [bookKey] is the owner key: either an audiobook bookKey OR an srt_books.uid
@@ -1976,6 +3222,8 @@ mixin _FushiDbLibrary on _$FushiDatabase, _FushiDbTagsSync {
     // 见 deleteEpubBook）。
     await removeEntryFromAllCollections(MediaKind.srt, uid);
     await deleteTagAssignmentsForHost(TagHostKind.srt, uid);
+    // v155：单本刮削资料 / 附加图（逻辑外键）同事务清。
+    await _purgeItemScrapeRows(this, MediaKind.srt, <String>[uid]);
     // v137：远端音频绑定同事务清（逻辑外键，没有级联）。
     await (delete(
       remoteAudioBindings,

@@ -2368,6 +2368,15 @@
     margin: 4px 0 6px;
 }
 
+/* 拍板台 6uasoIUvSR：汉字区块是一张 <details class="kanji-card-section glossary-group">，
+   默认折叠成一行（卡片皮肤 / 箭头 / 标题行沿用词典卡 .glossary-group / .dict-label）。
+   标题行 = 「汉字 · 粉」+ 区块里的汉字词典名。 */
+.kanji-card-summary-dicts {
+    margin-left: 6px;
+    font-weight: normal;
+    overflow-wrap: anywhere;
+}
+
 .kanji-card {
     margin-top: 4px;
     padding: 8px 10px;
@@ -2480,7 +2489,7 @@
    M3E 形状变形：静息整圆，按下收成 10px 圆角方块并缩到 0.92，松手带轻过冲弹回。
    时长对齐 Flutter 共享动效 token（FushiMotion.micro 90ms 按下 / short 180ms 松手 +
    release 软过冲）；减弱动态效果由 JS 挂 .no-motion 归零，墨水屏走 html.eink 通配压平。
-   Apple 设计系统（html.fushi-glass-host.fushi-apple）在后面换成 Apple 胶囊口径。 */
+   Apple 设计系统（html.fushi-glass-host.fushi-apple）在后面换成裸字形按钮。 */
 .ctx-adjust-button {
     box-sizing: border-box;
     width: 32px;
@@ -2537,7 +2546,7 @@
    （「复习中 · 3天后」/「新卡」/「已暂停」）只进提示与无障碍标签。复习模块关着时 popup.js
    根本不渲染它。按队列分色——到期复习用主色、学习中用三级色、新卡用次级色、暂停
    用中性灰；颜色全部走注入的色角色变量（亮 / 暗 / 自定义主题自动跟随），淡染半透明，
-   自定义卡面底色下同样成立。Apple 设计系统在下面换成系统灰底 + 强调色图标。
+   自定义卡面底色下同样成立。Apple 设计系统在下面换成裸字形按钮（保留队列强调色）。
    墨水屏由 html.eink 通配压平圆角 / 动效。 */
 .srs-status-badge {
     border: none;
@@ -2581,104 +2590,130 @@
     opacity: 0.7;
 }
 
-/* 「我库里的例句」（popup.js createLibrarySentencesSection）：词条末尾的一块，按模块分组。
-   M3E：标题用 label 级小字 + 次要色，每条例句是整行可点的低调 tonal 行（hover / focus 状态层
-   + 按下轻缩），命中词用主色淡染高亮。进场：淡入 + 上移 6px（短时长，对齐 FushiMotion.short），
-   减弱动态效果时 JS 不挂 entering；墨水屏由 html.eink 通配压平。Apple 设计系统在下面换成
-   系统灰填充。颜色全部走注入的色角色变量。 */
-.library-sentences {
-    margin-top: 8px;
-    padding-top: 6px;
-    border-top: 1px solid color-mix(in srgb, var(--text-color) 10%, transparent);
-    opacity: 1;
-    transform: none;
-    transition: opacity 0.18s cubic-bezier(0.2, 0, 0, 1), transform 0.18s cubic-bezier(0.2, 0, 0, 1);
+/* Apple 设计系统（iOS 27 / macOS 27 工具栏口径）：词条头的动作按钮（♪ / ☆ / + / ✓ /
+   ↗ / 复习徽标 / 清空草稿 / 调整上下文）一律是**裸字形按钮**——无底色、不染容器，静息
+   secondaryLabel（正文色 62%），悬停变 label 色并在字形下浮出一枚半透明圆，按下圆加深；
+   不做形状变形、不缩放。命中区统一 44×44（iOS HIG 最小触控区，macOS 档同样够大），用
+   上下 -6px 外边距把行高仍收在 32，不把词头行撑高；圆只画在 6px 内边距内的 32px 内容盒
+   （background-clip: content-box，内圆角随 border-radius 50% 自动成正圆）。
+   状态色：已收藏 = 系统黄实心星（与系统 App 的收藏同色）；已制卡 ✓ = label 色；最新可改
+   ✓↩ = 系统绿；复习徽标保留按队列的强调色（状态含义不能丢）；禁用 / 暂无发音照旧淡显。
+   焦点环 = 强调色半透明 3px 环（macOS 键盘焦点环），落在圆外缘。
+   html.fushi-glass-host 开头，生成器整条丢弃（扩展没有 Apple 设计系统）。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons {
+    gap: 0;
 }
 
-.library-sentences.library-sentences-hidden {
-    display: none;
-}
-
-.library-sentences.library-sentences-entering {
-    opacity: 0;
-    transform: translateY(6px);
-}
-
-.library-sentences-title {
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    color: var(--md-sys-color-secondary, var(--text-color));
-    opacity: 0.85;
-    margin-bottom: 4px;
-}
-
-.library-sentences-group {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin-bottom: 4px;
-}
-
-.library-sentences-group-label {
-    font-size: 11px;
-    color: var(--text-color);
-    opacity: 0.6;
-    margin: 2px 0 0 2px;
-}
-
-.library-sentence {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 1px;
+:where(#entries-container).fushi-glass-host.fushi-apple .ctx-adjust-button,
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .inline-action-button {
     box-sizing: border-box;
-    width: 100%;
-    min-height: 32px;
-    padding: 5px 8px;
+    width: 44px;
+    height: 44px;
+    margin-block: -6px;
+    padding: 6px;
     border: none;
-    border-radius: 10px;
-    text-align: start;
-    font: inherit;
-    font-size: 0.92em;
-    line-height: 1.45;
-    color: var(--text-color);
+    border-radius: 50%;
+    font-size: 20px;
+    color: color-mix(in srgb, var(--text-color) 62%, transparent);
     background-color: transparent;
-    cursor: pointer;
+    background-image: none;
+    background-clip: content-box;
+    box-shadow: none;
+    opacity: 1;
     outline: none;
+    transform: none;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.15s ease, transform 0.18s cubic-bezier(0.34, 1.3, 0.64, 1);
+    transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.library-sentence:hover,
-.library-sentence:focus-visible {
-    background-color: color-mix(in srgb, var(--md-primary, var(--primary-color)) 10%, transparent);
+:where(#entries-container).fushi-glass-host.fushi-apple .ctx-adjust-button:where(:not(:disabled)):hover,
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .inline-action-button:where(:not(:disabled)):hover {
+    color: var(--text-color);
+    background-color: color-mix(in srgb, var(--text-color) 8%, transparent);
 }
 
-.library-sentence:focus-visible {
-    box-shadow: 0 0 0 2px var(--md-primary, var(--primary-color));
+:where(#entries-container).fushi-glass-host.fushi-apple .ctx-adjust-button:focus-visible,
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .inline-action-button:focus-visible {
+    color: var(--text-color);
+    background-color: color-mix(in srgb, var(--text-color) 8%, transparent);
+    outline: 3px solid color-mix(in srgb, var(--md-primary, var(--primary-color)) 55%, transparent);
+    outline-offset: -6px;
 }
 
-.library-sentence:active {
-    transform: scale(0.985);
-    background-color: color-mix(in srgb, var(--md-primary, var(--primary-color)) 16%, transparent);
-    transition-duration: 0.09s;
+:where(#entries-container).fushi-glass-host.fushi-apple .ctx-adjust-button:where(:not(:disabled)):active,
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .inline-action-button:where(:not(:disabled)):active {
+    border-radius: 50%;
+    transform: none;
+    opacity: 1;
+    background-color: color-mix(in srgb, var(--text-color) 15%, transparent);
+    transition-duration: 0s;
 }
 
-.library-sentence-text {
-    overflow-wrap: anywhere;
+:where(#entries-container).fushi-glass-host.fushi-apple .ctx-adjust-button:disabled,
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .inline-action-button:disabled {
+    opacity: 0.3;
+    cursor: default;
 }
 
-.library-sentence-hl {
-    color: inherit;
-    background-color: color-mix(in srgb, var(--md-primary, var(--primary-color)) 22%, transparent);
-    border-radius: 3px;
-    padding: 0 1px;
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .audio-button.audio-unavailable {
+    opacity: 0.4;
 }
 
-.library-sentence-source {
-    font-size: 11px;
-    opacity: 0.6;
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .favorite-button.favorited {
+    color: #ffcc00;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple[data-theme="dark"] .header-buttons > .favorite-button.favorited {
+    color: #ffd60a;
+}
+
+/* 制卡按钮在 Apple 下与同排一样是 SF 字形 SVG（popup.js __fushiPaintMineGlyph：plus /
+   checkmark / checkmark + arrow.uturn.left 角标），不再用文本标记与 ::before/::after 拼的十字：
+   摘掉十字、恢复文本填充、字号与同排对齐。未制卡 plus 用强调色（主动作）。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .mine-button,
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .mine-button.latest {
+    font-size: 20px;
+    -webkit-text-fill-color: currentColor;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .mine-button::before,
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .mine-button::after {
+    content: none;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .mine-button:where(:not(.duplicate)) {
+    color: var(--md-primary, var(--primary-color));
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .inline-action-button > svg {
+    display: block;
+    width: 1em;
+    height: 1em;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .mine-button.duplicate {
+    color: var(--text-color);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .mine-button.latest {
+    color: #34c759;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple[data-theme="dark"] .header-buttons > .mine-button.latest {
+    color: #30d158;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .srs-status-badge {
+    color: var(--md-primary, var(--primary-color));
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .header-buttons > .srs-status-badge.srs-status-suspended {
+    color: color-mix(in srgb, var(--text-color) 62%, transparent);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple.fushi-reduced-motion .header-buttons > .inline-action-button,
+:where(#entries-container).fushi-glass-host.fushi-apple .ctx-adjust-button.no-motion {
+    transition: none;
 }
 
 /* =====================================================================
@@ -2808,6 +2843,140 @@
     min-height: 320px;
 }
 
+/* =====================================================================
+ * 跨应用语音缓存「调整句子音频」面板（拍板 design-cross-app-audio-trim-ui，popup.js
+ * openCrossAppAudioPanel）。外框复用 .mined-action-backdrop / -panel / -btn（默认、M3E
+ * 两套主题都已写好），这里只加波形区、端点手柄、播放头与进出场动效。波形柱的颜色是
+ * canvas 的 CSS color（JS 读 getComputedStyle），不在 JS 里写死。
+ * ===================================================================== */
+.crossapp-audio-panel {
+    width: min(480px, 100%);
+    animation: fushi-crossapp-panel-in 0.22s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.crossapp-audio-wave {
+    position: relative;
+    height: 96px;
+    margin: 4px 0;
+    border-radius: 8px;
+    background: var(--md-surface-container, color-mix(in srgb, var(--text-color) 8%, transparent));
+    color: var(--md-primary, var(--primary-color));
+    cursor: pointer;
+    touch-action: none;
+}
+
+.crossapp-audio-wave.dragging {
+    cursor: ew-resize;
+}
+
+.crossapp-audio-canvas {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    color: inherit;
+}
+
+.crossapp-audio-selection {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    background: color-mix(in srgb, currentColor 16%, transparent);
+    pointer-events: none;
+}
+
+.crossapp-audio-playhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    background: var(--md-tertiary, var(--text-color));
+    pointer-events: none;
+}
+
+/* 端点手柄：命中区 24px 宽（拖动由波形区统一判），视觉是一条 2px 竖线 + 中部握把。 */
+.crossapp-audio-handle {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 24px;
+    margin-left: -12px;
+    cursor: ew-resize;
+    outline: none;
+}
+
+.crossapp-audio-handle::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 11px;
+    width: 2px;
+    background: currentColor;
+}
+
+.crossapp-audio-handle::after {
+    content: '';
+    position: absolute;
+    top: calc(50% - 12px);
+    left: 9px;
+    width: 6px;
+    height: 24px;
+    border-radius: 3px;
+    background: currentColor;
+}
+
+.crossapp-audio-handle:focus-visible::after {
+    box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 40%, transparent);
+}
+
+.crossapp-audio-range {
+    font-size: 0.85em;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.8;
+}
+
+/* 入口在探测到这次查词录到了声音后才露出：缩放淡入，不是突兀地跳出来。 */
+.crossapp-audio-button.crossapp-audio-revealed {
+    animation: fushi-crossapp-reveal 0.2s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.crossapp-audio-panel.no-motion,
+.crossapp-audio-button.no-motion {
+    animation: none;
+}
+
+@keyframes fushi-crossapp-panel-in {
+    from {
+        opacity: 0;
+        transform: translateY(8px) scale(0.97);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+@keyframes fushi-crossapp-reveal {
+    from {
+        opacity: 0;
+        transform: scale(0.8);
+    }
+    to {
+        opacity: 1;
+        transform: none;
+    }
+}
+
+/* 面板比「卡片已在 Anki 中」高（多一块波形）：撑出的最小高度也更高。 */
+:where(#entries-container).crossapp-audio-open,
+:where(#entries-container).crossapp-audio-open body {
+    min-height: 380px;
+}
+
 :where(html.fushi-glass-host, .fushi-glass) .frequency-group {
     border-color: color-mix(in srgb, var(--primary-color) 38%, transparent);
 }
@@ -2899,14 +3068,15 @@
 }
 
 /* 收起的卡只剩标题行：底部内边距跟着收掉，标题行上下居中。
-   用户 10-09「折叠状态紧凑一点」：收起行从 44px 收到 40px（仍 ≥ 40dp 的点按区，
-   且随 A−/A+ 的 zoom 等比放大），展开态标题行仍是 44px，展开后的版式不变。 */
+   行高（用户 10-09 → 11-27 两次「折叠状态紧凑一点」）：桌面标题行（收起 / 展开同高）
+   28px；触屏（html.fushi-touch：Android / iOS）保留 36px 点按区。都随 A−/A+ 的 zoom
+   等比放大。只改高度，M3E 的卡面 / 圆角 / 配色不动（Apple 层另有自己的行高）。 */
 :where(#entries-container).fushi-m3e .glossary-group:not([open]) {
     padding-bottom: 0;
 }
 
-:where(#entries-container).fushi-m3e .glossary-group:not([open]) > .dict-label {
-    min-height: 40px;
+:where(#entries-container).fushi-m3e.fushi-touch .dict-label {
+    min-height: 36px;
 }
 
 /* 单列分段列表：两张收起卡之间仍是 2px（与查词历史分段列表同口径），这里不加大；
@@ -2918,7 +3088,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 44px;
+    min-height: 28px;
     padding-bottom: 0;
     font-size: var(--md-sys-typescale-title-small-size);
     line-height: var(--md-sys-typescale-title-small-line-height);
@@ -3412,6 +3582,30 @@
     background: var(--md-sys-color-surface-container-high);
 }
 
+/* 汉字区块单独成卡（不在词典分段列表里）：四角都是分段列表首尾的 24 圆角，标题行的
+   按压层跟着卡片圆角走（同 .glossary-group:first-child / :last-child 的标题行规则）。 */
+:where(#entries-container).fushi-m3e .kanji-card-section.glossary-group {
+    border-radius: 24px;
+}
+
+:where(#entries-container).fushi-m3e .kanji-card-section.glossary-group > .dict-label {
+    border-top-left-radius: 24px;
+    border-top-right-radius: 24px;
+}
+
+:where(#entries-container).fushi-m3e .kanji-card-section.glossary-group:not([open]) > .dict-label {
+    border-bottom-left-radius: 24px;
+    border-bottom-right-radius: 24px;
+}
+
+:where(#entries-container).fushi-m3e .kanji-card-summary-dicts {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-left: 0;
+    font-size: var(--md-sys-typescale-body-small-size);
+    line-height: var(--md-sys-typescale-body-small-line-height);
+}
+
 :where(#entries-container).fushi-m3e .kanji-card-char {
     display: inline-flex;
     align-items: center;
@@ -3545,6 +3739,29 @@
 
 /* 「新增为重复卡」旁的次要动作：M3 outlined button（outline-variant 描边 + on-surface 字，同 app
    outlinedButtonTheme），不再用主色字。 */
+/* 「调整句子音频」面板的波形区：M3E 中圆角 + surfaceContainer 底，柱与端点用 primary，
+   播放头 tertiary，区间读数 onSurfaceVariant。 */
+:where(#entries-container).fushi-m3e .crossapp-audio-wave {
+    border-radius: var(--md-sys-shape-corner-medium);
+    background: var(--md-sys-color-surface-container);
+    color: var(--md-sys-color-primary);
+}
+
+:where(#entries-container).fushi-m3e .crossapp-audio-playhead {
+    background: var(--md-sys-color-tertiary);
+}
+
+:where(#entries-container).fushi-m3e .crossapp-audio-range {
+    color: var(--md-sys-color-on-surface-variant);
+    opacity: 1;
+    font-size: var(--md-sys-typescale-body-medium-size);
+}
+
+:where(#entries-container).fushi-m3e.fushi-reduced-motion .crossapp-audio-panel,
+:where(#entries-container).fushi-m3e.fushi-reduced-motion .crossapp-audio-button {
+    animation: none;
+}
+
 :where(#entries-container).fushi-m3e .mined-action-btn.ghost {
     color: var(--md-sys-color-on-surface);
     border-color: var(--md-sys-color-outline-variant);
@@ -3567,6 +3784,461 @@
 :where(#entries-container).fushi-m3e.fushi-reduced-motion .mined-action-btn:active,
 :where(#entries-container).fushi-m3e.fushi-reduced-motion .header-buttons > .inline-action-button:active {
     transform: none;
+}
+
+/* =====================================================================
+ * Apple 设计系统视觉层（html.fushi-glass-host.fushi-apple）。
+ *
+ * 用户 2026-11-26：Cupertino 下的词典弹窗按 Apple 设计重做，不影响 Material。此前 Apple
+ * 只换了词条头的动作按钮（上面 .header-buttons 段），词典卡 / 标签 / 折叠行仍是基础层的
+ * Niratan 描边卡 + 左侧小三角，与 app 其它 Apple 页面不是一套语言。本层按 iOS 26 /
+ * macOS 26 的 inset grouped 列表重排：
+ *   · 单列（一本词典 / 列数 1 / 视口只装得下一列）= 一个分组：所有词典卡并成一块圆角
+ *     分组（半透明淡亮 cell 压在弹窗玻璃上，2026-11-27 起不再是实白），卡间无缝，
+ *     行间是从文字左缘起的发丝分隔线（inset separator）；
+ *   · 多列（popup.js 按有效列数挂 html.fushi-dict-multicol，masonry 与 CSS grid 回落
+ *     都算；masonry 间距由 masonryGap() 决定）= 各自独立的圆角 cell，不画分隔线；
+ *   · 词典名行 = 列表行：桌面 24px / 13px、触屏 36px / 15px（--fa-row-*），折叠指示是行尾的 chevron（收起指右、
+ *     展开指下，同 SwiftUI DisclosureGroup），按下整行铺 systemFill；
+ *   · 标签 = 系统 fill 小圆角块 + secondaryLabel 字；频率 / 音调来源 = 强调色淡染；
+ *   · 词头 = Large Title 字重。
+ * 颜色全部取 Apple 系统色（与 FushiAppleColors 同值，按 data-theme 分两档）；强调色走
+ * Dart 注入的 --md-primary（Apple 设计系统下 ColorScheme.primary 就是 Apple 强调色，见
+ * fushi_apple_palette.dart appleColorScheme）。不变式与 M3E 层相同：振假名预留走 em、
+ * chevron 只用 transform 换朝向（BUG-2049）、masonry 间距归 popup.js。
+ * 用户「词典样式自定义」编译的规则全带 !important（dictionary_style_css.dart），本层
+ * 不会盖掉用户设置；样式编辑器的实时预览注入同一段主题 class，自动同外观。
+ * html.fushi-glass-host 开头，扩展生成器整条丢弃（扩展没有 Apple 设计系统）。
+ * ===================================================================== */
+:where(#entries-container).fushi-glass-host.fushi-apple {
+    --fa-label: var(--text-color);
+    --fa-secondary-label: color-mix(in srgb, var(--text-color) 60%, transparent);
+    --fa-tertiary-label: color-mix(in srgb, var(--text-color) 32%, transparent);
+    --fa-accent: var(--md-primary, var(--primary-color));
+    --fa-fill: rgba(120, 120, 128, 0.2);
+    --fa-tertiary-fill: rgba(118, 118, 128, 0.12);
+    --fa-quaternary-fill: rgba(116, 116, 128, 0.08);
+    --fa-separator: rgba(60, 60, 67, 0.2);
+    /* 词典卡 = 同一块玻璃上的一层淡亮填充（用户 2026-11-27：白卡也上材质，参照 Hoshi
+       Reader），不再是近乎不透明的白 cell；多列时另加一圈顶亮底暗的 1px 描边勾出卡缘。 */
+    --fa-cell: rgba(255, 255, 255, 0.5);
+    --fa-cell-rim: rgba(255, 255, 255, 0.75);
+    --fa-cell-line: rgba(60, 60, 67, 0.1);
+    --fa-group-radius: 10px;
+    --fa-row-inset: 12px;
+    /* 词典名行高（用户 2026-11-27「收起时更紧凑」）：桌面 24px / 13px 字，触屏
+       （html.fushi-touch）36px / 15px 字保点按区。 */
+    --fa-row-min: 24px;
+    --fa-row-font: 13px;
+    --fa-row-line: 18px;
+    --fa-ease: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple[data-theme="dark"] {
+    --fa-fill: rgba(120, 120, 128, 0.36);
+    --fa-tertiary-fill: rgba(118, 118, 128, 0.24);
+    --fa-quaternary-fill: rgba(116, 116, 128, 0.18);
+    --fa-separator: rgba(84, 84, 88, 0.55);
+    --fa-cell: rgba(255, 255, 255, 0.05);
+    --fa-cell-rim: rgba(255, 255, 255, 0.12);
+    --fa-cell-line: rgba(255, 255, 255, 0.08);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple.fushi-touch {
+    --fa-row-min: 36px;
+    --fa-row-font: 15px;
+    --fa-row-line: 20px;
+    --fa-row-inset: 16px;
+}
+
+/* ── 词典卡：inset grouped cell ── */
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-group {
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background-color: var(--fa-cell);
+    box-shadow: none;
+    /* 按压底色铺满标题行，圆角由卡片裁出（overflow:clip 不建滚动容器，不影响 fixed 浮层）。 */
+    overflow: clip;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-group[open] {
+    padding-bottom: 10px;
+}
+
+/* 展开卡：标题行下一道发丝线把卡头和释义分开（行变矮后靠这条线读出层级）。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-group[open] > .dict-label {
+    margin-bottom: 6px;
+    box-shadow: inset 0 -0.5px 0 var(--fa-separator);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-group > :not(summary) {
+    margin-left: var(--fa-row-inset);
+    margin-right: var(--fa-row-inset);
+}
+
+/* 单列：卡间无缝并成一个分组，组首尾圆角；第二张起顶边画 inset 发丝分隔线（背景渐变
+   画线，不占布局、不依赖 <details> 上的伪元素）。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-section > .category-body > .glossary-group {
+    margin-top: 0;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-section > .category-body > .glossary-group + .glossary-group {
+    background-image: linear-gradient(var(--fa-separator), var(--fa-separator));
+    background-size: calc(100% - var(--fa-row-inset)) 1px;
+    background-position: var(--fa-row-inset) 0;
+    background-repeat: no-repeat;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-section > .category-body > .glossary-group:first-child {
+    border-top-left-radius: var(--fa-group-radius);
+    border-top-right-radius: var(--fa-group-radius);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-section > .category-body > .glossary-group:last-child {
+    border-bottom-left-radius: var(--fa-group-radius);
+    border-bottom-right-radius: var(--fa-group-radius);
+}
+
+/* 多列（popup.js updateEffectiveDictColumns 按有效列数 > 1 挂 html.fushi-dict-multicol；
+   masonry 与 CSS grid 回落两种排法都覆盖）：各自独立的圆角 cell，不画分隔线。与上面单列
+   分组的几条同特异度，靠排在其后生效。 */
+:where(#entries-container).fushi-glass-host.fushi-apple.fushi-dict-multicol .glossary-section > .category-body > .glossary-group {
+    border-radius: var(--fa-group-radius);
+    background-image: none;
+    box-shadow: inset 0 1px 0 var(--fa-cell-rim), inset 0 0 0 0.5px var(--fa-cell-line);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple.fushi-dict-multicol[data-theme="dark"] .glossary-section > .category-body > .glossary-group {
+    box-shadow: inset 0 0 0 1px var(--fa-cell-rim);
+}
+
+/* CSS grid 回落时的行距（与 masonry 收起卡行距 masonryCollapsedRowGap() 4px 同值，卡片自身
+   margin-top 已在上面归零，不会叠成双倍）；masonry 接管后 body 是绝对定位容器，行距由
+   popup.js 决定，row-gap 不参与。 */
+:where(#entries-container).fushi-glass-host.fushi-apple.fushi-dict-multicol .glossary-section > .category-body {
+    row-gap: 4px;
+}
+
+/* 汉字区块单独成一个分组（不在词典列表里）。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .kanji-card-section.glossary-group {
+    border-radius: var(--fa-group-radius);
+}
+
+/* ── 词典名行：列表行 + 行尾 chevron ── */
+:where(#entries-container).fushi-glass-host.fushi-apple .dict-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: var(--fa-row-min);
+    padding: 0 var(--fa-row-inset);
+    font-size: var(--fa-row-font);
+    line-height: var(--fa-row-line);
+    /* 列表行标题是常规字重（iOS 行标题 = Body Regular）：CJK 字体多数没有 Medium，500
+       会落到 W6 粗体，一列词典名全是粗体反而抢释义的戏。当前词典另用强调色 + 600。 */
+    font-weight: 400;
+    letter-spacing: -0.01em;
+    color: var(--fa-label);
+    opacity: 1;
+    transition: background-color 0.2s ease;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .dict-label:active {
+    background-color: var(--fa-fill);
+    transition-duration: 0s;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .dict-label.selected {
+    color: var(--fa-accent);
+    font-weight: 600;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .dict-label > .dict-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 2px 0;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .kanji-card-summary-dicts {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-left: 0;
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 400;
+    color: var(--fa-secondary-label);
+}
+
+/* chevron：纯 CSS 描边（零字体依赖），布局盒恒 8×8、只旋转（BUG-2049）。收起 = 指右
+   (›)，展开 = 指下；tertiaryLabel 色、半粗笔画，与 SF Symbols chevron.right 同重。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-group > summary::before {
+    order: 1;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    width: 8px;
+    height: 8px;
+    margin: 0 2px 0 auto;
+    border: 0;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    border-radius: 0 0 1px 0;
+    color: var(--fa-tertiary-label);
+    opacity: 1;
+    vertical-align: baseline;
+    transform: rotate(-45deg);
+    transition: transform 0.3s var(--fa-ease);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-group[open] > summary::before {
+    transform: rotate(45deg);
+}
+
+/* ── 词头：Large Title 字重 ── */
+:where(#entries-container).fushi-glass-host.fushi-apple .entry {
+    padding: 12px 0;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .entry:first-child {
+    padding-top: 0;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .entry-header {
+    column-gap: 12px;
+    padding-top: 0;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .expression {
+    font-size: clamp(26px, 7vw, 32px);
+    line-height: 1.2;
+    font-weight: 700;
+    letter-spacing: 0;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .entry-current .entry-header::before {
+    border-left-color: var(--fa-accent);
+}
+
+/* ── 元数据行（词形 / 变形 / 频率 / 音调）：22 高小圆角块，行内 6、行间 6 ── */
+:where(#entries-container).fushi-glass-host.fushi-apple .entry-tags,
+:where(#entries-container).fushi-glass-host.fushi-apple .entry-header-meta > .entry-tags:not(:first-child) {
+    margin-top: 6px;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .tag-row {
+    gap: 6px;
+    margin-top: 0;
+    align-items: center;
+    line-height: normal;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .tag-row + .tag-row,
+:where(#entries-container).fushi-glass-host.fushi-apple .category-section,
+:where(#entries-container).fushi-glass-host.fushi-apple .frequency-section + .pitch-section {
+    margin-top: 6px;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-section {
+    margin-top: 14px;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .expr-tag,
+:where(#entries-container).fushi-glass-host.fushi-apple .deinflection-tag,
+:where(#entries-container).fushi-glass-host.fushi-apple .frequency-group,
+:where(#entries-container).fushi-glass-host.fushi-apple .pitch-dict-label {
+    display: inline-flex;
+    align-items: center;
+    box-sizing: border-box;
+    height: 22px;
+    margin-right: 0;
+    border: none;
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 1;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .expr-tag,
+:where(#entries-container).fushi-glass-host.fushi-apple .deinflection-tag {
+    padding: 0 8px;
+    color: var(--fa-secondary-label);
+    background-color: var(--fa-tertiary-fill);
+}
+
+/* 频率：一枚块，来源名强调色、数值 label 色等宽数字，中间一条发丝竖线。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .frequency-group {
+    align-items: stretch;
+    color: var(--fa-label);
+    background-color: var(--fa-tertiary-fill);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .frequency-dict-label,
+:where(#entries-container).fushi-glass-host.fushi-apple .frequency-values {
+    display: inline-flex;
+    align-items: center;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .frequency-dict-label {
+    padding: 0 7px 0 8px;
+    color: var(--fa-accent);
+    background-color: transparent;
+    font-weight: 600;
+    box-shadow: inset -1px 0 0 var(--fa-separator);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .frequency-values {
+    padding: 0 8px 0 7px;
+    font-variant-numeric: tabular-nums;
+}
+
+/* 音调：来源 = 强调色淡染块；整行中线对齐。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .pitch-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 14px;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .pitch-group {
+    align-items: center;
+    gap: 8px;
+    margin-top: 0;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .pitch-dict-label {
+    padding: 0 8px;
+    font-weight: 600;
+    color: var(--fa-accent);
+    background-color: color-mix(in srgb, var(--fa-accent) 14%, transparent);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .pitch-entries {
+    line-height: 22px;
+}
+
+/* 释义内的义项标签：更小一档，quaternary fill。 */
+:where(#entries-container).fushi-glass-host.fushi-apple .glossary-group > div[data-dictionary] .glossary-tag {
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--fa-secondary-label);
+    background-color: var(--fa-quaternary-fill);
+}
+
+/* ── 词条间分隔：发丝线 + 呼吸 ── */
+:where(#entries-container).fushi-glass-host.fushi-apple hr {
+    border-top-color: var(--fa-separator);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .entry + hr {
+    margin: 14px 0;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple a {
+    color: var(--fa-accent);
+}
+
+/* ── 汉字卡：分组里的内嵌块（quaternary fill、10 圆角），大字落在强调色淡染方块里 ── */
+:where(#entries-container).fushi-glass-host.fushi-apple .kanji-card {
+    border: none;
+    border-radius: 10px;
+    padding: 10px 12px;
+    background: var(--fa-quaternary-fill);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .kanji-card-char {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 56px;
+    min-height: 56px;
+    padding: 6px;
+    border-radius: 12px;
+    color: var(--fa-accent);
+    background: color-mix(in srgb, var(--fa-accent) 12%, transparent);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .kanji-card-char:active {
+    opacity: 0.6;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .kanji-card-label {
+    font-weight: 600;
+    color: var(--fa-secondary-label);
+}
+
+/* ── 提示 / 语法说明：Apple popover（实底 + 发丝描边 + 柔和投影）── */
+:where(#entries-container).fushi-glass-host.fushi-apple .audio-hint,
+:where(#entries-container).fushi-glass-host.fushi-apple .inline-hint,
+:where(#entries-container).fushi-glass-host.fushi-apple .fushi-btn-tip {
+    border: 0.5px solid var(--fa-separator);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 12px;
+    color: var(--fa-label);
+    background: var(--md-surface-container-low, var(--background-color));
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .grammar-tooltip {
+    border: 0.5px solid var(--fa-separator);
+    border-radius: 12px;
+    padding: 10px 14px;
+    color: var(--fa-label);
+    background: var(--md-surface-container-low, var(--background-color));
+    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.18);
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .grammar-tooltip.is-pinned {
+    border-radius: 16px;
+    padding: 14px 16px;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .grammar-tooltip.is-pinned .grammar-tooltip-title {
+    font-size: 22px;
+    font-weight: 700;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .grammar-tooltip.is-pinned .grammar-tooltip-close {
+    color: var(--fa-tertiary-label);
+}
+
+/* ── 空状态：大号 tertiaryLabel 字形 + Headline 标题 + secondaryLabel 说明 ── */
+:where(#entries-container).fushi-glass-host.fushi-apple .no-results {
+    opacity: 1;
+    gap: 6px;
+    color: var(--fa-secondary-label);
+    font-size: 15px;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .no-results-icon {
+    font-size: 44px;
+    opacity: 1;
+    color: var(--fa-tertiary-label);
+    margin-bottom: 6px;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .no-results-title {
+    color: var(--fa-label);
+    font-size: 17px;
+    line-height: 22px;
+    font-weight: 600;
+}
+
+:where(#entries-container).fushi-glass-host.fushi-apple .no-results-hint {
+    opacity: 1;
+    color: var(--fa-secondary-label);
+    font-size: 13px;
+    line-height: 18px;
+}
+
+/* ── 减弱动态效果：chevron 转向与按压底色瞬时 ── */
+:where(#entries-container).fushi-glass-host.fushi-apple.fushi-reduced-motion .glossary-group > summary::before,
+:where(#entries-container).fushi-glass-host.fushi-apple.fushi-reduced-motion .dict-label {
+    transition: none;
 }
 
 /* =====================================================================
@@ -3761,6 +4433,17 @@
     background: var(--background-color);
 }
 
+/* 服务器来源小图标（popup.js __fushiRemoteDictGlyph）：只在释义带 `remote: true`
+   时出现，跟随 .dict-label 字色、略淡，不改变标签行高。 */
+.dict-label > .dict-remote-glyph {
+    display: inline-flex;
+    align-items: center;
+    margin-inline-start: 0.35em;
+    vertical-align: middle;
+    opacity: 0.7;
+    line-height: 0;
+}
+
 /* ===== BYOK AI Explanation =================================================
    契约见 docs/agent/ai-explanation.md。用既有的 MD3 变量取色，不自带调色板：
    参考实现在这里写死了 #f8f9ff / #1a1d2e 两套渐变，换主题就脏。 */
@@ -3893,7 +4576,7 @@
 
 /* ── theme.css tokens, re-rooted to the in-page hosts (generated; edit theme.css) ── */
 /* ── ① 调色板 ── */
-:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host) {
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host) {
   color-scheme: light dark;
   --fushi-bg: #fdfeff;
   --fushi-surface: #ffffff;
@@ -3934,12 +4617,12 @@
   --fushi-on-scrim: #f7f8f2;
 }
 
-:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-theme="light"] {
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-theme="light"] {
   color-scheme: light;
 }
 
 @media (prefers-color-scheme: dark) {
-  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host):not([data-theme="light"]) {
+  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host):not([data-theme="light"]) {
     --fushi-bg: #081217;
     --fushi-surface: #040c11;
     --fushi-surface-low: #121c21;
@@ -3975,7 +4658,7 @@
   }
 }
 
-:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-theme="dark"] {
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-theme="dark"] {
   color-scheme: dark;
   --fushi-bg: #081217;
   --fushi-surface: #040c11;
@@ -4021,7 +4704,7 @@
  *  形状 / 字阶 / 状态层 / 高度 / 动效与 fushi/assets/popup/m3e-tokens.css 同名同值（弹窗那份的
  *  颜色角色读 app 下发的 --md-*，所以不能直接 <link>；数值由 extension-style.test.js 钉成一致）。
  */
-:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host) {
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host) {
   /* 颜色角色 */
   --md-sys-color-primary: var(--fushi-primary);
   --md-sys-color-on-primary: var(--fushi-on-primary);
@@ -4123,6 +4806,17 @@
   --md-sys-typescale-font: "Google Sans Flex", "Google Sans", "Roboto Flex", "Roboto", "Hiragino Sans", "Yu Gothic UI", "Segoe UI", system-ui, sans-serif;
 }
 
+/* 中文界面：汉字先落到中文字体，不让日文字体（Hiragino / Yu Gothic）按日文字形渲染中文、再和雅黑回退混排。
+   只列带真粗体字重的系统字体（苹方 / 雅黑 UI / 思源）：只装了 Regular 的第三方字体（如 MiSans）会被浏览器合成粗体，笔画发糊。
+   拉丁字母仍走上面同一组无衬线；简体 / 繁体各取对应地区字形。 */
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host):lang(zh) {
+  --md-sys-typescale-font: "Google Sans Flex", "Google Sans", "Roboto Flex", "Roboto", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", system-ui, sans-serif;
+}
+
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host):is(:lang(zh-Hant), :lang(zh-TW), :lang(zh-HK), :lang(zh-MO)) {
+  --md-sys-typescale-font: "Google Sans Flex", "Google Sans", "Roboto Flex", "Roboto", "Segoe UI Variable Text", "Segoe UI", "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC", system-ui, sans-serif;
+}
+
 /*
  *  ── ③ 外观风格（extensionStyle）：形状 / 表面 / 层次 / 动效 token ──
  *
@@ -4137,7 +4831,7 @@
  *  由 theme.js stampStyle 写同名属性。没有 data-style（或未知值）= M3E。
  *  material.css 只消费这里的 token，不另立数值。
  */
-:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host) {
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host) {
   /* 形状 */
   --fushi-shape-card: var(--md-sys-shape-corner-extra-large);
   --fushi-shape-item: var(--md-sys-shape-corner-large);
@@ -4171,7 +4865,7 @@
   --fushi-mat-orb-3: transparent;
   --fushi-mat-orb-strength: 0%;
   --fushi-mat-field: var(--md-sys-color-surface-container-highest);
-  --fushi-mat-field-hover: color-mix(in oklch, var(--md-sys-color-on-surface) var(--md-sys-state-hover-opacity), var(--md-sys-color-surface-container-highest));
+  --fushi-mat-field-hover: color-mix(in srgb, var(--md-sys-color-on-surface) var(--md-sys-state-hover-opacity), var(--md-sys-color-surface-container-highest));
   --fushi-mat-field-focus: var(--md-sys-color-surface-container-highest);
   --fushi-mat-thumb: var(--md-sys-color-on-primary);
   --fushi-mat-thumb-shadow: none;
@@ -4179,7 +4873,7 @@
 
 /* ── 液态玻璃（data-style="glass"）。特异性 (0,2,0) 压过 M3E 缺省；暗色块 (0,3,0)；兼容层同为 (0,3,0)
    且排在暗色块之后，暗色下也不会把实心回落盖回半透明。 ── */
-:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"] {
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"] {
   --fushi-shape-card: 20px;
   --fushi-shape-item: 10px;
   --fushi-shape-control: 999px;
@@ -4218,7 +4912,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"]:not([data-theme="light"]) {
+  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"]:not([data-theme="light"]) {
     --fushi-mat-fill: color-mix(in oklch, color-mix(in oklch, var(--fushi-surface) 55%, black) 34%, transparent);
     --fushi-mat-fill-strong: color-mix(in oklch, color-mix(in oklch, var(--fushi-surface) 65%, black) 50%, transparent);
     --fushi-mat-fill-subtle: color-mix(in oklch, color-mix(in oklch, var(--fushi-surface) 55%, black) 22%, transparent);
@@ -4237,7 +4931,7 @@
   }
 }
 
-:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"][data-theme="dark"] {
+:where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"][data-theme="dark"] {
   --fushi-mat-fill: color-mix(in oklch, color-mix(in oklch, var(--fushi-surface) 55%, black) 34%, transparent);
   --fushi-mat-fill-strong: color-mix(in oklch, color-mix(in oklch, var(--fushi-surface) 65%, black) 50%, transparent);
   --fushi-mat-fill-subtle: color-mix(in oklch, color-mix(in oklch, var(--fushi-surface) 55%, black) 22%, transparent);
@@ -4258,7 +4952,7 @@
 /* 玻璃的兼容层：内核不支持 backdrop-filter，或用户要求减少透明度 → 实心填充、不模糊（层次靠
    描边与投影还在）。特异性 (0,3,0)、又排在玻璃明暗两块之后：暗色块不会把实心填充盖回半透明。 */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"]:is([data-theme], :not([data-theme])) {
+  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"]:is([data-theme], :not([data-theme])) {
     --fushi-mat-fill: var(--fushi-surface);
     --fushi-mat-fill-strong: var(--fushi-surface);
     --fushi-mat-fill-subtle: var(--fushi-surface-muted);
@@ -4269,7 +4963,7 @@
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"]:is([data-theme], :not([data-theme])) {
+  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host)[data-style="glass"]:is([data-theme], :not([data-theme])) {
     --fushi-mat-fill: var(--fushi-surface);
     --fushi-mat-fill-strong: var(--fushi-surface);
     --fushi-mat-fill-subtle: var(--fushi-surface-muted);
@@ -4283,7 +4977,7 @@
 /* 减少动态效果：弹簧过冲换成不过冲的效果曲线、时长压到最短（material.css / 页内浮层再把
    入场动画归零）。两套风格都适用。 */
 @media (prefers-reduced-motion: reduce) {
-  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host):is([data-style], :not([data-style])) {
+  :where(#fushi-drawer, #fushi-subtitle-overlay, #fushi-subtitle-mask, #fushi-subtitle-drop-hint, #fushi-queue-chip, #fushi-toast, #fushi-player-btn, #fushi-player-controls, #fushi-ctx-modal-host):is([data-style], :not([data-style])) {
     --fushi-ease-spatial: var(--md-sys-motion-easing-emphasized);
     --fushi-dur-short: 1ms;
     --fushi-dur-medium: 1ms;
@@ -4393,6 +5087,16 @@
     html #fushi-queue-chip[data-style="glass"] .fushi-queue-list {
         -webkit-backdrop-filter: var(--fushi-mat-filter);
         backdrop-filter: var(--fushi-mat-filter);
+    }
+
+    /* 字幕遮布「模糊」外观（subtitle-mask.js）：糊掉背后的硬字幕，画面轮廓仍在。半径由 JS 写进
+       --fushi-mask-blur（设置里的模糊强度）；薄薄一层 scrim 压一下亮度，白字硬字幕糊开后不再是一团亮斑。
+       不支持 backdrop-filter 时停在段外的不透明 scrim（照样遮得住）。这是遮挡功能而非装饰材质，
+       所以「减少透明度」下不撤（撤了等于把用户要遮的字幕露出来）。 */
+    html #fushi-subtitle-mask[data-appearance="blur"] {
+        background: color-mix(in srgb, var(--fushi-scrim) 24%, transparent);
+        -webkit-backdrop-filter: blur(var(--fushi-mask-blur, 16px));
+        backdrop-filter: blur(var(--fushi-mask-blur, 16px));
     }
 
     @media (prefers-reduced-transparency: reduce) {
@@ -4707,6 +5411,8 @@
     --fushi-sub-radius: 8px;
     --fushi-sub-padding: 6px 12px 7px;
     --fushi-sub-shadow: 0 1px 3px #000, 1px 0 2px #000, -1px 0 2px #000;
+    /* 真描边（粗细×2 + 颜色，subtitle-style.js toCssVars）；默认不描边。 */
+    --fushi-sub-stroke: 0 transparent;
     position: fixed;
     z-index: 2147483637;
     /* top 给的是底边锚点（JS 默认写 88% 处，用户拖过则是记住的分数）：-100% 让文字向上长，
@@ -4754,6 +5460,9 @@
     letter-spacing: var(--fushi-sub-spacing);
     text-align: var(--fushi-sub-align);
     text-shadow: var(--fushi-sub-shadow);
+    -webkit-text-stroke: var(--fushi-sub-stroke);
+    /* 描边画在填充之下：只露出字形外侧那一圈，笔画不被吃细（与 app 底层 stroke + 上层 fill 同构）。 */
+    paint-order: stroke fill;
     white-space: pre-wrap;
     user-select: text;
     cursor: text;
@@ -4922,6 +5631,185 @@
     opacity: 0.82;
     text-shadow: 0 1px 2px #000;
     user-select: none;
+}
+
+/* 字幕遮布（subtitle-mask.js）：盖住视频里烧录的硬字幕。几何由 JS 独占——left/top/position 走
+   video-target.js 视频锚定（内联 !important），width/height 按「画面内容区」比例折成 px 也写成内联
+   !important；其余几何属性在这里钉回默认，全屏时挂进站点全屏元素也不吃站点的通配子元素规则。
+   层级：比字幕覆盖层（2147483637）低一级、同一挂载点 → Fushi 字幕永远压在遮布上面可读可查词；
+   平时 pointer-events:none，不拦点画面 / 查词 / 站点控件。 */
+#fushi-subtitle-mask {
+    position: fixed;
+    z-index: 2147483636;
+    display: block;
+    box-sizing: border-box;
+    right: auto !important;
+    bottom: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
+    max-width: none !important;
+    max-height: none !important;
+    aspect-ratio: auto !important;
+    float: none !important;
+    transform: none !important;
+    border-radius: 6px;
+    /* 纯色与「模糊不可用」的共同底：scrim-strong（明暗两态都是深色，压在任何画面上都稳定）。 */
+    background: var(--fushi-scrim-strong);
+    pointer-events: none;
+    user-select: none;
+}
+
+/* 纯色外观：不透明度由 JS 写进 --fushi-mask-alpha（0..1）。 */
+#fushi-subtitle-mask[data-appearance="solid"] {
+    background: color-mix(in srgb, var(--fushi-scrim-strong) calc(var(--fushi-mask-alpha, 0.9) * 100%), transparent);
+}
+
+/* 相对颜色语法能把 scrim 的 alpha 换成用户的不透明度（100% = 完全不透明）；不支持时停在上面的
+   color-mix（上限是 scrim-strong 自带的 0.92）。 */
+@supports (color: rgb(from red r g b / 50%)) {
+    #fushi-subtitle-mask[data-appearance="solid"] {
+        background: rgb(from var(--fushi-scrim-strong) r g b / var(--fushi-mask-alpha, 0.9));
+    }
+}
+
+/* 编辑模式：可拖可缩放，临时升到字幕覆盖层之上（把手不被字幕挡住）；虚线框用 on-scrim 浅色，
+   深浅画面上都看得见。 */
+#fushi-subtitle-mask[data-editing] {
+    z-index: 2147483638;
+    pointer-events: auto;
+    cursor: move;
+    touch-action: none;
+    outline: 2px dashed var(--fushi-on-scrim);
+    outline-offset: -1px;
+}
+
+#fushi-subtitle-mask[data-editing][data-dragging] {
+    cursor: grabbing;
+}
+
+/* 四角四边的缩放把手：可见圆点 12px、命中区 28px（触屏放大到 40px）。 */
+#fushi-subtitle-mask .fushi-subtitle-mask-handle {
+    display: none;
+    position: absolute;
+    box-sizing: border-box;
+    width: 28px;
+    height: 28px;
+    margin: -14px 0 0 -14px;
+    touch-action: none;
+}
+
+#fushi-subtitle-mask[data-editing] .fushi-subtitle-mask-handle {
+    display: block;
+}
+
+#fushi-subtitle-mask .fushi-subtitle-mask-handle::before {
+    content: "";
+    position: absolute;
+    inset: 8px;
+    border-radius: 50%;
+    background: var(--fushi-primary);
+    box-shadow: 0 0 0 2px var(--fushi-on-primary), 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+#fushi-subtitle-mask .fushi-subtitle-mask-handle[data-dir="nw"] { left: 0; top: 0; cursor: nwse-resize; }
+#fushi-subtitle-mask .fushi-subtitle-mask-handle[data-dir="n"] { left: 50%; top: 0; cursor: ns-resize; }
+#fushi-subtitle-mask .fushi-subtitle-mask-handle[data-dir="ne"] { left: 100%; top: 0; cursor: nesw-resize; }
+#fushi-subtitle-mask .fushi-subtitle-mask-handle[data-dir="e"] { left: 100%; top: 50%; cursor: ew-resize; }
+#fushi-subtitle-mask .fushi-subtitle-mask-handle[data-dir="se"] { left: 100%; top: 100%; cursor: nwse-resize; }
+#fushi-subtitle-mask .fushi-subtitle-mask-handle[data-dir="s"] { left: 50%; top: 100%; cursor: ns-resize; }
+#fushi-subtitle-mask .fushi-subtitle-mask-handle[data-dir="sw"] { left: 0; top: 100%; cursor: nesw-resize; }
+#fushi-subtitle-mask .fushi-subtitle-mask-handle[data-dir="w"] { left: 0; top: 50%; cursor: ew-resize; }
+
+@media (pointer: coarse) {
+    #fushi-subtitle-mask .fushi-subtitle-mask-handle {
+        width: 40px;
+        height: 40px;
+        margin: -20px 0 0 -20px;
+    }
+
+    #fushi-subtitle-mask .fushi-subtitle-mask-handle::before {
+        inset: 13px;
+    }
+}
+
+/* 编辑工具条（提示 + 重置 + 完成）：M3E 全圆胶囊，surface 底、primary 主按钮。默认在遮布上方，
+   放不下时 JS 写 data-bar="below" / "inside"。 */
+#fushi-subtitle-mask .fushi-subtitle-mask-bar {
+    display: none;
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + 10px);
+    translate: -50% 0;
+    align-items: center;
+    gap: 4px;
+    box-sizing: border-box;
+    max-width: calc(100vw - 16px);
+    padding: 4px 4px 4px 14px;
+    border-radius: 9999px;
+    background: var(--fushi-surface);
+    color: var(--fushi-text);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+    font: 500 13px/18px system-ui, -apple-system, "Segoe UI", sans-serif;
+    letter-spacing: normal;
+    text-transform: none;
+    white-space: nowrap;
+    cursor: default;
+}
+
+#fushi-subtitle-mask[data-editing] .fushi-subtitle-mask-bar {
+    display: flex;
+}
+
+#fushi-subtitle-mask[data-bar="below"] .fushi-subtitle-mask-bar {
+    bottom: auto;
+    top: calc(100% + 10px);
+}
+
+#fushi-subtitle-mask[data-bar="inside"] .fushi-subtitle-mask-bar {
+    bottom: auto;
+    top: 8px;
+}
+
+#fushi-subtitle-mask .fushi-subtitle-mask-hint {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--fushi-muted);
+    margin-right: 6px;
+}
+
+#fushi-subtitle-mask .fushi-subtitle-mask-btn {
+    appearance: none;
+    flex: none;
+    min-height: 32px;
+    margin: 0;
+    padding: 6px 14px;
+    border: 0;
+    border-radius: 9999px;
+    background: transparent;
+    color: var(--fushi-primary);
+    font: inherit;
+    cursor: pointer;
+}
+
+#fushi-subtitle-mask .fushi-subtitle-mask-btn:hover {
+    background: color-mix(in srgb, var(--fushi-primary) 10%, transparent);
+}
+
+#fushi-subtitle-mask .fushi-subtitle-mask-btn.is-primary {
+    background: var(--fushi-primary);
+    color: var(--fushi-on-primary);
+}
+
+#fushi-subtitle-mask .fushi-subtitle-mask-btn.is-primary:hover {
+    background: color-mix(in srgb, var(--fushi-primary) 88%, black);
+}
+
+#fushi-subtitle-mask .fushi-subtitle-mask-btn:focus-visible {
+    outline: 2px solid var(--fushi-focus);
+    outline-offset: 2px;
 }
 
 /* 拖字幕文件时的单一全局提示；pointer-events:none，绝不抢宿主页 drop。
@@ -5155,7 +6043,7 @@
    目标元素写 inline !important（站点后到样式/内联尺寸都压得住），关抽屉精确还原。 */
 
 /* ───────────────────────── 播放器内嵌字幕控制（player-controls.js） ─────────────────────────
-   #fushi-player-btn 插在站点自己的控制栏里（YouTube .ytp-right-controls / Netflix 控件行），
+   #fushi-player-btn 可插在 YouTube 或 Netflix 的控制栏里，
    所以它落在**站点的样式作用域**下：站点给 button 设的 font / padding / border / background /
    transform 都会砸到它身上。因此这里逐项显式归零，而不是指望继承——`all: unset` 不用，
    那会连焦点轮廓这些可访问性默认一起抹掉。
@@ -5209,6 +6097,28 @@
     outline-offset: -2px;
 }
 
+.fushi-netflix-inline-controls {
+    flex-wrap: nowrap !important;
+    flex-shrink: 0 !important;
+    min-width: max-content !important;
+}
+
+.fushi-netflix-inline-title {
+    flex-shrink: 1 !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
+}
+
+:is(.fushi-netflix-inline-title, .fushi-netflix-inline-title [data-uia="video-title"]) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.fushi-netflix-inline-controls > #fushi-player-btn {
+    flex-shrink: 0;
+}
+
 #fushi-player-btn .fushi-pc-btn-icon {
     display: block;
     width: 22px;
@@ -5243,7 +6153,11 @@
 /* 通用站点（没有已知控制栏锚点）：按钮自己浮在画面右上角（右下角会压住站点的进度条/音量/全屏），鼠标离开视频即淡出——
    常驻一颗不透明按钮压在画面上，比没有按钮更烦人。M3E：primary-container 圆角方钮（FAB 形）+
    level3 投影，出现时弹簧放大，按下时圆角收紧。边长与 player-controls.js FLOAT_BTN_SIZE 同值。 */
-#fushi-player-btn.is-floating {
+#fushi-player-btn.is-floating,
+#fushi-player-fs-btn {
+    display: grid;
+    place-items: center;
+    padding: 0;
     position: fixed;
     z-index: 2147483639;
     width: 48px;
@@ -5258,18 +6172,22 @@
     pointer-events: none;
 }
 
-#fushi-player-btn.is-floating[data-visible="1"] {
+#fushi-player-btn.is-floating[data-visible="1"],
+#fushi-player-fs-btn[data-visible="1"] {
     opacity: 1;
     scale: 1;
     pointer-events: auto;
 }
 
 #fushi-player-btn.is-floating:hover,
-#fushi-player-btn.is-floating:focus-visible {
+#fushi-player-btn.is-floating:focus-visible,
+#fushi-player-fs-btn:hover,
+#fushi-player-fs-btn:focus-visible {
     background: color-mix(in oklch, var(--md-sys-color-on-primary-container) var(--md-sys-state-hover-opacity), var(--md-sys-color-primary-container));
 }
 
-#fushi-player-btn.is-floating:active {
+#fushi-player-btn.is-floating:active,
+#fushi-player-fs-btn:active {
     border-radius: var(--md-sys-shape-corner-medium);
 }
 
@@ -5279,7 +6197,8 @@
 }
 
 /* 液态玻璃：旧的半透明深色圆钮。 */
-#fushi-player-btn.is-floating[data-style="glass"] {
+#fushi-player-btn.is-floating[data-style="glass"],
+#fushi-player-fs-btn[data-style="glass"] {
     border-radius: 999px;
     color: var(--fushi-on-scrim);
     background: var(--fushi-scrim);
@@ -5287,7 +6206,8 @@
     scale: 1;
 }
 
-#fushi-player-btn.is-floating[data-style="glass"][data-visible="1"] {
+#fushi-player-btn.is-floating[data-style="glass"][data-visible="1"],
+#fushi-player-fs-btn[data-style="glass"][data-visible="1"] {
     opacity: 0.92;
 }
 
@@ -5297,6 +6217,10 @@
 
 #fushi-player-btn.is-floating[data-style="glass"][data-on="1"] .fushi-pc-btn-state {
     color: var(--fushi-primary);
+}
+
+#fushi-player-fs-btn svg {
+    color: inherit;
 }
 
 #fushi-player-controls {
@@ -5657,6 +6581,38 @@
     padding: 4px 12px;
 }
 
+/* 快捷面板里的开关行（自适应缩放）：整行可点，状态层与主页面开关行一致。 */
+#fushi-player-controls .fushi-pc-style-row.is-switch {
+    border-radius: var(--md-sys-shape-corner-medium);
+    outline: none;
+    cursor: pointer;
+    transition: background-color var(--fushi-dur-short) var(--md-sys-motion-spring-default-effects);
+}
+
+#fushi-player-controls .fushi-pc-style-row.is-switch:hover {
+    background: color-mix(in oklch, var(--md-sys-color-on-surface) var(--md-sys-state-hover-opacity), transparent);
+}
+
+#fushi-player-controls .fushi-pc-style-row.is-switch:focus-visible {
+    background: color-mix(in oklch, var(--md-sys-color-on-surface) var(--md-sys-state-focus-opacity), transparent);
+    box-shadow: inset 0 0 0 2px var(--md-sys-color-primary);
+}
+
+#fushi-player-controls .fushi-pc-style-row.is-switch:active {
+    background: color-mix(in oklch, var(--md-sys-color-on-surface) var(--md-sys-state-pressed-opacity), transparent);
+}
+
+#fushi-player-controls .fushi-pc-style-row.is-switch:active .fushi-pc-switch::after {
+    top: 0;
+    left: 0;
+    width: 28px;
+    height: 28px;
+}
+
+#fushi-player-controls .fushi-pc-style-row.is-switch:active .fushi-pc-switch[data-on="1"]::after {
+    left: 20px;
+}
+
 #fushi-player-controls .fushi-pc-style-label {
     flex: 1 1 auto;
     min-width: 0;
@@ -5890,7 +6846,8 @@
         translate: none;
     }
 
-    #fushi-player-btn.is-floating {
+    #fushi-player-btn.is-floating,
+    #fushi-player-fs-btn {
         scale: 1;
     }
 }

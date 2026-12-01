@@ -6,7 +6,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20Linux-lightgrey)
 ![License](https://img.shields.io/badge/license-GPLv3-blue)
-![Flutter](https://img.shields.io/badge/Flutter-3.47.6-02569B?logo=flutter&logoColor=white)
+![Flutter](https://img.shields.io/badge/Flutter-3.50.0-02569B?logo=flutter&logoColor=white)
 
 [简体中文](../../README.zh-CN.md) | [English](../../README.md) | [繁體中文](README.zh-Hant.md) | **日本語** | [한국어](README.ko.md) | [Español](README.es.md) | [Français](README.fr.md) | [Deutsch](README.de.md) | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [Tiếng Việt](README.vi.md) | [ภาษาไทย](README.th.md) | [Bahasa Indonesia](README.id.md) | [Italiano](README.it.md) | [Nederlands](README.nl.md) | [Türkçe](README.tr.md) | [العربية](README.ar.md)
 
@@ -24,12 +24,12 @@
 
 | プラットフォーム | 状態 | 備考 |
 |---|---|---|
-| Android | ✅ | Android 7.0（API 24）以降 |
+| Android | ✅ | Android 8.0（API 26）以降 |
 | Windows | ✅ | ギャルゲーのテキスト／音声フックは Windows 限定 |
 | macOS | ✅ | Apple Silicon のみ。Intel Mac は非対応 |
 | iOS | ✅（[TestFlight](https://testflight.apple.com/join/j88d69jx)） | App Store の審査ガイドラインにより、発見・オンラインソース・ダウンロードセンターは含まれません |
-| Linux | 🔧 ソースからビルド | ビルド済みリリースはまだありません。EPUB リーダーには WPE WebKit が必要です |
-| Fushi Server | 🧪 Beta（[fushi-server](https://github.com/hajisensai/fushi-server/releases)） | Linux / Windows / macOS 向けの Web UI 付きヘッドレスホスト。[packages/fushi_server](../../packages/fushi_server/README.md) を参照 |
+| Linux | ✅ Flatpak（x86_64） | 署名付き Flatpak リポジトリでアプリ内自動更新。ポータブルな `.tar.gz` も同梱。Flathub には未掲載 |
+| Fushi Server | 🧪 Beta（[fushi-server](https://github.com/hajisensai/fushi-server/releases)） | Linux x64 / Windows x64 + Docker (ghcr.io) 向けの Web UI 付きヘッドレスホスト。[packages/fushi_server](../../packages/fushi_server/README.md) を参照 |
 
 **デザインシステム**：すべてのプラットフォームで既定は **Material 3 Expressive** です。「設定 › 外観 › デザインシステム」で **Cupertino**（Apple スタイル）に切り替えられます。Cupertino 使用時、ウィンドウ背景は Windows 11 では Mica、macOS では vibrancy になります（システムの「透明度を下げる」または高コントラスト設定がオンの場合を除く）。
 
@@ -41,9 +41,9 @@ English · 简体中文 · 繁體中文 · 日本語 · 한국어 · Español ·
 
 ## インストール
 
-[Fushi 公式サイト](https://fushi.moe/)から最新版をダウンロードしてください。Android APK、Windows インストーラー、macOS ビルド（Apple Silicon のみ。Intel Mac は非対応）を提供しています。iOS は [TestFlight](https://testflight.apple.com/join/j88d69jx) からインストールします。Linux 向けのビルド済みアプリはまだないため、ソースからビルドしてください。ヘッドレスの Fushi Server は [hajisensai/fushi-server](https://github.com/hajisensai/fushi-server/releases) で別途リリースされます。
+[Fushi 公式サイト](https://fushi.moe/)から最新版をダウンロードしてください。Android APK、Windows インストーラー、macOS ビルド（Apple Silicon のみ。Intel Mac は非対応）を提供しています。iOS は [TestFlight](https://testflight.apple.com/join/j88d69jx) からインストールします。Linux では Flatpak（x86_64）を `flatpak install --user https://hajisensai.github.io/Fushi/app.fushi.reader.flatpakref` でインストールします。アプリ内および `flatpak update` で自動更新されます。Flatpak を使わないディストリビューション向けに、各リリースにポータブルな `.tar.gz`（アプリ内インストーラーなし）も付属します。Flathub には未掲載です。ヘッドレスの Fushi Server は [hajisensai/fushi-server](https://github.com/hajisensai/fushi-server/releases) で別途リリースされます。
 
-> Android 7.0（API 24）以降が必要です。
+> Android 8.0（API 26）以降が必要です。
 
 ## ビルド
 
@@ -67,14 +67,14 @@ flutter build ipa --release
 dart build cli
 ```
 
-`tool/bootstrap.sh` / `tool/bootstrap.ps1` は `flutter pub get` と `ci/apply-patches.sh` を一つのコマンドにまとめます。本プロジェクトは Flutter 3.47.6（Dart SDK `>=3.8.0 <4.0.0`）に固定されています。Material と Cupertino は `material_ui` / `cupertino_ui` パッケージ経由で利用するため、それより古い Flutter ではビルドできません。一部の上流依存は `third_party/` に vendored されているか、`ci/apply-patches.sh` によってパッチが当てられます。Linux デスクトップのビルド依存を含む詳細は [docs/agent/build.md](../agent/build.md) を参照してください。
+`tool/bootstrap.sh` / `tool/bootstrap.ps1` は `flutter pub get` と `ci/apply-patches.sh` を一つのコマンドにまとめます。本プロジェクトは Flutter 3.50.0（Dart SDK `>=3.8.0 <4.0.0`）に固定されています。Material と Cupertino は `material_ui` / `cupertino_ui` パッケージ経由で利用するため、それより古い Flutter ではビルドできません。一部の上流依存は `third_party/` に vendored されているか、`ci/apply-patches.sh` によってパッチが当てられます。Linux デスクトップのビルド依存を含む詳細は [docs/agent/build.md](../agent/build.md) を参照してください。
 
 <details>
 <summary><b>技術スタック</b></summary>
 
 | レイヤー | 技術 |
 |---|---|
-| フレームワーク | Flutter 3.47.6（Dart SDK `>=3.8.0 <4.0.0`）、Riverpod |
+| フレームワーク | Flutter 3.50.0（Dart SDK `>=3.8.0 <4.0.0`）、Riverpod |
 | プラットフォーム | Android / Windows / macOS / iOS / Linux、およびヘッドレスサーバー |
 | UI | `material_ui`（Material 3 Expressive）/ `cupertino_ui`（Cupertino） |
 | リーダー | WebView ページングエンジン（Hoshi Reader 系統から派生） |

@@ -1,7 +1,11 @@
 import 'package:test/test.dart';
 import 'package:fushi/src/media/audiobook/tts/studio/tts_cast_prompt.dart';
 import 'package:fushi/src/media/audiobook/tts/tts_book_plan.dart';
+import 'package:fushi_engine/tts/cast/cast_line_direction.dart';
+import 'package:fushi_engine/tts/cast/cast_line_kind.dart';
 import 'package:fushi_engine/tts/render/tts_cast.dart';
+import 'package:fushi_engine/tts/cast/cast_text_substitution.dart';
+import 'package:fushi_engine/tts/cast/cast_prompt_roster.dart';
 
 TtsPlanSentence _s(int section, int matchStart, String text) => TtsPlanSentence(
   section: section,
@@ -40,6 +44,140 @@ const List<TtsCastCharacter> _roster = <TtsCastCharacter>[
 final TtsCastSpeakerIndex _index = TtsCastSpeakerIndex(_roster);
 
 void main() {
+  test('角色表和前文人名都替换，回复恢复原角色及声音', () {
+    const List<TtsCastCharacter> roster = <TtsCastCharacter>[
+      TtsCastCharacter(
+        name: '旧名',
+        aliases: <String>['旧名さん'],
+        description: '穿旧服的旧名',
+        gender: 'female',
+      ),
+    ];
+    const List<CastTextSubstitution> table = <CastTextSubstitution>[
+      CastTextSubstitution(source: '旧名', replacement: '新名'),
+      CastTextSubstitution(source: '旧服', replacement: '制服'),
+    ];
+    final CastPromptRoster view = CastPromptRoster(
+      roster: roster,
+      substitutions: table,
+    );
+    final TtsCastChunk chunk = _chunk(<TtsPlanSentence>[_s(0, 0, '「旧名、旧服だ」')]);
+    final String rosterPrompt = buildTtsRosterUserPrompt(
+      chunk,
+      roster: roster,
+      substitutions: table,
+      promptRoster: view,
+    );
+    final String linesPrompt = buildTtsCastLinesUserPrompt(
+      chunk,
+      roster: roster,
+      substitutions: table,
+      promptRoster: view,
+      recent: <TtsCastRecentLine>[(speaker: '旧名', text: '旧名の旧服')],
+    );
+    for (final String prompt in <String>[rosterPrompt, linesPrompt]) {
+      expect(prompt, isNot(contains('旧名')));
+      expect(prompt, isNot(contains('旧服')));
+      expect(prompt, contains('新名さん'));
+    }
+    expect(rosterPrompt, contains('穿制服的新名'));
+    expect(linesPrompt, contains('新名: 新名の制服'));
+    final TtsCast cast = TtsCast(
+      roster: <String, TtsCastCharacter>{'旧名': roster.single},
+      voices: <String, String>{'旧名': 'voice-old'},
+    );
+    final TtsRosterParseResult rosterReply = parseTtsRosterReply(
+      '[{"op":"update","name":"新名","aliases":["新名さん"]}]',
+      promptRoster: view,
+    )!;
+    applyTtsRosterOps(cast, rosterReply.ops);
+    final TtsCastParseResult reply = parseTtsCastReply(
+      '[{"i":1,"s":"新名さん","c":0.9}]',
+      1,
+      speakers: TtsCastSpeakerIndex(cast.roster.values),
+      promptRoster: view,
+    )!;
+    expect(reply.labels.single.speaker, '旧名');
+    expect(cast.roster.keys, <String>['旧名']);
+    expect(cast.roster['旧名']!.aliases, <String>['旧名さん']);
+    expect(cast.roster['旧名']!.description, '穿旧服的旧名');
+    expect(cast.voiceOf(reply.labels.single.speaker), 'voice-old');
+  });
+
+  test('角色名多对一时按临时ID回写，不会误并角色与声音', () {
+    const List<TtsCastCharacter> roster = <TtsCastCharacter>[
+      TtsCastCharacter(name: '甲'),
+      TtsCastCharacter(name: '乙'),
+    ];
+    const List<CastTextSubstitution> table = <CastTextSubstitution>[
+      CastTextSubstitution(source: '甲', replacement: '同名'),
+      CastTextSubstitution(source: '乙', replacement: '同名'),
+    ];
+    final CastPromptRoster view = CastPromptRoster(
+      roster: roster,
+      substitutions: table,
+    );
+    final TtsCast cast = TtsCast(
+      roster: <String, TtsCastCharacter>{
+        for (final TtsCastCharacter c in roster) c.name: c,
+      },
+      voices: <String, String>{'甲': 'a', '乙': 'b'},
+    );
+    final TtsRosterParseResult ops = parseTtsRosterReply(
+      '[{"op":"update","name":"${view.speakerFor('甲')}"},{"op":"update","name":"同名"}]',
+      promptRoster: view,
+    )!;
+    applyTtsRosterOps(cast, ops.ops);
+    expect(cast.roster.keys, <String>['甲', '乙']);
+    final TtsCastParseResult reply = parseTtsCastReply(
+      '[{"i":1,"s":"${view.speakerFor('甲')}"},{"i":2,"s":"${view.speakerFor('乙')}"},{"i":3,"s":"同名"}]',
+      3,
+      speakers: TtsCastSpeakerIndex(roster),
+      promptRoster: view,
+    )!;
+    expect(reply.labels.map((TtsCastLabel l) => l.speaker), <String>[
+      '甲',
+      '乙',
+      kTtsUnknown,
+    ]);
+    expect(cast.voiceOf(reply.labels[0].speaker), 'a');
+    expect(cast.voiceOf(reply.labels[1].speaker), 'b');
+  });
+
+  test('AI 两遍正文和滚动、前后文都按表替换，不改句子身份', () {
+    const List<CastTextSubstitution> table = <CastTextSubstitution>[
+      CastTextSubstitution(source: 'セーラー服', replacement: '制服'),
+      CastTextSubstitution(source: '服', replacement: 'ふく'),
+      CastTextSubstitution(source: '少女', replacement: '人', enabled: false),
+    ];
+    final TtsPlanSentence sentence = _s(2, 80, '「セーラー服の少女」');
+    final TtsCastChunk chunk = _chunk(
+      <TtsPlanSentence>[sentence],
+      before: <TtsPlanSentence>[_s(2, 0, 'セーラー服の前文')],
+      after: <TtsPlanSentence>[_s(2, 120, 'セーラー服の後文')],
+    );
+    final String rosterPrompt = buildTtsRosterUserPrompt(
+      chunk,
+      roster: _roster,
+      substitutions: table,
+    );
+    final String linesPrompt = buildTtsCastLinesUserPrompt(
+      chunk,
+      roster: _roster,
+      substitutions: table,
+      recent: <TtsCastRecentLine>[(speaker: 'Rem', text: 'セーラー服の前の台詞')],
+    );
+    for (final String prompt in <String>[rosterPrompt, linesPrompt]) {
+      expect(prompt, isNot(contains('セーラー服')));
+      expect(prompt, contains('制服の少女'));
+      expect(prompt, isNot(contains('制ふく')));
+    }
+    expect(linesPrompt, contains('Rem: 制服の前の台詞'));
+    expect(linesPrompt, contains('context: 制服の前文'));
+    expect(linesPrompt, contains('context: 制服の後文'));
+    expect(sentence.text, '「セーラー服の少女」');
+    expect(sentence.matchStart, 80);
+  });
   group('分块', () {
     test('按句数切块，前后带参考上下文', () {
       final List<TtsCastChunk> chunks = chunkTtsCastSection(
@@ -183,10 +321,22 @@ void main() {
     });
 
     test('系统提示：操作种类、原文字形、规范名 + 别名', () {
-      expect(kTtsRosterSystemPrompt, contains('ONLY a JSON array'));
-      expect(kTtsRosterSystemPrompt, contains('"op":"merge"'));
-      expect(kTtsRosterSystemPrompt, contains('original script'));
-      expect(kTtsRosterSystemPrompt, contains('One canonical name'));
+      expect(
+        ttsRosterSystemPrompt(TtsCastScript.japanese),
+        contains('ONLY a JSON array'),
+      );
+      expect(
+        ttsRosterSystemPrompt(TtsCastScript.japanese),
+        contains('"op":"merge"'),
+      );
+      expect(
+        ttsRosterSystemPrompt(TtsCastScript.japanese),
+        contains('original script'),
+      );
+      expect(
+        ttsRosterSystemPrompt(TtsCastScript.japanese),
+        contains('One canonical name'),
+      );
     });
 
     test('解析 add / update / merge，校验性别年龄、去重别名、丢弃坏元素', () {
@@ -350,11 +500,12 @@ void main() {
       );
       expect(prompt, isNot(contains(kTtsUnknown)));
       expect(prompt, contains('context: 前の文。'));
-      expect(prompt, contains('1: 「おはよう」\n2: と彼女は 言った。\n'));
+      // 台词行（引号开头 / 未闭合续行）编号带 `*`，模型据此逐条回说话人 / unknown / narrator。
+      expect(prompt, contains('1*: 「おはよう」\n2: と彼女は 言った。\n'));
       expect(prompt, contains('context: 後の文。'));
       expect(prompt, contains('lines 1-2 only'));
       expect(
-        prompt.indexOf('already attributed') < prompt.indexOf('1: 「おはよう」'),
+        prompt.indexOf('already attributed') < prompt.indexOf('1*: 「おはよう」'),
         isTrue,
       );
     });
@@ -365,29 +516,146 @@ void main() {
         roster: const <TtsCastCharacter>[],
         recent: const <TtsCastRecentLine>[],
       );
-      expect(prompt, contains('use "unknown" for every dialogue line'));
+      expect(prompt, contains('use "unknown" for every spoken line'));
+      expect(prompt, contains('"narrator" for starred lines'));
       expect(prompt, isNot(contains('already attributed')));
       expect(prompt, isNot(contains('context')));
     });
 
     test('系统提示：只能从角色表选人、unknown、把握与依据', () {
-      expect(kTtsCastLinesSystemPrompt, contains('ONLY a JSON array'));
       expect(
-        kTtsCastLinesSystemPrompt,
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('ONLY a JSON array'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
         contains('Never use a name that is not'),
       );
-      expect(kTtsCastLinesSystemPrompt, contains('"unknown"'));
-      expect(kTtsCastLinesSystemPrompt, contains('"ev"'));
-      expect(kTtsCastLinesSystemPrompt, contains('「…」とスバルは言った'));
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('"unknown"'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('"ev"'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('「…」とスバルは言った'),
+      );
+      // 演出字段：与漫画同一词表，小说台词不给「叙述」「不读」。
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('"thought"'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('"beat"'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('"tenderness"'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        isNot(contains('"skip"')),
+      );
+    });
+
+    test('系统提示要逐句语气说明；AI 给的 tone 进演出字段', () {
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('"tone"'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('sentence-final particles'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('"tone":"必死に食い下がる"'),
+      );
+      final CastLineDirection d = ttsCastAiDirection(<Object?, Object?>{
+        'e': 'sadness',
+        'ei': 60,
+        'tone': '  おずおずと ',
+        'rate': 0.5,
+      });
+      expect(d.tone, 'おずおずと');
+      expect(d.emotion, CastEmotion.sadness);
+      expect(d.rateOffset, isNull, reason: '语速等偏移不归 AI 定');
+    });
+
+    test('系统提示：`*` 行必须逐条回，书名 / 标牌显式回 narrator', () {
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('{"i":11,"s":"narrator"}'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('Give EVERY starred line'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('『書名』'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('「立ち入り禁止」'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('goes to a human for review'),
+      );
+    });
+
+    test('独立书名 / 标牌行：模型显式回 narrator 就记旁白、不进复核；没回的仍进复核', () {
+      final TtsCastChunk chunk = _chunk(<TtsPlanSentence>[
+        _s(2, 0, '『ドレスな僕がやんごとなき方々の家庭教師様な件』'),
+        _s(2, 30, '「立ち入り禁止」'),
+        _s(2, 40, '地の文。'),
+        _s(2, 50, '「誰だ」'),
+      ]);
+      final String prompt = buildTtsCastLinesUserPrompt(
+        chunk,
+        roster: _roster,
+        recent: const <TtsCastRecentLine>[],
+      );
+      expect(
+        prompt,
+        contains(
+          '1*: 『ドレスな僕がやんごとなき方々の家庭教師様な件』\n'
+          '2*: 「立ち入り禁止」\n3: 地の文。\n4*: 「誰だ」\n',
+        ),
+      );
+      final TtsCastParseResult parsed = parseTtsCastReply(
+        '[{"i":1,"s":"narrator"},{"i":2,"s":"narrator","c":0.9}]',
+        4,
+        speakers: _index,
+      )!;
+      expect(ttsCastReplyFailureReason(parsed), isNull);
+      final Map<String, TtsCastLine> lines = ttsCastLinesForChunk(
+        chunk,
+        parsed.labels,
+      );
+      expect(lines['2:0']!.speaker, kTtsNarrator);
+      expect(lines['2:0']!.needsReview, isFalse);
+      expect(lines['2:30']!.speaker, kTtsNarrator);
+      expect(lines['2:30']!.needsReview, isFalse);
+      expect(lines['2:40']!.speaker, kTtsNarrator);
+      expect(lines['2:50']!.speaker, kTtsUnknown);
+      expect(lines['2:50']!.needsReview, isTrue);
     });
 
     test('解析：别名 → 规范名、表外名字 → 不明、把握与依据', () {
       final TtsCastParseResult? r = parseTtsCastReply(
-        '[{"i":1,"s":"菜月昴","e":"怒り","c":0.9,"ev":"explicit"},'
-        '{"i":2,"s":"ラム","c":"0.8","ev":"anaphoric"},'
-        '{"i":3,"s":"unknown","c":0.1,"ev":"implicit"},'
-        '{"i":4,"s":"エミリア","c":7,"ev":"guess"},'
-        '{"i":5,"s":"narrator","e":"x","c":0.5,"ev":"explicit"}]',
+        '[{"i":1,"s":"菜月昴","k":"shout","e":"anger","ei":70,"beat":300,'
+        '"c":0.9,"ev":"explicit"},'
+        '{"i":2,"s":"ラム","k":"skip","e":"怒り","c":"0.8","ev":"anaphoric"},'
+        '{"i":3,"s":"unknown","k":"narration","c":0.1,"ev":"implicit"},'
+        '{"i":4,"s":"エミリア","k":"thought","beat":99999,"c":7,"ev":"guess"},'
+        '{"i":5,"s":"narrator","k":"shout","e":"joy","beat":500,"c":0.5,'
+        '"ev":"explicit"}]',
         5,
         speakers: _index,
       );
@@ -396,16 +664,24 @@ void main() {
       expect(
         r.labels.map(
           (TtsCastLabel l) =>
-              (l.index, l.speaker, l.emotion, l.confidence, l.evidence),
+              (l.index, l.speaker, l.kind, l.confidence, l.evidence),
         ),
-        <(int, String, String?, double?, TtsCastEvidence?)>[
-          (1, 'スバル', '怒り', 0.9, TtsCastEvidence.explicit),
+        <(int, String, CastLineKind?, double?, TtsCastEvidence?)>[
+          (1, 'スバル', CastLineKind.shout, 0.9, TtsCastEvidence.explicit),
           (2, kTtsUnknown, null, 0.8, TtsCastEvidence.anaphoric),
           (3, kTtsUnknown, null, 0.1, TtsCastEvidence.implicit),
-          (4, 'エミリア', null, 1.0, null),
+          (4, 'エミリア', CastLineKind.thought, 1.0, null),
           (5, kTtsNarrator, null, null, null),
         ],
       );
+      // 演出字段按共用词表校验、数值夹到范围；词表外的情绪丢掉；旁白不带演出字段。
+      expect(r.labels[0].direction.emotion, CastEmotion.anger);
+      expect(r.labels[0].direction.intensity, 70);
+      expect(r.labels[0].direction.beatMs, 300);
+      expect(r.labels[1].direction.emotion, isNull);
+      expect(r.labels[3].direction.beatMs, CastLineLimits.maxBeatMs);
+      expect(r.labels[4].direction.beatMs, 0);
+      expect(r.labels[4].direction.emotion, isNull);
     });
 
     test('解析：剥围栏与多余文字、字符串里的括号不打乱配对', () {
@@ -416,7 +692,7 @@ void main() {
       );
       expect(r!.labels.single.speaker, 'Rem');
       expect(r.labels.single.index, 2);
-      expect(r.labels.single.emotion, '"笑" [小声]');
+      expect(r.labels.single.direction.emotion, isNull);
     });
 
     test('解析：越界 / 非法 / 重复编号丢弃', () {
@@ -490,7 +766,12 @@ void main() {
             TtsCastLabel(
               index: 1,
               speaker: 'スバル',
-              emotion: '驚き',
+              kind: CastLineKind.mutter,
+              direction: CastLineDirection(
+                beatMs: 250,
+                emotion: CastEmotion.surprise,
+                intensity: 40,
+              ),
               confidence: 0.9,
               evidence: TtsCastEvidence.explicit,
             ),
@@ -498,7 +779,10 @@ void main() {
           ]);
       expect(lines.keys, <String>['3:0', '3:5', '3:9', '3:14']);
       expect(lines['3:0']!.speaker, 'スバル');
-      expect(lines['3:0']!.emotion, '驚き');
+      expect(lines['3:0']!.kind, CastLineKind.mutter);
+      expect(lines['3:0']!.beatMs, 250);
+      expect(lines['3:0']!.emotion, CastEmotion.surprise);
+      expect(lines['3:0']!.intensity, 40);
       expect(lines['3:0']!.confidence, 0.9);
       expect(lines['3:0']!.evidence, TtsCastEvidence.explicit);
       expect(lines['3:0']!.needsReview, isFalse);
@@ -539,6 +823,199 @@ void main() {
       expect(recent.last, (speaker: kTtsUnknown, text: '「台詞9」'));
       expect(recent[recent.length - 2], (speaker: 'スバル', text: '「台詞8」'));
       expect(recent[recent.length - 3], (speaker: 'エミリア', text: '「台詞7」'));
+    });
+  });
+
+  group('回复可用性校验', () {
+    test('第一遍回复：缺数组 / 复读 / 非空全废判错，空数组 `[]` 与有效操作放行', () {
+      expect(ttsRosterReplyFailureReason(null), 'no JSON array');
+      expect(
+        ttsRosterReplyFailureReason((
+          ops: const <TtsRosterOp>[],
+          rawCount: 1,
+          looping: true,
+        )),
+        'looping output',
+      );
+      expect(
+        ttsRosterReplyFailureReason(parseTtsRosterReply('[{"bad":1}]')),
+        'no usable entries',
+      );
+      expect(ttsRosterReplyFailureReason(parseTtsRosterReply('[]')), isNull);
+      expect(
+        ttsRosterReplyFailureReason(
+          parseTtsRosterReply('[{"op":"add","name":"スバル"}]'),
+        ),
+        isNull,
+      );
+    });
+
+    test('第二遍回复：缺数组 / 复读 / 非空全废判错，空数组 `[]` 放行', () {
+      expect(ttsCastReplyFailureReason(null), 'no JSON array');
+      expect(
+        ttsCastReplyFailureReason((
+          labels: const <TtsCastLabel>[],
+          rawCount: 1,
+          looping: true,
+        )),
+        'looping output',
+      );
+      expect(
+        ttsCastReplyFailureReason(
+          parseTtsCastReply('[{"i":99,"s":"スバル"}]', 3, speakers: _index),
+        ),
+        'no usable entries',
+      );
+      expect(
+        ttsCastReplyFailureReason(
+          parseTtsCastReply(
+            '[{"line":1,"speaker":"スバル"}]',
+            3,
+            speakers: _index,
+          ),
+        ),
+        'no usable entries',
+      );
+      // 块内哪怕含独立书名 / 标牌（如『書名』、「立ち入り禁止」），模型按规则返回 [] 也不应判为坏输出。
+      final TtsCastChunk standaloneQuotedChunk = _chunk(<TtsPlanSentence>[
+        _s(0, 0, '『ドレスな僕がやんごとなき方々の家庭教師様な件』'),
+        _s(0, 30, '「立ち入り禁止」'),
+      ]);
+      expect(standaloneQuotedChunk.hasDialogue, isTrue);
+      expect(
+        ttsCastReplyFailureReason(parseTtsCastReply('[]', 2, speakers: _index)),
+        isNull,
+      );
+      expect(
+        ttsCastReplyFailureReason(
+          parseTtsCastReply('[{"i":1,"s":"スバル"}]', 3, speakers: _index),
+        ),
+        isNull,
+      );
+    });
+  });
+
+  group('BUG-5466：小模型漏掉数组末尾的 ]', () {
+    // Qwen3.5 9B（Unsloth Studio）对《化物語》第一章第四块的真实回复：三条完整
+    // 操作，最后少了闭合的 `]`。旧解析退到第一个嵌套的别名表，判成「没有可用条目」。
+    const String unclosed =
+        '[{"op":"update","name":"戰場原黑儀","aliases":["黑儀","戰原","傲嬌女"]},'
+        '{"op":"update","name":"忍野咩咩","aliases":["忍野先生","忍野桑","禪宗導師","忍野"]},'
+        '{"op":"update","name":"阿良良木","aliases":["我","阿良良木曆","曆","男","不死身少年","阿良良木老弟"]}';
+
+    test('收下没闭合数组里的完整元素，不退到嵌套别名表', () {
+      final TtsRosterParseResult? r = parseTtsRosterReply(unclosed);
+      expect(ttsRosterReplyFailureReason(r), isNull);
+      expect(r!.ops.map((TtsRosterOp o) => o.name), <String>[
+        '戰場原黑儀',
+        '忍野咩咩',
+        '阿良良木',
+      ]);
+      expect(r.ops.first.aliases, <String>['黑儀', '戰原', '傲嬌女']);
+    });
+
+    test('最后一个元素被截断：丢掉半截，前面的照收', () {
+      final TtsRosterParseResult? r = parseTtsRosterReply(
+        '[{"op":"add","name":"小雪"},{"op":"add","name":"陳',
+      );
+      expect(r!.ops.map((TtsRosterOp o) => o.name), <String>['小雪']);
+    });
+
+    test('完整数组里有坏元素：收下坏元素之前的', () {
+      final TtsRosterParseResult? r = parseTtsRosterReply(
+        '[{"op":"add","name":"小雪"},{"op":"add",name:"陳默"}]',
+      );
+      expect(r!.ops.map((TtsRosterOp o) => o.name), <String>['小雪']);
+    });
+
+    test('说明文字里的 [方括号] 与思考段不当回复', () {
+      final TtsRosterParseResult? r = parseTtsRosterReply(
+        '<think>示例是 [{"op":"add","name":"エミリア"}]</think>'
+        'Looking at the [passage]: [{"op":"add","name":"小雪"}]',
+      );
+      expect(r!.ops.map((TtsRosterOp o) => o.name), <String>['小雪']);
+    });
+
+    test('只有嵌套的字符串数组、没有对象数组：仍是缺 JSON 数组', () {
+      expect(
+        ttsRosterReplyFailureReason(parseTtsRosterReply('aliases: ["黑儀"]')),
+        'no JSON array',
+      );
+    });
+
+    test('第二遍同样收下没闭合的数组', () {
+      final TtsCastParseResult? r = parseTtsCastReply(
+        '[{"i":1,"s":"小雪"},{"i":2,"s":"unknown","c":0.2}',
+        2,
+        speakers: TtsCastSpeakerIndex(const <TtsCastCharacter>[
+          TtsCastCharacter(name: '小雪'),
+        ]),
+      );
+      expect(ttsCastReplyFailureReason(r), isNull);
+      expect(r!.labels.map((TtsCastLabel l) => l.speaker), <String>[
+        '小雪',
+        kTtsUnknown,
+      ]);
+    });
+  });
+
+  group('BUG-5466：提示词示例跟着正文的文字走', () {
+    test('按正文判断日文 / 中文 / 其他', () {
+      expect(
+        detectTtsCastScript(<String>['「行くぞ」とスバルは言った。']),
+        TtsCastScript.japanese,
+      );
+      expect(
+        detectTtsCastScript(<String>['戰場原黑儀，在班上被定位成體弱多病的女孩子。']),
+        TtsCastScript.chinese,
+      );
+      expect(
+        detectTtsCastScript(<String>['“走吧。”他说，“別擔心。”']),
+        TtsCastScript.chinese,
+      );
+      expect(
+        detectTtsCastScript(<String>['"Let\'s go," Sam said.']),
+        TtsCastScript.other,
+      );
+      // 中文书里偶尔的片假名、长音符不改判。
+      expect(
+        detectTtsCastScript(<String>[
+          '他戴著一頂「ノーブランド」的帽子，走進了咖啡店，點了一杯拿鐵，坐在窗邊看書看了整個下午。',
+        ]),
+        TtsCastScript.chinese,
+      );
+    });
+
+    test('中文书：中文示例、desc / tone 用中文、不出现日文示例', () {
+      final String roster = ttsRosterSystemPrompt(TtsCastScript.chinese);
+      final String lines = ttsCastLinesSystemPrompt(TtsCastScript.chinese);
+      expect(roster, contains('"desc":"温柔内向'));
+      expect(roster, contains('written in Chinese'));
+      expect(lines, contains('“……”陈默说道'));
+      expect(lines, contains('《书名》'));
+      expect(lines, contains('acting note in Chinese'));
+      for (final String p in <String>[roster, lines]) {
+        expect(p, isNot(contains('スバル')));
+        expect(p, isNot(contains('エミリア')));
+        expect(p, contains('always close the array with "]"'));
+      }
+    });
+
+    test('日文书示例不变、desc 示例改成日文', () {
+      expect(
+        ttsRosterSystemPrompt(TtsCastScript.japanese),
+        contains('"desc":"穏やかなハーフエルフ'),
+      );
+      expect(
+        ttsCastLinesSystemPrompt(TtsCastScript.japanese),
+        contains('acting note in Japanese'),
+      );
+    });
+
+    test('已在表里的名字 / 别名要 update，不再 add', () {
+      for (final TtsCastScript s in TtsCastScript.values) {
+        expect(ttsRosterSystemPrompt(s), contains('never "add" it again'));
+      }
     });
   });
 }

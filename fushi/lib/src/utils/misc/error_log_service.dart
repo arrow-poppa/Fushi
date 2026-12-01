@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -6,6 +7,7 @@ import 'package:fushi/src/storage/app_paths.dart';
 import 'package:fushi/src/utils/misc/frame_safe_notifier.dart';
 import 'package:fushi/src/utils/misc/fushi_toast.dart';
 import 'package:fushi_anki/fushi_anki.dart';
+import 'package:fushi_core/fushi_core.dart' show DatabaseWorkCancelledException;
 import 'package:fushi_engine/foundation/engine_log.dart';
 
 class ErrorLogEntry {
@@ -42,6 +44,10 @@ class ErrorLogService extends ChangeNotifier
   static const int _maxDiagnosticEntries = 100;
   static const int _maxFileBytes = 512 * 1024;
 
+  /// 超过 [_maxFileBytes] 时裁到的字节数（BUG-5571）。正好裁到上限的话文件长满后下一条
+  /// 就又超限、每条日志都整文件读回重写；留 1/4 余量，两次裁之间至少隔 128 KB 新内容。
+  static const int _trimTargetBytes = _maxFileBytes * 3 ~/ 4;
+
   final List<ErrorLogEntry> _entries = [];
   List<ErrorLogEntry> get entries => List.unmodifiable(_entries);
 
@@ -58,6 +64,26 @@ class ErrorLogService extends ChangeNotifier
   final List<ErrorLogEntry> _diagnosticEntries = [];
   List<ErrorLogEntry> get diagnosticEntries =>
       List.unmodifiable(_diagnosticEntries);
+
+  /// BUG-5490：数据位置取证环的条数上限。书库根 / 支持根的判定与纠正、沙箱重定位、
+  /// 散书合并、数据根迁移被拒、词典文件缺失——这些一次启动只出现几条，60 条足够覆盖
+  /// 几十次「有事发生」的启动；平静的启动一条都不写（见 [logDataLocationIfChanged]）。
+  static const int maxDataLocationEntries = 60;
+
+  /// 单条正文上限（字符）。重定位摘要会带样本路径，超长截尾，免得一条吃满整个环。
+  static const int maxDataLocationEntryChars = 2000;
+
+  /// 整个环落盘的字节上限；超出从最旧的一条丢起。
+  static const int maxDataLocationFileBytes = 64 * 1024;
+
+  /// BUG-5490：数据位置取证环（[logDataLocation]）。与 [_diagnosticEntries] 分开存放：
+  /// 那一段只在内存、上限 100 条、被网络探测等普通诊断挤着滚动，丢数据那次启动做了
+  /// 什么，用户重开 app 再提反馈时早已不在了（反馈 cH-HbP8XkQ / nrMj_CBwCC）。这里
+  /// 单独落盘成固定条数的小文件，跨运行保留，随反馈日志放在最末尾一起上传。
+  final List<ErrorLogEntry> _dataLocationEntries = [];
+  List<ErrorLogEntry> get dataLocationEntries =>
+      List.unmodifiable(_dataLocationEntries);
+  File? _dataLocationFile;
 
   File? _logFile;
   String _persistedLog = '';
@@ -130,6 +156,8 @@ class ErrorLogService extends ChangeNotifier
     int maxBytes = _maxFileBytes,
   }) {
     if (maxBytes <= 0) return '';
+    // 常态下内容本来就在上限内：别逐 rune 编码一遍（BUG-5571）。
+    if (utf8.encode(content).length <= maxBytes) return content;
     int totalBytes = 0;
     final List<int> suffixRunes = <int>[];
     for (final int rune in content.runes.toList().reversed) {
@@ -142,8 +170,8 @@ class ErrorLogService extends ChangeNotifier
   }
 
   static String _trimLogBytes(List<int> bytes) {
-    if (bytes.length > _maxFileBytes) {
-      bytes = bytes.sublist(bytes.length - _maxFileBytes);
+    if (bytes.length > _trimTargetBytes) {
+      bytes = bytes.sublist(bytes.length - _trimTargetBytes);
     }
     var content = utf8.decode(bytes, allowMalformed: true);
     final String separator = '─' * 60;
@@ -209,7 +237,8 @@ class ErrorLogService extends ChangeNotifier
     if (file.lengthSync() <= _maxFileBytes) return;
     final List<int> bytes = file.readAsBytesSync();
     if (bytes.length <= _maxFileBytes) return;
-    file.writeAsStringSync(_trimLogBytes(bytes), flush: true);
+    // 不 fsync（BUG-4943）：logFatal 在主线程调，进程死不丢页缓存。
+    file.writeAsStringSync(_trimLogBytes(bytes));
   }
 
   /// [directoryOverride] 仅供测试注入临时目录（端到端验面包屑恢复，不碰
@@ -225,6 +254,18 @@ class ErrorLogService extends ChangeNotifier
     _importStepFile = File('${dir.path}/import_step_breadcrumb.txt');
     _lookupBreadcrumbFile = File('${dir.path}/lookup_crash_breadcrumb.txt');
     _initStepFile = File('${dir.path}/init_step_breadcrumb.txt');
+    // BUG-5492：取证环落「撑得过书库被外部清空」的目录（Android 内部 support 根），旧版
+    // 写在外部诊断目录的那份第一次搬过来。
+    final Directory durable =
+        directoryOverride ?? await AppPaths.durableDiagnosticsDirectory();
+    final File dataLocationFile = File(
+      '${durable.path}/$dataLocationLogFileName',
+    );
+    await adoptLegacyDataLocationLog(
+      legacy: File('${dir.path}/$dataLocationLogFileName'),
+      target: dataLocationFile,
+    );
+    await _loadDataLocationLog(dataLocationFile);
     try {
       if (await _logFile!.exists()) {
         final bytes = await _logFile!.readAsBytes();
@@ -307,7 +348,7 @@ class ErrorLogService extends ChangeNotifier
   }
 
   /// 在调用 native 词典导入 FFI 之前**同步**落盘一条面包屑。[detail] 应能唯一
-  /// 标识本次导入（如词典文件名）。必须同步，否则进程在异步 flush 前就已崩溃。
+  /// 标识本次导入（如词典文件名）。必须同步写（写进页缓存即可，不 fsync），否则进程在异步写排上队前就已崩溃。
   ///
   /// 写入内容带时间戳：用户「正常强杀」恰好命中某本 FFI 执行中时，下次启动会
   /// 把残留误报为崩溃（与真硬崩在文件层不可区分）；带上时间戳让人工读日志时
@@ -321,10 +362,8 @@ class ErrorLogService extends ChangeNotifier
 
   void markImportStart(String detail) {
     try {
-      _breadcrumbFile?.writeAsStringSync(
-        '[${DateTime.now()}] $detail',
-        flush: true,
-      );
+      // 不 fsync（BUG-4943）：进程死不丢页缓存，见 SessionMarker 文档。
+      _breadcrumbFile?.writeAsStringSync('[${DateTime.now()}] $detail');
     } catch (e) {
       debugPrint('[ErrorLogService] markImportStart failed: $e');
     }
@@ -346,8 +385,8 @@ class ErrorLogService extends ChangeNotifier
 
   /// TODO-607 P0-2：查词弹窗栈层进出时**同步**写一条查词面包屑（[_lookupBreadcrumbFile]）。
   /// [depth] 是当前**可见**查词栈深度（0=已无可见弹窗，1=顶层查词，>=2=嵌套查词第
-  /// `depth` 层）；[topTerm] 是栈顶在查的词（可空）。必须同步落盘，否则进程在异步
-  /// flush 前就已 native 崩溃。[depth]<=0 时改为清掉面包屑（栈已空，无活跃查词，
+  /// `depth` 层）；[topTerm] 是栈顶在查的词（可空）。必须同步写（不 fsync），否则进程在异步
+  /// 写排上队前就已 native 崩溃。[depth]<=0 时改为清掉面包屑（栈已空，无活跃查词，
   /// 此后再崩与查词无关——避免把「正常关弹窗后很久的崩溃」误报成查词崩）。
   ///
   /// 由 [DictionaryPopupController] 的栈进出方法经注入回调驱动（三查词表面共用一份
@@ -360,9 +399,9 @@ class ErrorLogService extends ChangeNotifier
     }
     try {
       final String term = (topTerm == null || topTerm.isEmpty) ? '?' : topTerm;
+      // 不 fsync（BUG-4943）：查词弹窗每次进出都在主线程写，fsync 会卡出 ANR。
       _lookupBreadcrumbFile?.writeAsStringSync(
         '[${DateTime.now()}] 查词栈深度=$depth（>=2 为嵌套查词），栈顶词=「$term」',
-        flush: true,
       );
     } catch (e) {
       debugPrint('[ErrorLogService] markLookupStackDepth failed: $e');
@@ -401,13 +440,11 @@ class ErrorLogService extends ChangeNotifier
   /// TODO-1260：在 `AppModel.initialise()` 每个高风险 IO 步骤**前**同步写一条启动步进
   /// 面包屑（带时间戳）。若这一步的 IO 永不返回（掉线数据根盘），进程被强杀后下次启动
   /// 会从 [_initStepFile] 残留读到 `[时间] $step`，折成 `AppInit.hangRecovered`。必须
-  /// 同步落盘（`flush: true`），否则 hang→强杀期间异步缓冲来不及写盘。
+  /// 同步写（进页缓存即可，不 fsync：BUG-4943），否则 hang→强杀期间异步写来不及排上。
   void markInitStep(String step) {
     try {
-      _initStepFile?.writeAsStringSync(
-        '[${DateTime.now()}] $step',
-        flush: true,
-      );
+      // 不 fsync（BUG-4943）：进程死不丢页缓存，见 SessionMarker 文档。
+      _initStepFile?.writeAsStringSync('[${DateTime.now()}] $step');
     } catch (e) {
       debugPrint('[ErrorLogService] markInitStep failed: $e');
     }
@@ -426,6 +463,12 @@ class ErrorLogService extends ChangeNotifier
 
   @override
   void log(String source, Object error, [StackTrace? stack]) {
+    // BUG-5387：换库 / 关库时被取消的后台写库工作是预期内的停机，不是应用错误——
+    // 进诊断段留证据，不进用户可见错误计数。
+    if (error is DatabaseWorkCancelledException) {
+      logDiagnostic(source, error);
+      return;
+    }
     final entry = ErrorLogEntry(
       timestamp: DateTime.now(),
       source: source,
@@ -464,17 +507,171 @@ class ErrorLogService extends ChangeNotifier
     notifyListenersFrameSafe();
   }
 
+  /// BUG-5490：记一条**数据位置**取证（书库根 / 支持根判定与纠正、沙箱重定位、散书
+  /// 合并、数据根迁移、词典文件缺失）。进独立的持久环 [dataLocationEntries]：不计入
+  /// 用户可见错误、不被普通诊断挤掉、跨运行保留（固定 [maxDataLocationEntries] 条、
+  /// [maxDataLocationFileBytes] 字节），反馈日志把它放在最末尾（尾部截断时最后才丢）。
+  ///
+  /// 只在「有事发生」时调用：没有调用就没有任何 IO，平静的启动零开销。
+  /// [init] 之前记的条目先留在内存，[init] 读出旧环后接在它后面一并落盘。
+  void logDataLocation(String source, Object info) {
+    final String text = _clipDataLocation(info.toString());
+    _dataLocationEntries.add(
+      ErrorLogEntry(timestamp: DateTime.now(), source: source, error: text),
+    );
+    _trimDataLocationEntries();
+    notifyListenersFrameSafe();
+    if (_dataLocationFile != null) {
+      _pendingFileWrite = _pendingFileWrite.then((_) => _saveDataLocationLog());
+    }
+  }
+
+  /// 同 [logDataLocation]，但 [source] 最近一条的正文与 [info] 相同就不记（返回 false）。
+  /// 用于每次启动都会算一遍的快照（数据根位置、词典文件状态）：只有变了才占一条，
+  /// 环里留下的就是「哪次启动起变了样」。
+  bool logDataLocationIfChanged(String source, Object info) {
+    final String text = _clipDataLocation(info.toString());
+    if (lastDataLocation(source) == text) return false;
+    logDataLocation(source, text);
+    return true;
+  }
+
+  /// 环里 [source] 最近一条的正文；没有记过为 null。
+  String? lastDataLocation(String source) {
+    for (final ErrorLogEntry e in _dataLocationEntries.reversed) {
+      if (e.source == source) return e.error;
+    }
+    return null;
+  }
+
+  static String _clipDataLocation(String text) =>
+      text.length > maxDataLocationEntryChars
+      ? '${text.substring(0, maxDataLocationEntryChars)}…[truncated]'
+      : text;
+
+  void _trimDataLocationEntries() {
+    while (_dataLocationEntries.length > maxDataLocationEntries) {
+      _dataLocationEntries.removeAt(0);
+    }
+    while (_dataLocationEntries.length > 1 &&
+        utf8.encode(_encodeDataLocationEntries()).length >
+            maxDataLocationFileBytes) {
+      _dataLocationEntries.removeAt(0);
+    }
+  }
+
+  String _encodeDataLocationEntries() {
+    final StringBuffer buf = StringBuffer();
+    for (final ErrorLogEntry e in _dataLocationEntries) {
+      buf.writeln(
+        jsonEncode(<String, String>{
+          't': e.timestamp.toIso8601String(),
+          's': e.source,
+          'm': e.error,
+        }),
+      );
+    }
+    return buf.toString();
+  }
+
+  /// 读旧环：坏行（半截写入、手改）逐行跳过，不让一行坏掉整份取证。[init] 前记下的
+  /// 条目比文件里的都新，接在后面。
+  /// 数据位置取证环的文件名。
+  static const String dataLocationLogFileName = 'data_location_log.jsonl';
+
+  /// [target] 还不存在、[legacy] 在（且不是同一个文件）时把旧环搬过去；搬不动只记
+  /// debugPrint（取证环是尽力而为，不能拦启动）。
+  @visibleForTesting
+  static Future<void> adoptLegacyDataLocationLog({
+    required File legacy,
+    required File target,
+  }) async {
+    try {
+      if (legacy.absolute.path == target.absolute.path) return;
+      if (await target.exists() || !await legacy.exists()) return;
+      await target.parent.create(recursive: true);
+      await legacy.copy(target.path);
+      await legacy.delete();
+    } catch (e) {
+      debugPrint('[ErrorLogService] adopt legacy data-location log failed: $e');
+    }
+  }
+
+  Future<void> _loadDataLocationLog(File file) async {
+    final List<ErrorLogEntry> unsaved = _dataLocationFile == null
+        ? List<ErrorLogEntry>.of(_dataLocationEntries)
+        : const <ErrorLogEntry>[];
+    _dataLocationFile = file;
+    _dataLocationEntries.clear();
+    try {
+      if (await file.exists()) {
+        for (final String line in await file.readAsLines()) {
+          if (line.trim().isEmpty) continue;
+          try {
+            final Object? raw = jsonDecode(line);
+            if (raw is! Map<String, dynamic>) continue;
+            final DateTime? at = DateTime.tryParse('${raw['t']}');
+            final Object? source = raw['s'];
+            final Object? message = raw['m'];
+            if (at == null || source is! String || message is! String) {
+              continue;
+            }
+            _dataLocationEntries.add(
+              ErrorLogEntry(timestamp: at, source: source, error: message),
+            );
+          } on FormatException {
+            continue;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('[ErrorLogService] data location log load failed: $e');
+    }
+    _dataLocationEntries.addAll(unsaved);
+    _trimDataLocationEntries();
+    if (unsaved.isNotEmpty) {
+      _pendingFileWrite = _pendingFileWrite.then((_) => _saveDataLocationLog());
+    }
+  }
+
+  Future<void> _saveDataLocationLog() async {
+    final File? file = _dataLocationFile;
+    if (file == null) return;
+    try {
+      // 整份重写：环最多 64 KB，且只在「有事发生」时写。写临时文件再改名，进程在
+      // 写一半时被杀也不会把旧环截成半份（不 fsync，同 BUG-4943：进程死不丢页缓存）。
+      final File tmp = File('${file.path}.tmp');
+      await tmp.writeAsString(_encodeDataLocationEntries());
+      await tmp.rename(file.path);
+    } catch (e) {
+      debugPrint('[ErrorLogService] data location log save failed: $e');
+    }
+  }
+
+  /// 数据位置取证段的正文（不含段标题）；环为空时返回空串。
+  String dataLocationLogText() {
+    final StringBuffer buf = StringBuffer();
+    for (final ErrorLogEntry e in _dataLocationEntries.reversed) {
+      buf.write(e.format());
+    }
+    return buf.toString();
+  }
+
   /// TODO-607 P0-1：致命级错误（`FlutterError.onError` / `runZonedGuarded` 的
   /// UncaughtZone / `PlatformDispatcher.onError`）的**同步**落盘版本。
   ///
   /// 致命错误后进程可能立刻被带崩（尤其 `PlatformDispatcher.onError` 接住的、
   /// 来自 platform/原生回调的异常），常规 [log] 的异步 `_appendToFile` 来不及把
   /// 缓冲 flush 到磁盘——错误日志页就空了。这里在内存登记之外，额外用
-  /// `writeAsStringSync(flush:true)` **同步**把这条 entry 追加进日志文件（复用
+  /// `writeAsStringSync`（不 fsync，BUG-4943）**同步**把这条 entry 追加进日志文件（复用
   /// 导入/查词面包屑同一「同步落盘存活崩溃」范式），保证即便下一刻崩溃，这条致命
   /// 错误也已在磁盘上，下次启动能读到。同步 IO 仅在罕见的致命路径触发，不影响热路径。
   @override
   void logFatal(String source, Object error, [StackTrace? stack]) {
+    if (error is DatabaseWorkCancelledException) {
+      logDiagnostic(source, error);
+      return;
+    }
     final entry = ErrorLogEntry(
       timestamp: DateTime.now(),
       source: source,
@@ -490,7 +687,7 @@ class ErrorLogService extends ChangeNotifier
       _logFile?.writeAsStringSync(
         _formatEntryForFile(entry),
         mode: FileMode.append,
-        flush: true,
+        // 不 fsync（BUG-4943）：进程死不丢页缓存，见 SessionMarker 文档。
       );
       _trimLogFileToMaxBytesSync();
     } catch (e) {
@@ -510,10 +707,15 @@ class ErrorLogService extends ChangeNotifier
     }
   }
 
-  String getFullLog() {
+  /// [includeDataLocation] 为 false 时不带数据位置取证段：反馈汇总
+  /// （`collectFeedbackLogText`）要把它单独放到整份日志的最末尾。
+  String getFullLog({bool includeDataLocation = true}) {
+    final bool withDataLocation =
+        includeDataLocation && _dataLocationEntries.isNotEmpty;
     if (_entries.isEmpty &&
         _persistedLog.isEmpty &&
-        _diagnosticEntries.isEmpty) {
+        _diagnosticEntries.isEmpty &&
+        !withDataLocation) {
       return t.error_log_empty;
     }
     final buf = StringBuffer();
@@ -540,9 +742,18 @@ class ErrorLogService extends ChangeNotifier
         buf.write(e.format());
       }
     }
+    // BUG-5490：数据位置取证段放最后。
+    if (withDataLocation) {
+      if (buf.isNotEmpty) buf.writeln('═' * 60);
+      buf.writeln('▼ ${t.error_log_data_location_section}');
+      buf.writeln('═' * 60);
+      buf.write(dataLocationLogText());
+    }
     return buf.toString();
   }
 
+  /// 清空错误与诊断。**不清**数据位置取证环（BUG-5490）：它固定条数自滚动，正是要
+  /// 撑过「先清日志、再重现、再提反馈」这条用户路径。
   Future<void> clear() async {
     _entries.clear();
     _diagnosticEntries.clear();
@@ -591,11 +802,65 @@ String mineFailureMessage(MineOutcome outcome) {
   if (outcome.errorCode == AnkiErrorCode.pairedDeviceMineFailed) {
     return t.anki_error_paired_device_mine_failed(reason: detail ?? '');
   }
+  // BUG-5085：同上，卡要去的是那台设备上的 Fushi 复习、它的复习库在换代途中。
+  if (outcome.errorCode == AnkiErrorCode.pairedDeviceReviewBlocked) {
+    return t.anki_error_paired_device_review_blocked(reason: detail ?? '');
+  }
   final String? localized = localizeAnkiMineError(outcome.errorCode);
   if (localized != null) return localized;
   return detail != null && detail.isNotEmpty
       ? t.card_export_failed_detail(reason: detail)
       : t.card_export_failed;
+}
+
+/// 复习库在换代途中而制卡失败时，提示上「打开复习」按钮做的事（切到复习页，那里就是升级 / 说明页）。主窗口
+/// 进程由 main.dart 装上；弹窗 / 查词窗进程不装（那里没有复习页可去，文案本身指向主窗口）。
+VoidCallback? mineFailureOpenReview;
+
+/// BUG-5085：制卡失败提示上的动作。复习库要升级 / 上次没升级完 / 要人处理时给「打开复习」（[mineFailureOpenReview]
+/// 装上时）；正在升级（等它完成就行）与其它失败不给。
+MineNoticeAction? mineFailureToastAction(MineOutcome outcome) {
+  final VoidCallback? open = mineFailureOpenReview;
+  if (open == null || outcome.result != MineResult.error) return null;
+  return switch (outcome.errorCode) {
+    AnkiErrorCode.srsNeedsMigration ||
+    AnkiErrorCode.srsMigrationFailed ||
+    AnkiErrorCode.srsNeedsAttention => MineNoticeAction(
+      label: t.srs_mining_open_review,
+      onPressed: open,
+    ),
+    _ => null,
+  };
+}
+
+/// 制卡进了**待发卡片**队列（Anki 连不上，卡冻结待补发）时，提示上「查看队列」做的事：打开
+/// 待发卡片列表。主窗口进程由 main.dart 装上；没装（弹窗 / 查词窗进程、测试）就不出按钮。
+VoidCallback? mineQueuedOpenPending;
+
+/// 「已加入待发队列」提示上的「查看队列」（用户 2026-11-22 重设计）。只给待发卡片队列
+/// （[MineOutcome.deckName] 为 null）；Fushi 复习的后台写入马上就落库，没有可看的队列。
+MineNoticeAction? mineQueuedToastAction(MineOutcome outcome) {
+  final VoidCallback? open = mineQueuedOpenPending;
+  if (open == null ||
+      outcome.result != MineResult.queued ||
+      outcome.deckName != null) {
+    return null;
+  }
+  return MineNoticeAction(label: t.card_notice_view_queue, onPressed: open);
+}
+
+/// 「已存在」提示上的「仍要添加」：[remine] 是调用方用同一份字段、拍上
+/// `AnkiMiningPayload.withAllowDuplicate` 再制一次（BUG-2605 同一约定）。只有结果是
+/// 重复、且调用方手里有字段可重发时才给。
+MineNoticeAction? mineAddAnywayToastAction(
+  MineOutcome outcome,
+  Future<void> Function()? remine,
+) {
+  if (remine == null || outcome.result != MineResult.duplicate) return null;
+  return MineNoticeAction(
+    label: t.card_notice_add_anyway,
+    onPressed: () => unawaited(remine()),
+  );
 }
 
 /// BUG-089 / BUG-4003：把一次没制成的 [MineOutcome] 的**完整诊断**写进
@@ -647,6 +912,8 @@ String? localizeAnkiMineError(String? code) {
       return t.anki_error_connection_unknown;
     case AnkiErrorCode.pairedDeviceUnreachable:
       return t.anki_error_paired_device_unreachable;
+    case AnkiErrorCode.pairedDeviceMiningUnavailable:
+      return t.anki_error_paired_device_mining_unavailable;
     // BUG-1900：此前这两种情形都由 AnkiConnect 透传同一句
     // `cannot create note because it is empty`——用户既看不出是自己选错了笔记类型 /
     // 没配好字段映射，也不知道该去哪儿改。现在由本地预检分类后给可操作的文案。
@@ -656,10 +923,25 @@ String? localizeAnkiMineError(String? code) {
       return t.anki_error_first_field_empty;
     case AnkiErrorCode.allFieldsEmpty:
       return t.anki_error_all_fields_empty;
+    case AnkiErrorCode.overwriteFieldsEmpty:
+      return t.anki_error_overwrite_fields_empty;
+    // 拍板 lt2wobUYfE：查词弹窗直接点 ✓ 覆写时，「覆写哪些字段」一个都没勾。
+    case AnkiErrorCode.overwriteNoFieldsSelected:
+      return t.anki_error_overwrite_no_fields_selected;
     case AnkiErrorCode.syncClientSignedOut:
       return t.anki_error_sync_signed_out;
     case AnkiErrorCode.syncClientUnavailable:
       return t.anki_error_sync_unavailable;
+    // BUG-5085：挖词目标是 Fushi 复习、复习库在换代途中（分类见 srs_generation_kind.dart）。此前一律是
+    // 「Fushi review is not available.」，用户不知道该去复习页完成升级。
+    case AnkiErrorCode.srsNeedsMigration:
+      return t.srs_mining_error_needs_migration;
+    case AnkiErrorCode.srsMigrationFailed:
+      return t.srs_mining_error_migration_failed;
+    case AnkiErrorCode.srsMigrating:
+      return t.srs_mining_error_migrating;
+    case AnkiErrorCode.srsNeedsAttention:
+      return t.srs_mining_error_needs_attention;
     default:
       return null;
   }
@@ -681,7 +963,17 @@ String? localizeAnkiMineError(String? code) {
 ///   `card_overwritten`、且 `record=false`（覆盖不计入制卡统计）。此前 reader/video/
 ///   mixin 的 update 方法各自复制一份与 mine 几乎相同的 switch（只差 card_overwritten
 ///   + 不记账），一并收口于此。
-({String message, bool success, bool record, MineToastStatus status})
+///
+/// [detail]：制卡结果卡第二行、状态标题后面的**短说明**（用户 2026-11-22 重设计：卡片
+/// 第一行是词、第二行「已制卡 · 日语::挖矿」）——成功给牌组名，有缺失给缺的原因，
+/// 重复给「本次未导出」，待写入复习给牌组名；null = 没有更短的说法，卡片用 [message]。
+({
+  String message,
+  String? detail,
+  bool success,
+  bool record,
+  MineToastStatus status,
+})
 describeMineOutcome(MineOutcome outcome, {bool overwrite = false}) {
   switch (outcome.result) {
     case MineResult.success:
@@ -689,23 +981,39 @@ describeMineOutcome(MineOutcome outcome, {bool overwrite = false}) {
       // 失败原因（含 HTTP 码/URL）追加到成功 toast，终结用户「没音频不知为何」的盲猜。
       // audioWarning 为 null（音频本就没有或下载成功）时维持原成功文案（向后兼容）。
       final String? audioWarning = outcome.audioWarning;
-      final String deckName = outcome.deckName ?? '';
-      final String baseMessage = overwrite
+      final String deckName = outcome.deckName?.trim() ?? '';
+      // 后端认不出落点牌组（覆写来源回看 / 首选牌组为空的笔记、视频待写队列）时用不带牌组名的文案，
+      // 不出「卡片已覆盖到『』」空引号（反馈 OGj5irRpo7）。
+      final String baseMessage = deckName.isEmpty
+          ? (overwrite ? t.card_overwritten_no_deck : t.card_exported_no_deck)
+          : overwrite
           ? t.card_overwritten(deck: deckName)
           : t.card_exported(deck: deckName);
       final bool hasAudioWarning =
           audioWarning != null && audioWarning.isNotEmpty;
-      final String message = hasAudioWarning
-          ? '$baseMessage ${t.card_exported_audio_failed(reason: audioWarning)}'
-          : baseMessage;
+      // BUG-4287：结果附带的另一件事（如「保存到」被退回主机默认）接在同一条提示后面——单独弹会被
+      // 这条结果提示顶掉。
+      final String? notice = outcome.notice;
+      final bool hasNotice = notice != null && notice.isNotEmpty;
+      final String message = <String>[
+        baseMessage,
+        if (hasAudioWarning) t.card_exported_audio_failed(reason: audioWarning),
+        if (hasNotice) notice,
+      ].join(' ');
+      final String detail = <String>[
+        if (!hasAudioWarning && !hasNotice && deckName.isNotEmpty) deckName,
+        if (hasAudioWarning) t.card_exported_audio_failed(reason: audioWarning),
+        if (hasNotice) notice,
+      ].join(' ');
       return (
         message: message,
+        detail: detail.isEmpty ? null : detail,
         success: true,
         // 覆盖已有卡片不是新制一张，不计入制卡统计（与新制路径区分）。
         record: !overwrite,
         // 新制是绿色 added，覆盖已有卡是紫色 overwritten（此前两者同绿，用户分不出）。
-        // 带音频缺失提示的成功是 addedWithWarning：关掉「制卡成功提示」也照样弹。
-        status: hasAudioWarning
+        // 带音频缺失提示 / 附带提醒的成功是 addedWithWarning：关掉「制卡成功提示」也照样弹。
+        status: hasAudioWarning || hasNotice
             ? MineToastStatus.addedWithWarning
             : overwrite
             ? MineToastStatus.overwritten
@@ -714,6 +1022,7 @@ describeMineOutcome(MineOutcome outcome, {bool overwrite = false}) {
     case MineResult.duplicate:
       return (
         message: t.card_duplicate,
+        detail: t.card_notice_detail_not_exported,
         success: false,
         record: false,
         status: MineToastStatus.duplicate,
@@ -721,6 +1030,7 @@ describeMineOutcome(MineOutcome outcome, {bool overwrite = false}) {
     case MineResult.notConfigured:
       return (
         message: t.card_export_not_configured,
+        detail: null,
         success: false,
         record: false,
         status: MineToastStatus.failed,
@@ -738,6 +1048,7 @@ describeMineOutcome(MineOutcome outcome, {bool overwrite = false}) {
             : t.srs_mining_background_queued(
                 deck: queuedDeck.isEmpty ? t.srs_mining_target_srs : queuedDeck,
               ),
+        detail: queuedDeck == null || queuedDeck.isEmpty ? null : queuedDeck,
         success: true,
         record: !overwrite,
         status: MineToastStatus.queued,
@@ -745,6 +1056,7 @@ describeMineOutcome(MineOutcome outcome, {bool overwrite = false}) {
     case MineResult.error:
       return (
         message: logMineFailure(outcome),
+        detail: null,
         success: false,
         record: false,
         status: MineToastStatus.failed,

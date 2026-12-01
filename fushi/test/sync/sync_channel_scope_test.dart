@@ -7,6 +7,8 @@ import 'package:fushi/src/sync/sync_backend.dart';
 import 'package:fushi/src/sync/sync_orchestrator.dart';
 import 'package:fushi/src/sync/sync_repository.dart';
 import 'package:fushi_core/fushi_core.dart';
+import 'package:fushi_engine/sync/sync_channel_scope.dart'
+    show remoteScopedKey, syncRemoteTag;
 
 /// 通道分槽守卫（BUG-1576 / BUG-1578 / BUG-1579 / BUG-1580）。
 ///
@@ -18,10 +20,12 @@ import 'package:fushi_core/fushi_core.dart';
 ///
 /// 这批用例钉的是「分槽」这件事本身：槽位怎么从后端推导、不同槽位互不可见、迁移
 /// 语义（旧全局键作初值 / folder 缓存丢弃重建）、以及键目录跟着一起展开。
-FushiDatabase _memDb() {
+Future<FushiDatabase> _memDb() async {
   final FushiDatabase db = FushiDatabase.forTesting(NativeDatabase.memory());
   // 内存库默认关外键（cascade 用例会假绿）；本文件只碰 preferences，但仍按纪律开。
-  db.customStatement('PRAGMA foreign_keys = ON');
+  // 必须 await：close() 先封口（BUG-5406），不碰库的用例里没跑完的 PRAGMA 会在
+  // tearDown 封口后才到拦截器，被当成漏登记写手拦下，炸成未捕获异常。
+  await db.customStatement('PRAGMA foreign_keys = ON');
   return db;
 }
 
@@ -69,8 +73,8 @@ void main() {
     late FushiDatabase db;
     late SyncRepository repo;
 
-    setUp(() {
-      db = _memDb();
+    setUp(() async {
+      db = await _memDb();
       repo = SyncRepository(db);
     });
     tearDown(() => db.close());
@@ -168,8 +172,8 @@ void main() {
     late FushiDatabase db;
     late SyncRepository repo;
 
-    setUp(() {
-      db = _memDb();
+    setUp(() async {
+      db = await _memDb();
       repo = SyncRepository(db);
     });
     tearDown(() => db.close());
@@ -352,6 +356,20 @@ void main() {
         syncChannelScopeOf(cloudChannel.backend).id,
       );
       expect(lanChannel.scope.id, syncChannelScopeOf(lanChannel.backend).id);
+    });
+  });
+
+  group('远端标签（BUG-4434）', () {
+    test('syncRemoteTag 同输入同输出、16 位十六进制、不含明文', () {
+      final String tag = syncRemoteTag('fushiServer\nhost-123');
+      expect(tag, syncRemoteTag('fushiServer\nhost-123'));
+      expect(tag, matches(RegExp(r'^[0-9a-f]{16}$')));
+      expect(tag, isNot(contains('host')));
+      expect(syncRemoteTag('fushiServer\nhost-124'), isNot(tag));
+    });
+
+    test('remoteScopedKey 形态是 <维度>@<标签>', () {
+      expect(remoteScopedKey('progress_live', 'abc'), 'progress_live@abc');
     });
   });
 }

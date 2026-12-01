@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:collection/collection.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:fushi/src/utils/components/fushi_icon_button.dart';
 import 'package:fushi/src/utils/components/fushi_dialog_color_picker.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:fushi/src/utils/components/fushi_bottom_action_bar.dart';
@@ -108,6 +109,7 @@ class LapisStyleEditorPage extends StatefulWidget {
     this.resolveAiProvider,
     this.aiClientFactory,
     this.aiEnabled = true,
+    this.savedPromptStoreOf,
     super.key,
   });
 
@@ -144,6 +146,10 @@ class LapisStyleEditorPage extends StatefulWidget {
   /// 「让 AI 帮忙」区是否出现。调用方按 AI 模块开关（`isAiModuleEnabled`）求值后
   /// 传入——本页零 Riverpod 依赖，不自己读 AppModel；false 时整段不渲染。
   final bool aiEnabled;
+
+  /// 「已保存的提示词」的存取（生产 = 应用偏好仓库，由调用方传入，理由同
+  /// [aiEnabled]）；null = 不显示该按钮。
+  final AiSavedPromptStore Function()? savedPromptStoreOf;
 
   @visibleForTesting
   final LapisStyleAiClientFactory? aiClientFactory;
@@ -368,12 +374,15 @@ class _LapisStyleEditorPageState extends State<LapisStyleEditorPage> {
                   _aiBusy ? t.ai_assist_working : t.ai_assist_generate,
                 ),
               ),
-              AiSavedPromptButton(
-                scene: AiPromptScene.lapisStyle,
-                controller: _aiRequestController,
-                enabled: !_aiBusy,
-                showLabel: true,
-              ),
+              if (widget.savedPromptStoreOf
+                  case final AiSavedPromptStore Function() savedPromptStoreOf)
+                AiSavedPromptButton(
+                  scene: AiPromptScene.lapisStyle,
+                  controller: _aiRequestController,
+                  enabled: !_aiBusy,
+                  showLabel: true,
+                  storeOf: savedPromptStoreOf,
+                ),
             ],
           ),
           if (_aiMessage != null) ...<Widget>[
@@ -601,15 +610,14 @@ class _LapisStyleEditorPageState extends State<LapisStyleEditorPage> {
         title: t.anki_lapis_visual_editor,
         actions: <Widget>[
           if (!_wideLayout)
-            FushiIconButtonControl.filledTonal(
+            // 页头动作用 [FushiIconButton]（切换态走 selected）：收纳判据只认它。
+            FushiIconButton(
               tooltip: t.anki_lapis_visual_preview,
-              isSelected: !_previewCollapsed,
-              icon: FushiIcon(
-                _previewCollapsed
-                    ? FushiIcons.visibilityOff
-                    : FushiIcons.visibility,
-              ),
-              onPressed: () =>
+              selected: !_previewCollapsed,
+              icon: _previewCollapsed
+                  ? FushiIcons.visibilityOff
+                  : FushiIcons.visibility,
+              onTap: () =>
                   setState(() => _previewCollapsed = !_previewCollapsed),
             ),
           FushiSegmentedButton<bool>(

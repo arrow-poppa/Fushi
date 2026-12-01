@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/srs/srs_providers.dart';
 import 'package:fushi_engine/srs/srs_builtin.dart';
 import 'package:fushi_engine/srs/srs_db_store.dart';
+import 'package:fushi_engine/srs/srs_duplicate_notes.dart';
 import 'package:fushi_engine/srs/srs_storage.dart';
 
 import 'srs_test_support.dart' show openSrsTestStorage;
@@ -18,7 +19,6 @@ void main() {
   test('冲突角标：修订信号递增但内容指纹没变 → 复用；内容变了 → 重算', () async {
     final SrsStorage srs = await openSrsTestStorage();
     final SrsDbStore store = await SrsDbStore.open(
-      db: srs.db,
       core: srs.core,
       profileUid: _kProfile,
       deviceId: 'memo-test',
@@ -47,9 +47,10 @@ void main() {
     // 绕过事件直接在缓存里造一条「待裁决」：不推进内容指纹。信号递增后仍是上次的结果，
     // 说明这次没有重扫库。
     final String fp = store.contentFingerprint;
-    await srs.db.customStatement(
-      'UPDATE srs_notes_cache SET pending_decision = 1 WHERE id = srs_id(?)',
-      <Object>[note],
+    // 新代的笔记派生表是 `notes`（native/fushi_fsrs/src/store/gen4/cache.rs），ID 列存 16 字节键（UUID 的字节）。
+    srs.core.debugExecRaw(
+      'UPDATE notes SET pending_decision = 1 WHERE lower(hex(id)) = ?',
+      <Object>[note.replaceAll('-', '').toLowerCase()],
     );
     container.read(srsRevisionProvider.notifier).state++;
     expect(store.contentFingerprint, fp);
@@ -66,5 +67,47 @@ void main() {
     container.read(srsRevisionProvider.notifier).state++;
     expect(store.contentFingerprint, isNot(fp));
     expect(await container.read(srsConflictCountProvider.future), 1);
+  });
+
+  test('冲突角标数「可能重复的笔记」组，与冲突页同口径；标过「不是重复」后不再数（反馈 4cqrL4u9UI）', () async {
+    final SrsStorage srs = await openSrsTestStorage();
+    final SrsDbStore store = await SrsDbStore.open(
+      core: srs.core,
+      profileUid: _kProfile,
+      deviceId: 'memo-test',
+    );
+    final ProviderContainer container = ProviderContainer(
+      overrides: <Override>[
+        srsStoreProvider.overrideWith((Ref ref) async => store),
+      ],
+    );
+    addTearDown(container.dispose);
+    final ProviderSubscription<AsyncValue<int>> sub = container.listen(
+      srsConflictCountProvider,
+      (_, _) {},
+    );
+    addTearDown(sub.close);
+
+    Future<String> add(String expression, String reading) => store.createNote(
+      noteTypeId: store.lapisNoteTypeId,
+      fieldsById: <String, String>{
+        srsLapisFieldId(_kProfile, 'Expression'): expression,
+        srsLapisReadingFieldId(_kProfile): reading,
+      },
+    );
+    final String a = await add('雪', 'ゆき');
+    final String b = await add('雪', 'ゆき');
+    await add('雪', 'せつ');
+    container.read(srsRevisionProvider.notifier).state++;
+    expect(await store.duplicateNoteGroups(), hasLength(1));
+    expect(
+      await container.read(srsConflictCountProvider.future),
+      1,
+      reason: '只有重复笔记组时角标不能是 0：冲突页会列出这一组',
+    );
+
+    await store.dismissDuplicates(<String>[a, b]);
+    container.read(srsRevisionProvider.notifier).state++;
+    expect(await container.read(srsConflictCountProvider.future), 0);
   });
 }

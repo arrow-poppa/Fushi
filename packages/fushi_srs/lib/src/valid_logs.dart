@@ -22,11 +22,14 @@ import 'review_log.dart';
 /// （native/fushi_fsrs/src/history.rs，见 history_kernel.dart）；这里只是选取结果的视图。
 /// 一次构造一次 FFI 调用，成批构造用 [SrsCardHistory.many]（一批一次）。
 class SrsCardHistory {
-  /// 一份历史（一次 FFI 调用；空历史不进原生侧）。
+  /// 一份历史（一次 FFI 调用；空历史不进原生侧）。[orderIdOf] 见 [srsSelectHistories]。
   factory SrsCardHistory(
     Iterable<SrsReviewLog> logs, {
     int? Function(String eventId)? serverTimeOf,
-  }) => many(<SrsHistoryInput>[(logs.toList(), serverTimeOf)]).single;
+    String? Function(String eventId)? orderIdOf,
+  }) => many(<SrsHistoryInput>[
+    (logs.toList(), serverTimeOf),
+  ], orderIdOf: orderIdOf).single;
 
   SrsCardHistory._(List<SrsReviewLog> logs, SrsHistorySelection sel)
     : all = <SrsReviewLog>[for (final int i in sel.order) logs[i]],
@@ -110,9 +113,15 @@ class SrsCardHistory {
     'eq': equivalentImports.toList(),
   };
 
-  /// 一批历史，与输入同序；整批一次 FFI 调用。
-  static List<SrsCardHistory> many(List<SrsHistoryInput> inputs) {
-    final List<SrsHistorySelection> sel = srsSelectHistories(inputs);
+  /// 一批历史，与输入同序；整批一次 FFI 调用。[orderIdOf] 见 [srsSelectHistories]。
+  static List<SrsCardHistory> many(
+    List<SrsHistoryInput> inputs, {
+    String? Function(String eventId)? orderIdOf,
+  }) {
+    final List<SrsHistorySelection> sel = srsSelectHistories(
+      inputs,
+      orderIdOf: orderIdOf,
+    );
     return <SrsCardHistory>[
       for (int i = 0; i < inputs.length; i++)
         SrsCardHistory._(inputs[i].$1, sel[i]),
@@ -160,9 +169,6 @@ class SrsCardHistory {
   /// 导入锚点、评分都不改归属，同一个导入操作永远同一种结果。
   String get scheduler =>
       _schedulerFrom?.result!.scheduler ?? SrsScheduler.fushi;
-
-  /// 协议只允许撤销「该卡当前最后一条有效日志」。
-  bool canUndo(String logId) => lastEffective?.id == logId;
 
   /// 进统计 / 优化器训练集的评分日志（被撤销、被判等价的都已排除）。
   List<SrsReviewLog> get effectiveRatings => <SrsReviewLog>[
@@ -354,39 +360,4 @@ String _takeError(FushiFsrs lib, Pointer<Pointer<Char>> error) {
   } finally {
     lib.bindings.ffsrs_free_string(p);
   }
-}
-
-/// 用 [engine] 把输入算成当前记忆状态（新卡返回 null）。
-SrsMemory? srsComputeMemory(
-  SrsMemoryInput input, {
-  required FsrsEngine engine,
-  required SrsAlgorithm algorithm,
-  required List<double> params,
-  double sm2Retention = 0.9,
-}) {
-  algorithm = algorithm.memoryAlgorithm;
-  SrsMemory? starting = input.starting;
-  final ({double ease, double intervalDays})? sm2 = input.sm2Start;
-  if (starting == null && sm2 != null) {
-    starting = engine.memoryStateFromSm2(
-      algorithm: algorithm,
-      params: params,
-      easeFactor: sm2.ease,
-      intervalDays: sm2.intervalDays,
-      sm2Retention: sm2Retention,
-    );
-  }
-  if (input.reviews.isEmpty) return starting;
-  final List<SrsFsrsReview> reviews = starting == null
-      ? <SrsFsrsReview>[
-          SrsFsrsReview(rating: input.reviews.first.rating, deltaDays: 0),
-          ...input.reviews.skip(1),
-        ]
-      : input.reviews;
-  return engine.memoryState(
-    algorithm: algorithm,
-    params: params,
-    reviews: reviews,
-    starting: starting,
-  );
 }

@@ -74,13 +74,110 @@ void main() {
     );
   });
 
-  test('显式关闭字幕仍然短路整条兜底（TODO-818 不倒退）', () {
+  test('本行没有选择时沿用兄弟集最近的选择：排在本行选择之后、自动探测之前（BUG-5464）', () {
+    final String code = compactCode(body);
+    // 只有本行自己没有选择（null / 空；`off:` 也是自己的选择）时才沿用。
     expect(
-      containsCodeLine(body, 'if (subtitleExplicitlyOff) {'),
+      code.contains(
+        'finalInheritedSubtitleIntent?inheritedSubtitle='
+        '(ownSubtitleChoice==null||ownSubtitleChoice.isEmpty)&&'
+        'siblingChoice!=null?inheritedSubtitleIntent(siblingChoice):null;',
+      ),
       isTrue,
-      reason: '用户显式关过字幕就不该被任何一层兜底重新打开',
+      reason: '本行有选择（含显式关闭）时兄弟集的选择不得压过它',
     );
-    // 兜底判据自身也带 !subtitleExplicitlyOff，双保险。
+    // 独立的「还没拿到字幕」判据，不挂在 else-if 链上（BUG-1848 结构）。
+    expect(
+      code.contains(
+        'if(inheritedSubtitle!=null&&cues.isEmpty&&graphicStreamIndex==null){',
+      ),
+      isTrue,
+    );
+    final String masked = maskComments(body);
+    final int own = masked.indexOf('persisted: paths.subtitleSource');
+    final int inherit = masked.indexOf('_restoreInheritedSubtitle(');
+    final int sidecar = masked.indexOf('_detectSidecar(');
+    final int folder = masked.indexOf('_detectSubtitleFolderMatch(');
+    expect(own, greaterThanOrEqualTo(0));
+    expect(inherit, greaterThan(own), reason: '本行自己的选择优先于兄弟集的');
+    expect(sidecar, greaterThan(inherit), reason: '沿用的选择优先于 sidecar 探测');
+    expect(folder, greaterThan(inherit));
+    // 兄弟集关了字幕：本集同样关着起播，自动探测（sidecar / 文件夹 / 内封轨自动加载）短路。
+    expect(
+      code.contains(
+        'if(inheritedSubtitleisInheritSubtitleOff){'
+        'externalSub=SubtitleSource.offSentinel;',
+      ),
+      isTrue,
+    );
+    expect(
+      code.contains(
+        'if(!subtitleExplicitlyOff&&!SubtitleSource.isOff(externalSub)&&'
+        'cues.isEmpty&&graphicStreamIndex==null){',
+      ),
+      isTrue,
+      reason: '自动探测的门必须同时认本行关闭与沿用来的关闭',
+    );
+    expect(
+      masked.indexOf('!SubtitleSource.isOff(externalSub)'),
+      lessThan(sidecar),
+    );
+    // 沿用只管本次加载：不写回本行（用户在本集真正选了才写）。
+    expect(containsIdentifierCall(body, 'updateSubtitleSource'), isFalse);
+    expect(containsIdentifierCall(body, 'saveSubtitleSelection'), isFalse);
+  });
+
+  test('显式关闭字幕仍然短路整条兜底（TODO-818 不倒退）', () {
+    // video-20 起 DB 缓存 cue 改惰性读取：不再有「if (subtitleExplicitlyOff) { cues = [] }」
+    // 这一支，改由每个可能产出 cue 的入口各自带关闭判据。逐个钉住这些入口。
+    expect(
+      containsCodeLine(
+        body,
+        'final String? rehydratePath = subtitleExplicitlyOff',
+      ),
+      isTrue,
+      reason: '关闭时外挂档案重解析路径必须恒为 null',
+    );
+    expect(
+      containsCodeLine(
+        body,
+        'if (!subtitleExplicitlyOff && rehydratePath == null) {',
+      ),
+      isTrue,
+      reason: '关闭时不得读 DB 缓存 cue（读了就会把关掉的字幕重新显示出来）',
+    );
+    final List<String> lines = maskComments(body).split('\n');
+    final List<int> loadCuesLines = <int>[
+      for (int i = 0; i < lines.length; i++)
+        if (lines[i].contains('widget.repo.loadCues(')) i,
+    ];
+    expect(loadCuesLines, isNotEmpty, reason: 'DB cue 安全网必须还在');
+    for (final int at in loadCuesLines) {
+      String? gate;
+      for (int i = at; i >= 0; i--) {
+        if (lines[i].trimLeft().startsWith('if (')) {
+          gate = lines[i];
+          break;
+        }
+      }
+      expect(
+        gate != null &&
+            (gate.contains('!subtitleExplicitlyOff') ||
+                gate.contains('rehydratePath != null')),
+        isTrue,
+        reason:
+            '每处 loadCues 都必须落在「未显式关闭」的门内'
+            '（rehydratePath 非空蕴含未关闭）；第 ${at + 1} 行的门是：$gate',
+      );
+    }
+    expect(
+      RegExp(
+        r'final bool rehydrateEmbedded =\s*!subtitleExplicitlyOff &&',
+      ).hasMatch(maskComments(body)),
+      isTrue,
+      reason: '关闭时不得走内嵌轨重解析',
+    );
+    // 兜底链入口：用户显式关过字幕就不该被任何一层兜底重新打开。
     expect(
       // 已确定渲染图形轨（graphicStreamIndex != null）时不再试，BUG-3103。
       containsCodeLine(

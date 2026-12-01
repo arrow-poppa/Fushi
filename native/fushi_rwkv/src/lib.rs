@@ -2,13 +2,14 @@
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 //
 //! Fushi RWKV 排程原生推理库：上游 RWKV 调度（kuma3-anki-core 的
-//! `rslib/src/rwkv`，AGPL-3.0-or-later）推理核心的薄封装 + SM56 小模型 + C ABI。
+//! `rslib/src/rwkv`，AGPL-3.0-or-later）推理核心的薄封装 + 小模型（Instant-Only 的 Small sm113 / 六层 Tiny sm130io）+ C ABI。
 //!
 //! 设计：
 //! - 整段复习历史按时间顺序回放（[RwkvRuntime::replay]）进模型，维护 card / note / deck /
 //!   preset / global 五层循环状态；R（此刻回忆概率，即时头）用批量查询（[RwkvRuntime::query]）。
 //! - 作答时排程读**曲线头**（[RwkvRuntime::next_intervals]，`curve.rs`）：每个评分一次假设作答，
 //!   取这次作答之后的遗忘曲线第一次 ≤ 目标保留率的天数（上游 RWKV-Curve 的区间求解与 PAVA）。
+//!   只有曲线头训练过的大模型可用；Instant-Only 小模型返回 [RwkvError::Unsupported]。
 //!   不做 workload 模拟、不碰 SQLite。
 //! - 数值代码在 `src/rwkv/`，逐字搬自上游（见 UPSTREAM.md）；本文件只做输入校验、
 //!   线程数控制、快照封装与 C ABI，**不含任何数值计算**。
@@ -29,7 +30,13 @@
 //!   frwkv_runtime_scores_clear / frwkv_runtime_scores_lookup / frwkv_runtime_scores_update /
 //!   frwkv_runtime_scores_requery / frwkv_runtime_scores_remove /
 //!   frwkv_runtime_snapshot / frwkv_runtime_restore / frwkv_runtime_reset / frwkv_runtime_stats /
-//!   frwkv_last_error / frwkv_free_string / frwkv_free_bytes
+//!   frwkv_last_error / frwkv_free_string / frwkv_free_bytes /
+//!   frwkv_sched_alloc / frwkv_sched_new / frwkv_sched_step / frwkv_sched_free（排程内核，`sched/`）
+
+// 让 cargo 的新鲜度指纹带上「这是哪个 worktree」：多个 worktree 共用一个 CARGO_TARGET_DIR 时，没有它会把别的
+// worktree 编出的产物当成本 worktree 的直接用（假绿 / 假红）。值来自仓库根 .cargo/config.toml 的 [env]，不进产物。
+// 每个 native crate 的入口文件都要有这一行（守卫 fushi/test/build/native_crate_worktree_fingerprint_guard_test.dart）。
+const _: Option<&str> = option_env!("FUSHI_WORKTREE_ROOT");
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -45,11 +52,17 @@ mod curve;
 #[cfg_attr(test, allow(dead_code))]
 #[allow(clippy::let_and_return, clippy::manual_is_multiple_of)]
 mod rwkv;
+mod sched;
 
 pub use curve::{AnswerCurve, answer_intervals};
+pub use rwkv::det::PORTABLE_KERNELS_ENV;
 pub use rwkv::small::{SmallHeads, SmallInference, SmallModel, SmallUndo};
 pub use rwkv::{
-    ReviewInput, RwkvInference, RwkvModel, RwkvStats, StatePrecision, forecast_query, predict_curve,
+    ReviewInput, RwkvInference, RwkvModel, RwkvStats, StatePrecision, forecast_query,
+    predict_curve, show_time_query,
+};
+pub use sched::{
+    FrwkvSched, frwkv_sched_alloc, frwkv_sched_free, frwkv_sched_new, frwkv_sched_step,
 };
 
 /// C ABI 版本。Dart 侧加载时比对，不一致视为库不可用（不崩）。
@@ -61,7 +74,10 @@ pub use rwkv::{
 /// （`frwkv_runtime_rewind_from`）。
 /// 5：快照直接走文件的流式接口（`frwkv_runtime_snapshot_to_file` /
 /// `frwkv_runtime_restore_from_file`），文件格式与 `frwkv_runtime_snapshot` 的字节逐位相同。
-pub const ABI_VERSION: i32 = 5;
+/// 6：排程内核（`frwkv_sched_alloc` / `frwkv_sched_new` / `frwkv_sched_step` / `frwkv_sched_free`，
+/// 见 `sched/mod.rs`）：RWKV 排程的编排状态机搬进本库，宿主只递命令、替它取数。
+/// 7：去掉 int4 精度（`FRWKV_PRECISION_INT4` 不再接受；小模型推荐精度改 int8，BUG-5594）。
+pub const ABI_VERSION: i32 = 7;
 
 #[cfg(test)]
 mod snapshot_tests;
@@ -70,6 +86,10 @@ mod snapshot_tests;
 /// f32 状态，32 MB 约 600 条）。超出时丢最早的条目；退得比这更深的（[RwkvRuntime::rewind_from]
 /// 返回 None）由调用方从磁盘检查点或全量回放重来。
 pub const JOURNAL_MAX_BYTES: usize = 32 << 20;
+
+/// RWKV-Curve 用在曲线头没训练过的模型上时的错误文本（[ModelKind::has_trained_curve_head]）。
+const CURVE_HEAD_UNTRAINED: &str = "RWKV-Curve needs a trained curve head; this is an \
+    Instant-Only small model (its curve head was never trained, only R queries are valid)";
 
 /// 分数表的一项：查询时这张卡的「版本」（调用方给，例如最后一条有效日志的 hash）、查询行、
 /// 锚点（这张卡最后一条保留评分的时刻，毫秒；没有 = -1）与 R。查询行与锚点让
@@ -88,11 +108,43 @@ pub const UPSTREAM_REPO: &str = "https://github.com/Pedrubik2000/kuma3-anki-core
 pub const UPSTREAM_SHA: &str = "c639bcec696f2317f9bb9a736d433b9d6c0d9c56";
 /// 通用预训练权重（`RWKV_trained_on_5000_10000.bin`，11,082,637 字节）的 SHA-256。
 pub const MODEL_SHA256: &str = "749ad1ad18d5b6ef8c4185802fa0c1e4a14e67cd7874f3efeaae355fffb1b9ec";
-/// 小模型 SM56 发布包 `sm56-package.zip`（JSchoreels/anki-rwkv release
-/// `small-model-sm56-2026-10-24`，5,581,795 字节）的 SHA-256。权重是包里的
-/// `sm56/weights.int8.bin`（推荐，436,391 字节）或 `sm56/weights.f32.bin`。
-pub const SMALL_MODEL_PACKAGE_SHA256: &str =
-    "7b1790f49fdabf1279510247cc9bc3bf3ac461b67cf0135ab8e51589b5efe71a";
+/// 小模型的来源：JSchoreels/anki 在此提交的 `qt/aqt/rwkv_inference/{sm113,sm130io}/` 与
+/// `rslib/src/rwkv/testdata/{sm113,sm130io}-vectors.json.gz`（上游 release `rwkv-family-2026-11-28` 的
+/// Small / Tiny Instant-Only 包与它逐字节相同，2026-11-27 核对）。2026-11-27 起：Small = sm113（之前依次是
+/// SM40、SM56、sm72e25、sm98），Tiny = 六层 sm130io（之前是 "w64-c1" 的 sm101）。
+/// 运行时权重首选 Fushi 自己的镜像 release（`hajisensai/Fushi` tag `rwkv-models`，内容寻址、永不
+/// 覆盖），这个提交的 raw URL 作备用；`fetch_model.*` 同此。
+pub const SMALL_MODEL_SOURCE_SHA: &str = "6cb164606984c14432ef5e9befdedd6cc070f539";
+/// Small Instant-Only sm113（"w64"，331,511 参数；即时头 LogLoss 0.275933，sm98 是 0.276191）
+/// `weights.int8.bin`（运行时用，436,391 字节）的 SHA-256。
+pub const SMALL_MODEL_INT8_SHA256: &str =
+    "87bce8dbb48a11dd599646547d241b39b6c881a8f7702aacd6284f6a9d1ecc54";
+/// sm113 `weights.f32.bin`（1,351,553 字节，测试对拍用）的 SHA-256。
+pub const SMALL_MODEL_F32_SHA256: &str =
+    "cc87f080eb5f25405aa2afc85fe532b9f59888aa6bbf1464e1a445cb92c42388";
+/// sm113 `architecture.json`（"w64"，与 SM56 / SM72 / SM92 / SM98 的导出逐字节相同）的 SHA-256。
+pub const SMALL_MODEL_ARCHITECTURE_SHA256: &str =
+    "9bd41f1189dc0113277d371223ce805612aaec07101804160fe86312eed15de3";
+/// sm113 黄金向量 `sm113-vectors.json.gz`（合成用户 900001 / 900002 各 500 行，NumPy 参考实现、无泄漏输入、
+/// show-time 查询行）的 SHA-256。
+pub const SMALL_MODEL_VECTORS_SHA256: &str =
+    "d54978f43e1f89c75ef0f72dd438789d378ffddd96667eef0908c86a7813830e";
+/// 六层 Tiny Instant-Only sm130io（"w64-c1-d2p1u1"：card / deck / note / preset / user 流 1 / 2 / 1 / 1 / 1 层，
+/// 185,057 参数；即时头 LogLoss 0.27749，比 sm113 差 0.56%），**默认档位**。来源同 [SMALL_MODEL_SOURCE_SHA]
+/// 提交。同一套小模型代码加载（层结构按权重张量目录认出，见 `src/rwkv/small/model.rs` 的 `LAYER_PLANS`）；
+/// 快照按权重指纹区分，换模型即全量重放。
+/// `weights.int8.bin`（运行时用，238,585 字节）的 SHA-256。
+pub const TINY_MODEL_INT8_SHA256: &str =
+    "24b39f61129bd9eb45156f45a32e749e1a0cf8d75e9271c2ed7038f9d6265771";
+/// sm130io `weights.f32.bin`（752,409 字节，测试对拍用）的 SHA-256。
+pub const TINY_MODEL_F32_SHA256: &str =
+    "89703de0a195426905e59a0abd428a52a09b0eab1ba653b5a902e5f849018f82";
+/// sm130io `architecture.json`（"w64-c1-d2p1u1"）的 SHA-256。
+pub const TINY_MODEL_ARCHITECTURE_SHA256: &str =
+    "e5acb452e53788141c44d3ad9d98bcec124b9cfbecaa29718085717ee4022618";
+/// sm130io 黄金向量 `sm130io-vectors.json.gz` 的 SHA-256。
+pub const TINY_MODEL_VECTORS_SHA256: &str =
+    "19711eb2c0c4a4de84f36d66c3a829e748548be4e7b35dc8604e3ea795b7af3b";
 
 // ---------------------------------------------------------------------------
 // Rust API
@@ -103,25 +155,34 @@ pub const SMALL_MODEL_PACKAGE_SHA256: &str =
 pub enum ModelKind {
     /// 2,762,884 参数的上游模型（质量优先）。
     Large,
-    /// 331,511 参数的 SM56 小模型（省内存；作者 723 个留出用户上 LogLoss 比大模型高 0.34% / 0.47%）。
+    /// 小模型（d_model 64 的 "w64" 家族；Fushi 用 Instant-Only 版：Small sm113，331,511 参数；六层 Tiny
+    /// sm130io，185,057 参数）。
     Small,
 }
 
 impl ModelKind {
-    /// 推荐的状态精度：大模型 int8（与 f32 的 LogLoss 差 < 0.01%），小模型 int4。
-    pub fn default_precision(self) -> StatePrecision {
+    /// 这个模型的曲线头（作答后的遗忘曲线 R(t)，RWKV-Curve 排程读它）是否训练过。
+    ///
+    /// 大模型是两头模型，曲线头可用。小模型：Fushi 只用 Instant-Only 版（sm113 / sm130io，训练时
+    /// `curve_loss_weight 0.0`，manifest `use.heads = ["instant", "rating"]`），曲线头**从未训练**，
+    /// 输出的是无意义的数——[RwkvRuntime::next_intervals] / [RwkvRuntime::answer_curves] 对它返回
+    /// [RwkvError::Unsupported]，不给垃圾间隔。即时头（R 查询、回放预测）不受影响。
+    pub fn has_trained_curve_head(self) -> bool {
         match self {
-            Self::Large => StatePrecision::Int8,
-            Self::Small => StatePrecision::Int4,
+            Self::Large => true,
+            Self::Small => false,
         }
     }
 
-    /// 这个模型能不能用该精度。大模型不支持 int4：它 card 状态第一层的递推会放大量化误差，
-    /// int4 下高频卡的状态指数增长直到 f32 溢出（tests/long_history.rs：每卡 1 万次复习时峰值
-    /// 1.3e16，f32 为 3.7；最小二乘比例因子也救不回）。上游 kuma3 给大模型留了 int4 card 状态。
-    /// 小模型 int4 与大模型 int8 在同样的历史上与 f32 同量级。
-    pub fn supports(self, precision: StatePrecision) -> bool {
-        !(self == Self::Large && precision == StatePrecision::Int4)
+    /// 推荐的状态精度：大小模型都是 int8（card / note 状态按 16 个一行、f32 比例因子 + int8 码）。
+    ///
+    /// 曾经的 int4 已删（BUG-5594）：4 位行的量化误差在超长复习历史上被状态递推放大，
+    /// card / note 状态指数增长到 f32 溢出、该卡预测卡死在一个常数上——大模型每卡 1 万次复习
+    /// 峰值 1.3e16，小模型 sm101 / sm113 / sm130io 每卡 2 万次复习就到 1e4～4e33（f32 为 2～8）；
+    /// 最小二乘比例因子救不回。int8 在同样的历史（每卡 10 万次）上与 f32 同量级，见
+    /// tests/long_history.rs。
+    pub fn default_precision(self) -> StatePrecision {
+        StatePrecision::Int8
     }
 }
 
@@ -213,11 +274,16 @@ impl Engine {
         }
     }
 
+    /// 只有曲线头训练过的模型才有（[ModelKind::has_trained_curve_head]）；小模型（Instant-Only）没有
+    /// 这条路径，调用方在 [RwkvRuntime::answer_curves] 已拒绝。
     fn answer_curves(&mut self, answer: &ReviewInput) -> io::Result<[AnswerCurve; 4]> {
-        Ok(match self {
-            Self::Large(inference) => inference.answer_curves(answer)?.map(AnswerCurve::Large),
-            Self::Small(inference) => inference.answer_curves(answer)?.map(AnswerCurve::Small),
-        })
+        match self {
+            Self::Large(inference) => Ok(inference.answer_curves(answer)?.map(AnswerCurve::Large)),
+            Self::Small(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                CURVE_HEAD_UNTRAINED,
+            )),
+        }
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -349,13 +415,6 @@ impl RwkvRuntime {
         precision: StatePrecision,
         threads: usize,
     ) -> Result<Self, RwkvError> {
-        if !model.kind().supports(precision) {
-            return Err(RwkvError::Input(format!(
-                "{:?} model does not support {precision:?} state (its card states diverge; \
-                 use int8)",
-                model.kind()
-            )));
-        }
         let pool = if threads == 0 {
             None
         } else {
@@ -411,7 +470,9 @@ impl RwkvRuntime {
     /// - `duration_millis`：`None` 或 ≥ 0；`card_type`：`None` 或 0..=5。
     ///
     /// `record_predictions = true` 时返回每条有评分行**作答前**的 R（下标为该行在
-    /// `reviews` 中的位置）；与上游 `warm_up_reviews` 完全一致。
+    /// `reviews` 中的位置）。大模型与上游 `warm_up_reviews` 完全一致（查询行用这条复习自己的
+    /// 作答间隔）；小模型的查询行按 INTEGRATION.md §6.10 用**出示时刻**的间隔
+    /// （`elapsed_seconds − duration / 1000`，见 [show_time_query]），即它训练时的输入。
     pub fn replay(
         &mut self,
         reviews: &[ReviewInput],
@@ -566,6 +627,7 @@ impl RwkvRuntime {
     /// （不保存），读那一行曲线头给出的遗忘曲线，间隔 = R 第一次 ≤ `target_retention` 的天数
     /// （向上取整，1..=`max_interval_days`；到上限仍高于目标给上限），评分顺序修正为不减。
     /// 返回天数与曲线在该天的 R。`answer` 的校验同 [Self::replay]（`ease` 被逐个替换）。
+    /// 只有曲线头训练过的模型（大模型）可用；Instant-Only 小模型 → [RwkvError::Unsupported]。
     pub fn next_intervals(
         &mut self,
         answer: &ReviewInput,
@@ -590,10 +652,15 @@ impl RwkvRuntime {
     }
 
     /// [Self::next_intervals] 用的四条遗忘曲线（Again..Easy 的假设作答，不保存）。测试 / 评测用。
+    /// 曲线头没训练过的模型（Instant-Only 小模型，[ModelKind::has_trained_curve_head]）→
+    /// [RwkvError::Unsupported]（C ABI `-6`）。
     #[doc(hidden)]
     pub fn answer_curves(&mut self, answer: &ReviewInput) -> Result<[AnswerCurve; 4], RwkvError> {
         if self.poisoned {
             return Err(RwkvError::Poisoned);
+        }
+        if !self.kind.has_trained_curve_head() {
+            return Err(RwkvError::Unsupported(CURVE_HEAD_UNTRAINED.into()));
         }
         let mut answer = answer.clone();
         answer.is_query = false;
@@ -1060,11 +1127,10 @@ pub const FRWKV_HAS_ELAPSED_DAYS: u32 = 1 << 6;
 pub const FRWKV_HAS_ELAPSED_SECONDS: u32 = 1 << 7;
 const FRWKV_KNOWN_BITS: u32 = (1 << 8) - 1;
 
-/// precision 参数：f32 状态 / int8 / int4 紧凑 card+note 状态 / 按模型取推荐值
-/// （[ModelKind::default_precision]：大模型 int8、小模型 int4）。
+/// precision 参数：f32 状态 / int8 紧凑 card+note 状态 / 按模型取推荐值
+/// （[ModelKind::default_precision]：int8）。4（曾经的 int4）自 ABI 7 起拒收（BUG-5594）。
 pub const FRWKV_PRECISION_F32: i32 = 0;
 pub const FRWKV_PRECISION_INT8: i32 = 8;
-pub const FRWKV_PRECISION_INT4: i32 = 4;
 pub const FRWKV_PRECISION_DEFAULT: i32 = -1;
 
 /// [frwkv_model_kind] 的返回值。
@@ -1115,6 +1181,38 @@ impl FrwkvReview {
             current_elapsed_days: self.field(FRWKV_HAS_ELAPSED_DAYS, self.elapsed_days),
             current_elapsed_seconds: self.field(FRWKV_HAS_ELAPSED_SECONDS, self.elapsed_seconds),
         })
+    }
+
+    /// 解析一段 `FrwkvReview` 行（80 字节一行，小端，与 C 结构体同布局；评测 / 诊断 example 读
+    /// `.bin` 历史用）。长度不是 80 的倍数时报错。`reserved` 一律置 0。
+    pub fn parse_rows(bytes: &[u8]) -> io::Result<Vec<Self>> {
+        let size = std::mem::size_of::<Self>();
+        if !bytes.len().is_multiple_of(size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} bytes is not a multiple of {size}", bytes.len()),
+            ));
+        }
+        Ok(bytes
+            .chunks_exact(size)
+            .map(|b| {
+                let i = |k: usize| i64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap());
+                Self {
+                    card_id: i(0),
+                    note_id: i(1),
+                    deck_id: i(2),
+                    preset_id: i(3),
+                    duration_millis: i(4),
+                    card_type: i(5),
+                    day_offset: i(6),
+                    elapsed_days: i(7),
+                    elapsed_seconds: i(8),
+                    present: u32::from_le_bytes(b[72..76].try_into().unwrap()),
+                    ease: b[76],
+                    reserved: [0; 3],
+                }
+            })
+            .collect())
     }
 
     /// [Self::to_input] 的反向（测试与 Rust 调用方构造用）。
@@ -1320,7 +1418,7 @@ pub unsafe extern "C" fn frwkv_model_free(model: *mut FrwkvModel) {
 }
 
 /// 新建 runtime。`precision`：[FRWKV_PRECISION_F32] / [FRWKV_PRECISION_INT8] /
-/// [FRWKV_PRECISION_INT4] / [FRWKV_PRECISION_DEFAULT]；
+/// [FRWKV_PRECISION_DEFAULT]；
 /// `threads`：0 = 全部核心，1 = 单线程（墨水屏 / 省电）。失败返回空指针。
 ///
 /// # Safety
@@ -1337,7 +1435,6 @@ pub unsafe extern "C" fn frwkv_runtime_new(
         let precision = match precision {
             FRWKV_PRECISION_F32 => StatePrecision::F32,
             FRWKV_PRECISION_INT8 => StatePrecision::Int8,
-            FRWKV_PRECISION_INT4 => StatePrecision::Int4,
             FRWKV_PRECISION_DEFAULT => model.0.kind().default_precision(),
             other => return Err(argument(&format!("unsupported precision {other}"))),
         };
@@ -1668,7 +1765,7 @@ pub unsafe extern "C" fn frwkv_runtime_scores_requery(
 /// 依次替换为 1..4；`duration` 通常未知、不置位），写 4 个天数到 `out_days`（Again / Hard /
 /// Good / Easy；该评分作答后的遗忘曲线第一次 ≤ 目标的天数），`out_retrievability` 可空，非空时
 /// 写 4 条曲线「在该日的 R」（到上限仍高于目标时是上限那天的 R）。什么都不保存。`answer` 不合法
-/// → [FRWKV_ERR_INPUT]。
+/// → [FRWKV_ERR_INPUT]；模型的曲线头没训练过（Instant-Only 小模型）→ [FRWKV_ERR_UNSUPPORTED]。
 ///
 /// # Safety
 /// `runtime`、`answer` 有效；`out_days` 可写 4 个 u32；`out_retrievability` 为空或可写 4 个 f32。

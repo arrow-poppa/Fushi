@@ -212,26 +212,41 @@ List<SrsNoteView> srsMaterializeNotes(
   final List<Object?> out = b.run(library);
   return <SrsNoteView>[
     for (int i = 0; i < notes.length; i++)
-      _noteView(notes[i], (out[i]! as Map).cast<String, Object?>()),
+      srsNoteViewOfKernel(
+        notes[i].id,
+        notes[i].edits,
+        (out[i]! as Map).cast<String, Object?>(),
+      ),
   ];
 }
 
-SrsNoteView _noteView(SrsEntitySource s, Map<String, Object?> r) {
+/// 内核算好的一条笔记（`ffsrs_materialize` 的 `note` 组那一项，或内核读命令 `read note_views` 表 `t` 的 `v`：
+/// native/fushi_fsrs/src/store/gen4/cmd/reads.rs）解成 [SrsNoteView]。[edits] 是这条笔记的修改记录，按内核物化时的
+/// 顺序（[r] 里寄存器的下标指向它）。[fields] 给了就是视图的字段（`read note_views` 把字段正文放在单独的字符串列里，
+/// 视图 JSON 里没有 `f`），否则从视图的 `f` 取。
+SrsNoteView srsNoteViewOfKernel(
+  String id,
+  List<SrsEditItem> edits,
+  Map<String, Object?> r, {
+  Map<String, String>? fields,
+}) {
   final Map<String, Object?> v = (r['v']! as Map).cast<String, Object?>();
   return SrsNoteView(
-    id: s.id,
+    id: id,
     noteTypeId: v['nt']! as String,
     guid: v['g']! as String,
     createdAt: v['ca']! as int,
-    fields: <String, String>{
-      for (final List<Object?> f in (v['f']! as List).cast<List<Object?>>())
-        f[0]! as String: f[1]! as String,
-    },
+    fields:
+        fields ??
+        <String, String>{
+          for (final List<Object?> f in (v['f']! as List).cast<List<Object?>>())
+            f[0]! as String: f[1]! as String,
+        },
     tags: <String>[for (final Object? t in v['t']! as List) t! as String],
     source: SrsSourceRef.fromJson(v['s']),
     deckId: v['dk'] as String?,
     deletedAt: v['da'] as int?,
-    edits: _edits(r, s.edits),
+    edits: _edits(r, edits),
     hasPendingDecision: v['pd'] == true,
   );
 }
@@ -334,6 +349,14 @@ SrsNoteTypeView _noteTypeView(SrsEntitySource s, Map<String, Object?> r) {
     termFieldId: v['tf'] as String?,
     freqFieldId: v['qf'] as String?,
     effectiveFreqFieldId: v['qe'] as String?,
+    sortFieldId: v['sf'] as String?,
+    effectiveSortFieldId: v['se'] as String?,
+    browseFieldIds: switch (v['bf']) {
+      final List<Object?> ids => <String>[
+        for (final Object? id in ids) id! as String,
+      ],
+      _ => null,
+    },
     deletedAt: v['da'] as int?,
     builtinKey: v['bk'] as String?,
     edits: _edits(r, s.edits),
@@ -373,6 +396,8 @@ SrsDeckView _deckView(SrsEntitySource s, Map<String, Object?> r) {
     ownParams: v['own'] == true,
     newPerDay: v['np']! as int,
     reviewsPerDay: v['rp']! as int,
+    limitUnit: SrsLimitUnit.fromWire(v['lu'] as String?),
+    limitUnitSet: v['lu'] is String,
     learnSteps: _steps(v['ls'], SrsDeckView.defaultLearnSteps),
     relearnSteps: _steps(v['rs'], SrsDeckView.defaultRelearnSteps),
     learnStepsSet: v['ls'] is List,
@@ -390,6 +415,8 @@ SrsDeckView _deckView(SrsEntitySource s, Map<String, Object?> r) {
     replayQuestionAudio: v['rq'] == true,
     rwkvQueue: SrsRwkvQueueSettings.fromValue(v['rw']),
     newCardOrder: SrsNewCardOrder.fromWire(v['no'] as String?),
+    reviewCardOrder: SrsReviewCardOrder.fromWire(v['ro'] as String?),
+    newCardMix: SrsNewCardMix.fromWire(v['mx'] as String?),
     newCardPlan: SrsNewCardPlan.fromValue(v['npl']),
     limitExtension: SrsDeckLimitExtension.fromValue(v['ext']),
     optimizeBaselineAt: v['ba'] as int?,

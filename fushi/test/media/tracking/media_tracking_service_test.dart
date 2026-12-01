@@ -177,10 +177,12 @@ void main() {
       ),
     ];
 
-    final List<BangumiWatchedItem> watched = await service.loadWatchedAnime();
+    final List<TrackingWatchedItem> watched = await service.loadWatchedAnime();
 
     expect(await repository.listMappings(), isEmpty);
-    expect(watched.single.subject.displayName, '以前看过的番剧');
+    expect(watched.single.name, '以前看过的番剧');
+    expect(watched.single.subjectId, 42);
+    expect(watched.single.progress, 12);
   });
 
   test(
@@ -808,6 +810,51 @@ void main() {
       expect(api.creates, isNotEmpty);
     });
 
+    test('长期失败的行退避钳在 6 小时，不因指数溢出变成每 5 秒重发（BUG-5453）', () async {
+      await enqueueOneBookUpdate();
+      // 真库里令牌过期的那行已失败上万次：2^(n-1) 在 n≈60 后溢出，退避曾归零 / 变负。
+      for (final int attempts in <int>[58, 59, 63, 64, 11308]) {
+        await db
+            .update(db.mediaTrackingOutbox)
+            .write(
+              MediaTrackingOutboxCompanion(
+                attemptCount: Value<int>(attempts),
+                nextAttemptAt: const Value<int>(0),
+              ),
+            );
+        final MediaTrackingOutboxRow row = await db
+            .select(db.mediaTrackingOutbox)
+            .getSingle();
+        await repository.markFailed(row, 'boom', nowMs: 1000);
+        final MediaTrackingOutboxRow failed = await db
+            .select(db.mediaTrackingOutbox)
+            .getSingle();
+        expect(
+          failed.nextAttemptAt,
+          1000 + 6 * 60 * 60 * 1000,
+          reason: '第 ${attempts + 1} 次失败也必须退避满 6 小时',
+        );
+      }
+
+      // 服务侧：被拒的令牌让这行失败后，重试定时器挂在 6 小时后而不是 5 秒后。
+      await db
+          .update(db.mediaTrackingOutbox)
+          .write(
+            const MediaTrackingOutboxCompanion(
+              attemptCount: Value<int>(11308),
+              nextAttemptAt: Value<int>(0),
+            ),
+          );
+      api.error = const BangumiApiException(statusCode: 401, message: 'nope');
+      await retryService.syncNow();
+      expect(scheduled, hasLength(1));
+      expect(
+        scheduled.single.delay,
+        greaterThan(const Duration(hours: 5)),
+        reason: '退避归零会让同步每 5 秒空转一轮',
+      );
+    });
+
     test('下一轮同步开始时取消旧定时器，零待办不再安排新的', () async {
       await enqueueOneBookUpdate();
       api.error = const BangumiApiException(statusCode: 500, message: 'boom');
@@ -1087,6 +1134,115 @@ void main() {
       completed: false,
     );
     expect(api.searches, isNotEmpty, reason: '对照：公开书照常自动映射搜索');
+  });
+
+  group('recordBookProgress 的返回值 = 这份进度是否落定（BUG-4807）', () {
+    Future<void> seedNovel() => db.insertEpubBook(
+      EpubBooksCompanion.insert(
+        bookKey: 'novel-key',
+        title: '药屋少女的呢喃',
+        epubPath: '/tmp/novel.epub',
+        extractDir: '/tmp/novel',
+        chapterCount: 12,
+        chaptersJson: '[]',
+        importedAt: 1,
+      ),
+    );
+    Future<bool> record({int chapters = 3}) => service.recordBookProgress(
+      bookKey: 'novel-key',
+      completedChapterCount: chapters,
+      completed: false,
+    );
+
+    test('站点搜索失败：正常返回但没落定；映射建好后同一份进度才落定', () async {
+      await seedNovel();
+      // 阅读器的去重只认这个返回值：搜索的网络错误被服务吞成正常返回，若把
+      // 「没抛错」当成已报，这本书要到完成章数变了才会再报。
+      api.error = Exception('offline');
+      expect(await record(), isFalse);
+      expect(api.searches, hasLength(1));
+      expect(await repository.pendingCount(), 0);
+
+      // 未命中窗内再来：不再搜索，仍然没落定。
+      expect(await record(), isFalse);
+      expect(api.searches, hasLength(1));
+
+      // 网络恢复，用户手动关联（或窗过后搜索命中）——同一份进度这次入队。
+      api.error = null;
+      await repository.saveMapping(
+        mediaType: TrackingMediaType.book,
+        mediaKey: 'novel-key',
+        mediaTitle: '药屋少女的呢喃',
+        kind: TrackingKind.novel,
+        subjectId: 225878,
+        subjectName: '薬屋のひとりごと',
+        progressMode: TrackingProgressMode.chapter,
+        progressOffset: 0,
+      );
+      expect(await record(), isTrue);
+      expect(await repository.pendingCount(), 1);
+
+      // 已在队列里的进度再报一次：没有新东西入队，仍算落定。
+      expect(await record(), isTrue);
+      // 入队会起一轮后台同步：等它跑完再让 tearDown 关库。
+      await service.syncNow();
+    });
+
+    test('搜索没有唯一高置信结果：没落定', () async {
+      await seedNovel();
+      api.searchResults = const <BangumiSubject>[];
+      expect(await record(), isFalse);
+      expect(api.searches, hasLength(1));
+    });
+
+    test('搜索命中并入队：第一次调用就落定', () async {
+      await seedNovel();
+      api.searchResults = const <BangumiSubject>[
+        BangumiSubject(
+          id: 225878,
+          type: 1,
+          name: '薬屋のひとりごと',
+          nameCn: '药屋少女的呢喃',
+          platform: '书籍',
+          episodeCount: 12,
+          volumeCount: 1,
+        ),
+      ];
+      expect(await record(), isTrue);
+      expect(await repository.pendingCount(), 1);
+      await service.syncNow();
+    });
+
+    test('追踪关着：不算落定', () async {
+      await seedNovel();
+      await repository.saveMapping(
+        mediaType: TrackingMediaType.book,
+        mediaKey: 'novel-key',
+        mediaTitle: '药屋少女的呢喃',
+        kind: TrackingKind.novel,
+        subjectId: 225878,
+        subjectName: '薬屋のひとりごと',
+        progressMode: TrackingProgressMode.chapter,
+        progressOffset: 0,
+      );
+      final MediaTrackingService off = MediaTrackingService(
+        repository: repository,
+        preferences: preferences,
+        userAgent: 'test-agent',
+        apiFactory: (_) => api,
+        trackingOn: () => false,
+      );
+      addTearDown(off.dispose);
+      expect(
+        await off.recordBookProgress(
+          bookKey: 'novel-key',
+          completedChapterCount: 3,
+          completed: false,
+        ),
+        isFalse,
+      );
+      expect(await repository.pendingCount(), 0);
+    });
   });
 
   test(

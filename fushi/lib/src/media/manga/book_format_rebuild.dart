@@ -31,6 +31,7 @@ library;
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 
@@ -39,6 +40,7 @@ import 'package:fushi/src/epub/book_file_location.dart';
 import 'package:fushi_engine/epub/epub_book.dart';
 import 'package:fushi_engine/epub/epub_importer.dart';
 import 'package:fushi_engine/epub/epub_parser.dart';
+import 'package:fushi_engine/epub/epub_storage.dart';
 import 'package:fushi/src/media/manga/book_format_convert.dart';
 import 'package:fushi/src/media/manga/pdf_text_layer_backfill.dart';
 import 'package:fushi_engine/media/manga/manga_archive_importer.dart';
@@ -255,8 +257,12 @@ abstract final class BookFormatRebuild {
     required BookFormat sourceFormat,
     void Function(int done, int total)? onProgress,
   }) async {
-    final Directory staging = await Directory.systemTemp.createTemp(
-      'fushi_book_convert_',
+    // 暂存是书目录的兄弟 `.tmp-*`（生产上就是书库根），不放系统临时目录也不放书目录里面：与书目录同卷，
+    // 逐页栅格化出来的 PNG 移进 `images/` 是 rename（数据根在别的盘时，系统临时目录
+    // 等于每页写两遍）；又不在书目录内，不会和 EPUB 解压树 / 已有 `images/` 撞名；
+    // 被杀留下的残留归导入残留清扫管。
+    final Directory staging = Directory(
+      await EpubStorage.createStagingDirectory(parentDir: p.dirname(bookDir)),
     );
     try {
       switch (sourceFormat) {
@@ -294,6 +300,8 @@ abstract final class BookFormatRebuild {
         destRels: destRels,
         bookDir: bookDir,
         onProgress: onProgress,
+        // 暂存目录是本函数自己建、finally 里删掉的：页图直接移进书目录。
+        pageSource: MangaPageSource.disposable,
       );
     } finally {
       if (staging.existsSync()) {
@@ -373,6 +381,8 @@ abstract final class BookFormatRebuild {
     final String chaptersJson;
     final String? coverPath;
     final String epubPath;
+    // 转回 EPUB 时目录从解压树重新算（转成漫画期间这一列可能已失真）；PDF 无目录列。
+    Value<String?> tocJson = const Value.absent();
     if (isPdf) {
       final PdfPageCounter counter = debugPdfPageCounter ?? _countPdfPages;
       chapterCount = await counter(sourcePath);
@@ -384,11 +394,13 @@ abstract final class BookFormatRebuild {
       );
       coverPath = cover.existsSync() ? PdfImporter.kCoverFileName : null;
     } else {
-      final ({int chapterCount, String chaptersJson, String? coverPath})
-      parsed = await EpubImporter.reparseExtractedBook(sourcePath);
+      final RebuiltEpubTree parsed = await EpubImporter.reparseExtractedBook(
+        sourcePath,
+      );
       chapterCount = parsed.chapterCount;
       chaptersJson = parsed.chaptersJson;
       coverPath = parsed.coverPath;
+      tocJson = Value(parsed.tocJson);
       // 转成漫画时 `epubPath` 被写成 `manga.json`，原始文件名无处可存也无处可用
       // （EPUB 行的 epubPath 从不解析成真实文件）。这里合成的是同步侧
       // (`sync_manager._exportContentIfMissing`) 打包上传时用的同一个名字，
@@ -408,6 +420,7 @@ abstract final class BookFormatRebuild {
         coverPath: coverPath,
         // 表约定：非漫画行恒 null。
         mangaReadingMode: null,
+        tocJson: tocJson,
       );
     });
   }

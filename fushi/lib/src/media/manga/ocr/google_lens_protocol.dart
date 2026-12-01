@@ -9,7 +9,10 @@ import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:characters/characters.dart';
+import 'package:fushi/src/media/manga/ocr/manga_ocr_text_join.dart';
+import 'package:fushi_compute/fushi_compute.dart' show FushiComputeImage;
 import 'package:fushi_engine/media/image_kernels.dart';
+import 'package:fushi_engine/ocr/ocr_types.dart' show OcrRgbaImage;
 import 'package:image/image.dart' as img;
 
 const int kGoogleLensMaximumImageDimension = 1500;
@@ -269,6 +272,37 @@ class GoogleLensProtocol {
     );
   }
 
+  /// [prepareImage] 的内存像素版：不解码，原生内核直接面积平均缩到长边
+  /// [maximumDimension] 并编 JPEG（视频暂停 OCR 的播放器截帧；同步、几十毫秒，调用方
+  /// 仍放后台 isolate）。
+  static GoogleLensPreparedImage prepareRgba(
+    OcrRgbaImage image, {
+    int maximumDimension = kGoogleLensMaximumImageDimension,
+  }) {
+    final int longest = math.max(image.width, image.height);
+    int width = image.width;
+    int height = image.height;
+    if (longest > maximumDimension) {
+      final double scale = maximumDimension / longest;
+      width = math.max(1, (image.width * scale).round());
+      height = math.max(1, (image.height * scale).round());
+    }
+    return GoogleLensPreparedImage(
+      data: FushiComputeImage.instance.rgbaFitJpeg(
+        image.rgba,
+        width: image.width,
+        height: image.height,
+        dstWidth: width,
+        dstHeight: height,
+        quality: 92,
+      ),
+      width: width,
+      height: height,
+      originalWidth: image.width,
+      originalHeight: image.height,
+    );
+  }
+
   static Uint8List makeRequest({
     required Uint8List imageData,
     required int width,
@@ -415,31 +449,27 @@ class GoogleLensProtocol {
         }
         return a.geometry.rect.left.compareTo(b.geometry.rect.left);
       });
-      // Keep wrapped words separate in scripts that use spaces, while
-      // preserving hyphenated compounds and unspaced scripts at line breaks.
+      // 反馈 vXYKPudf7U：各行首尾相接，拉丁文行界补一个词间空格（[mangaOcrNeedsWordGap]）
+      // ——段落只有一行 `sentence`，行界一丢下游就再也认不出「SO / LONG」是两个词。
+      // 日文行界无缝，与旧行为逐字相同。
       final StringBuffer sentenceBuffer = StringBuffer();
       final List<GoogleLensTextRegion> regions = <GoogleLensTextRegion>[];
       int utf16Base = 0;
       String previousLineText = '';
       Rect? paragraphRect;
       for (final _RecognizedLine line in lines) {
-        if (previousLineText.isNotEmpty &&
-            line.text.isNotEmpty &&
-            !previousLineText.endsWith('-') &&
-            !_isSpacelessScript(previousLineText.runes.last) &&
-            !_isSpacelessScript(line.text.runes.first)) {
+        if (mangaOcrNeedsWordGap(previousLineText, line.text)) {
           sentenceBuffer.write(' ');
           utf16Base += 1;
         }
         if (line.text.isNotEmpty) previousLineText = line.text;
         sentenceBuffer.write(line.text);
-        final int lineStart = utf16Base;
         paragraphRect = paragraphRect == null
             ? line.geometry.rect
             : paragraphRect.expandToInclude(line.geometry.rect);
         final List<GoogleLensTextRegion> lineRegions = _characterRegions(
           lineText: line.text,
-          utf16Base: lineStart,
+          utf16Base: utf16Base,
           geometry: line.geometry,
           words: line.words,
           isVertical: isVertical,

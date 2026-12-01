@@ -109,52 +109,124 @@ class ScreenOcrLayoutTest {
         assertEquals(0, l.blockOffset)
     }
 
+    // 决定 4BBSaB12zj：Android 截屏识字跟随引擎设置，本机模型 / Lens 的行从 Dart 回来。
     @Test
-    fun lensWireLinesKeepGlyphsAndBlockOffsets() {
-        val block = "Привет мир снова"
+    fun wireLinesUseDartSegmentsAsGlyphs() {
         val lines = ScreenOcrLayout.linesFromWire(
             listOf(
                 mapOf(
-                    "text" to "Привет мир",
-                    "left" to 10, "top" to 0, "right" to 110, "bottom" to 20,
+                    "text" to "吾輩は猫",
+                    "rect" to listOf(100, 200, 500, 250),
                     "vertical" to false,
-                    "blockText" to block, "blockOffset" to 0,
-                    // 第二个框越界（end > 行长），丢掉。
-                    "glyphs" to listOf(0, 1, 10, 0, 20, 20, 9, 40, 100, 0, 110, 20),
+                    "segments" to listOf(
+                        listOf(0, 2, 100, 200, 300, 250),
+                        listOf(2, 1, 300, 200, 400, 250),
+                        listOf(3, 1, 400, 200, 500, 250),
+                    ),
                 ),
-                mapOf(
-                    "text" to "снова",
-                    "left" to 10, "top" to 30, "right" to 60, "bottom" to 50,
-                    "vertical" to false,
-                    "blockText" to block, "blockOffset" to 11,
-                    "glyphs" to emptyList<Int>(),
-                ),
-                // 空框、缺字段的行跳过。
-                mapOf("text" to "x", "left" to 5, "top" to 5, "right" to 5, "bottom" to 9),
-                mapOf("text" to "y"),
             ),
         )
-        assertEquals(2, lines.size)
-        assertEquals(1, lines[0].glyphs.size)
-        assertEquals(0, ScreenOcrLayout.charIndexAt(lines[0], 15, 10))
-        assertEquals(block, lines[1].blockText)
-        assertEquals(11, lines[1].blockOffset)
-        // 没有逐字框：按行框均分出 5 个字。
-        assertEquals(5, lines[1].glyphs.size)
+        assertEquals(1, lines.size)
+        val l = lines[0]
+        assertEquals("吾輩は猫", l.text)
+        assertEquals(listOf(0, 2, 3), l.glyphs.map { it.start })
+        assertFalse(l.vertical)
+        // 点在「は」的框里 → 字下标 2。
+        assertEquals(2, ScreenOcrLayout.charIndexAt(l, 350, 225))
+        assertEquals("吾輩は猫", l.blockText)
+        assertEquals(0, l.blockOffset)
     }
 
     @Test
-    fun lensWireLineWithMismatchedBlockFallsBackToItself() {
+    fun wireLinesFallBackToProportionalGlyphsOnBadSegments() {
         val lines = ScreenOcrLayout.linesFromWire(
             listOf(
                 mapOf(
-                    "text" to "abc",
-                    "left" to 0, "top" to 0, "right" to 30, "bottom" to 10,
-                    "blockText" to "zzz abc", "blockOffset" to 1,
+                    "text" to "あいう",
+                    "rect" to listOf(0, 0, 30, 300),
+                    "vertical" to true,
+                    // 乱序：整行不用词框。
+                    "segments" to listOf(
+                        listOf(1, 1, 0, 100, 30, 200),
+                        listOf(0, 1, 0, 0, 30, 100),
+                    ),
+                ),
+                mapOf("text" to "  ", "rect" to listOf(0, 0, 10, 10)),
+                mapOf("text" to "x", "rect" to listOf(10, 10, 10, 20)),
+                mapOf("rect" to listOf(0, 0, 10, 10)),
+                "junk",
+            ),
+        )
+        assertEquals(1, lines.size)
+        val l = lines[0]
+        assertTrue(l.vertical)
+        assertEquals(listOf(0, 1, 2), l.glyphs.map { it.start })
+        assertEquals(1, ScreenOcrLayout.charIndexAt(l, 15, 150))
+    }
+
+    // BUG-5494：本机模型 / Lens 的行带上 Dart 算好的块，查词窗才能跨 OCR 折行。
+    @Test
+    fun wireLinesKeepDartBlock() {
+        val block = "まさか見破れ\nる…！？"
+        val lines = ScreenOcrLayout.linesFromWire(
+            listOf(
+                mapOf(
+                    "text" to "まさか見破れ",
+                    "rect" to listOf(40, 300, 800, 350),
+                    "blockText" to block,
+                    "blockOffset" to 0,
+                    "blockRect" to listOf(40, 300, 1000, 410),
+                ),
+                mapOf(
+                    "text" to "る…！？",
+                    "rect" to listOf(40, 360, 1000, 410),
+                    "blockText" to block,
+                    "blockOffset" to 7,
+                    "blockRect" to listOf(40, 300, 1000, 410),
                 ),
             ),
         )
-        assertEquals("abc", lines.single().blockText)
-        assertEquals(0, lines.single().blockOffset)
+        assertEquals(2, lines.size)
+        assertEquals(block, lines[0].blockText)
+        assertEquals(0, lines[0].blockOffset)
+        assertEquals(block, lines[1].blockText)
+        assertEquals(7, lines[1].blockOffset)
+        assertEquals(300, lines[1].blockTop)
+        assertEquals(410, lines[0].blockBottom)
+    }
+
+    @Test
+    fun wireLinesIgnoreInconsistentBlock() {
+        val lines = ScreenOcrLayout.linesFromWire(
+            listOf(
+                // 偏移处不是本行原文。
+                mapOf(
+                    "text" to "あいう",
+                    "rect" to listOf(0, 0, 30, 10),
+                    "blockText" to "xxあいう",
+                    "blockOffset" to 1,
+                    "blockRect" to listOf(0, 0, 30, 10),
+                ),
+                // 块框不含行框。
+                mapOf(
+                    "text" to "えお",
+                    "rect" to listOf(0, 20, 30, 30),
+                    "blockText" to "えお",
+                    "blockOffset" to 0,
+                    "blockRect" to listOf(0, 25, 30, 30),
+                ),
+            ),
+        )
+        assertEquals(2, lines.size)
+        assertEquals("あいう", lines[0].blockText)
+        assertEquals(0, lines[0].blockOffset)
+        assertEquals("えお", lines[1].blockText)
+        assertEquals(20, lines[1].blockTop)
+    }
+
+    @Test
+    fun wireLinesRejectNonList() {
+        assertTrue(ScreenOcrLayout.linesFromWire(null).isEmpty())
+        assertTrue(ScreenOcrLayout.linesFromWire(mapOf("lines" to 1)).isEmpty())
     }
 }

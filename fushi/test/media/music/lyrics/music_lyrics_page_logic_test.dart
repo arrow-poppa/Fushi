@@ -6,6 +6,8 @@ import 'package:fushi/src/media/music/lyrics/music_lyrics_clock.dart';
 import 'package:fushi/src/media/music/lyrics/music_lyrics_service.dart';
 import 'package:fushi/src/media/music/music_output_backend.dart';
 import 'package:fushi/src/pages/implementations/music/music_lyrics_page.dart';
+import 'package:fushi_dictionary/fushi_dictionary.dart' show FushiRubySpan;
+import 'package:fushi_music/fushi_music.dart' show LyricSyllable;
 
 /// 歌词页里不依赖 AppModel 的判据：查词暂停、查词起点、播放项 → 歌词曲目、插值时钟。
 void main() {
@@ -24,83 +26,72 @@ void main() {
     );
   });
 
-  KaraokeLookupHit hitAt(String lineText, int charIndexInLine) =>
-      KaraokeLookupHit(
-        lineIndex: 0,
-        syllableIndex: 0,
-        charIndexInLine: charIndexInLine,
-        lineText: lineText,
-        globalRect: Rect.zero,
-      );
-
-  test('查词起点：日文从命中字符到行尾', () {
-    expect(musicLyricsLookupSpan(hitAt('夜に駆ける', 2)), (
-      start: 2,
-      term: '駆ける',
-    ));
-  });
-
-  test('查词起点：越界或只点到空白 / 标点时没有查词串', () {
-    expect(musicLyricsLookupSpan(hitAt('ab', 99)), (start: -1, term: ''));
-    expect(musicLyricsLookupSpan(hitAt('ab', -1)), (start: -1, term: ''));
-    expect(musicLyricsLookupSpan(hitAt('ab！', 2)), (start: -1, term: ''));
-  });
-
-  test('查词起点：拉丁单词点中间任意字母都退到词首（不查成 bik）', () {
+  test('lookup start: every letter of a Latin word backs off to its start (bikbik, not bik)', () {
+    KaraokeLookupHit hitAt(String line, int index) => KaraokeLookupHit(
+      lineIndex: 0,
+      syllableIndex: 0,
+      charIndexInLine: index,
+      lineText: line,
+      globalRect: Rect.zero,
+    );
     for (int i = 0; i < 'bikbik'.length; i++) {
       expect(
-        musicLyricsLookupSpan(hitAt('bikbik dance', i)),
-        (start: 0, term: 'bikbik dance'),
+        musicLyricsLookupTerm(hitAt('bikbik dance', i)),
+        'bikbik dance',
         reason: 'tapped index $i',
       );
     }
-    expect(musicLyricsLookupSpan(hitAt('say bikbik', 7)), (
-      start: 4,
-      term: 'bikbik',
-    ));
-    // 点在词间空格上：跳过前导空白，从下一个词起查。
-    expect(musicLyricsLookupSpan(hitAt('say bikbik', 3)), (
-      start: 4,
-      term: 'bikbik',
-    ));
+    expect(musicLyricsLookupStart(hitAt('say bikbik', 7)), 4);
+    // Accented letters and NFD base letters stay inside the word.
+    expect(musicLyricsLookupStart(hitAt('o coração', 6)), 2);
+    expect(musicLyricsLookupStart(hitAt('cafe\u0301 noir', 3)), 0);
+    // UTF-16 offsets: a surrogate pair before the word does not shift the start.
+    expect(musicLyricsLookupStart(hitAt('😀 hello', 5)), 3);
   });
 
-  test('查词起点：重音字母与组合附加符都算拉丁单词', () {
-    expect(musicLyricsLookupSpan(hitAt('o coração', 6)), (
-      start: 2,
-      term: 'coração',
-    ));
-    // NFD：e + U+0301，点在附加符上仍属于这个词。
-    const String nfd = 'cafe\u0301 noir';
-    expect(musicLyricsLookupSpan(hitAt(nfd, 4)), (start: 0, term: nfd));
-  });
-
-  test('查词起点：UTF-16 下标按代理对映射到字位，起点回报 UTF-16 偏移', () {
-    // 😀 占两个 UTF-16 码元：点后面的拉丁词时起点仍是正确的码元偏移。
-    expect(musicLyricsLookupSpan(hitAt('😀 hello', 5)), (
-      start: 3,
-      term: 'hello',
-    ));
-  });
-
-  test('查词起点：连字符复合词词典里有整词时退到复合词开头', () {
-    int fullCompound(String text) =>
-        text.startsWith('gaming-mode') ? 'gaming-mode'.length : 0;
-    expect(
-      musicLyricsLookupSpan(
-        hitAt('gaming-mode on', 9),
-        matchedUnits: fullCompound,
-      ),
-      (start: 0, term: 'gaming-mode on'),
+  test('BUG-4495 英文歌词点词中字母：查词起点回退到词首', () {
+    KaraokeLookupHit hitAt(String line, int index) => KaraokeLookupHit(
+      lineIndex: 0,
+      syllableIndex: 0,
+      charIndexInLine: index,
+      lineText: line,
+      globalRect: Rect.zero,
     );
-    // 词典没收复合词：停在被点那个词的词首，不查成前一段。
-    expect(
-      musicLyricsLookupSpan(
-        hitAt('gaming-mode on', 9),
-        matchedUnits: (String _) => 0,
+    // 反馈原样：点 world 的 r 只查到 rld。
+    expect(musicLyricsLookupStart(hitAt('Hello world', 8)), 6);
+    expect(musicLyricsLookupTerm(hitAt('Hello world', 8)), 'world');
+    // 点词尾字母、词首字母都从同一个词首起。
+    expect(musicLyricsLookupTerm(hitAt('Hello world', 10)), 'world');
+    expect(musicLyricsLookupTerm(hitAt('Hello world', 0)), 'Hello world');
+    // 重音字母与数字算词内。
+    expect(musicLyricsLookupTerm(hitAt('mon café 2045', 7)), 'café 2045');
+    expect(musicLyricsLookupTerm(hitAt('mon café 2045', 11)), '2045');
+    // 日英混排：英文词首不越过日文；日文仍从被点字起。
+    expect(musicLyricsLookupTerm(hitAt('夜にdancing', 6)), 'dancing');
+    expect(musicLyricsLookupTerm(hitAt('夜に駆けるdance', 2)), '駆けるdance');
+    // 点在空格 / 标点上：起点不动。
+    expect(musicLyricsLookupStart(hitAt('Hello world', 5)), 5);
+  });
+
+  test('BUG-4495 源注音区间跟着回退后的起点算', () {
+    final List<FushiRubySpan> spans = musicLyricsRubySpans(
+      const <LyricSyllable>[
+        LyricSyllable(text: 'Hey ', startMs: 0, endMs: 1),
+        LyricSyllable(text: '星', startMs: 1, endMs: 2, ruby: 'ほし'),
+      ],
+      musicLyricsLookupStart(
+        const KaraokeLookupHit(
+          lineIndex: 0,
+          syllableIndex: 0,
+          charIndexInLine: 2,
+          lineText: 'Hey 星',
+          globalRect: Rect.zero,
+        ),
       ),
-      (start: 7, term: 'mode on'),
     );
+    expect(spans, hasLength(1));
+    expect(spans.single.start, 4);
+    expect(spans.single.end, 5);
   });
 
   test('CUE 虚拟曲目的起点带进歌词曲目（不认 sidecar / 内嵌）', () {
@@ -152,5 +143,72 @@ void main() {
       ),
       const Duration(seconds: 60),
     );
+  });
+
+  group('手柄查词模式（gamepad-unify）', () {
+    KaraokeLookupHit hitAt(String line, int index) => KaraokeLookupHit(
+      lineIndex: 0,
+      syllableIndex: 0,
+      charIndexInLine: index,
+      lineText: line,
+      globalRect: Rect.zero,
+    );
+
+    test('右端上限按字素截查询串，null 不截、至少 1 个', () {
+      final KaraokeLookupHit hit = hitAt('夜に駆ける', 2);
+      expect(musicLyricsLookupTerm(hit), '駆ける');
+      expect(musicLyricsLookupTerm(hit, maxGraphemes: 2), '駆け');
+      expect(musicLyricsLookupTerm(hit, maxGraphemes: 99), '駆ける');
+      expect(musicLyricsLookupTerm(hit, maxGraphemes: 0), '駆');
+      // 组合字素（emoji ZWJ 序列）算一个字素，不截断在中间。
+      expect(
+        musicLyricsLookupTerm(hitAt('a👨‍👩‍👧b', 1), maxGraphemes: 1),
+        '👨‍👩‍👧',
+      );
+      // 拉丁词中段：先回退到词首再截。
+      expect(
+        musicLyricsLookupTerm(hitAt('Hello world', 8), maxGraphemes: 3),
+        'wor',
+      );
+    });
+
+    test('副屏查询：不截原样整行 + 命中字；截了是行首到截断处 + 查词起点', () {
+      expect(musicLyricsCompanionQuery(hitAt('Hello world', 8)), (
+        text: 'Hello world',
+        charIndex: 8,
+      ));
+      expect(
+        musicLyricsCompanionQuery(hitAt('Hello world', 8), maxGraphemes: 1),
+        (text: 'Hello w', charIndex: 6),
+      );
+      expect(musicLyricsCompanionQuery(hitAt('夜に駆ける', 2), maxGraphemes: 2), (
+        text: '夜に駆け',
+        charIndex: 2,
+      ));
+    });
+
+    test('选区右端上界：光标的查词起点到行尾的字素数', () {
+      expect(musicLyricsGraphemesFromCursor('夜に駆ける', 2), 3);
+      expect(musicLyricsGraphemesFromCursor('夜に駆ける', 0), 5);
+      // 拉丁词中段从词首算，与真正查的串同起点。
+      expect(musicLyricsGraphemesFromCursor('Hello world', 8), 5);
+      expect(musicLyricsGraphemesFromCursor('a👨‍👩‍👧b', 1), 2);
+      expect(musicLyricsGraphemesFromCursor('', 0), 0);
+    });
+
+    test('查询串被截短：越过截断处的注音丢掉', () {
+      const List<LyricSyllable> syllables = <LyricSyllable>[
+        LyricSyllable(text: '星', startMs: 0, endMs: 1, ruby: 'ほし'),
+        LyricSyllable(text: '空', startMs: 1, endMs: 2, ruby: 'そら'),
+      ];
+      expect(musicLyricsRubySpans(syllables, 0), hasLength(2));
+      final List<FushiRubySpan> capped = musicLyricsRubySpans(
+        syllables,
+        0,
+        termLength: 1,
+      );
+      expect(capped, hasLength(1));
+      expect(capped.single.reading, 'ほし');
+    });
   });
 }

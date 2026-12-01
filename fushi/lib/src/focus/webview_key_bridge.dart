@@ -12,6 +12,8 @@
 /// `onKeyEvent` 天然互斥、不会双触发。
 library;
 
+import 'package:fushi/src/shortcuts/mouse_binding_dispatch.dart'
+    show kMouseHoldRepeatDelay, kMouseHoldRepeatInterval;
 import 'package:fushi/src/utils/misc/platform_utils.dart';
 
 /// 一次鼠标按下**先到谁手里**：宿主 Flutter，还是原生 WebView。
@@ -79,9 +81,13 @@ bool get hostOwnsWebViewHoverLookup => isMacOSPlatform;
 /// 且极难定位。裹进 IIFE 后每份桥各自闭包持有自己的键表，多份共存互不相干。
 /// 前导 `;` 是拼接安全惯例：本脚本被插进一大段 setup 脚本中间，前一条语句若少了
 /// 分号，裸 `(function…` 会被解析成对它的调用。
-/// [forwardRepeats] 为 false 时丢弃长按产生的 `KeyRepeatEvent`（`e.repeat`）。
-/// 漫画页要的是「按住方向键不堆翻页风暴」，阅读器则保留连发，故做成参数而不是
-/// 二选一写死。
+/// [forwardRepeats] 为 false 时丢弃长按产生的 `KeyRepeatEvent`（`e.repeat`）：一次性
+/// 动作（关词典、书签）按住不该反复触发。
+///
+/// [reportRepeats] 为 true 时（要求 [forwardRepeats] 也为 true）回传第二个参数
+/// `e.repeat`（布尔），让 Dart 侧把长按的自动重复与新的一次按下分开处理——漫画翻页
+/// 桥靠它对长按连发做「等上一页动画落定」节流，而新按下照常排队（反馈 uz_2m0E_Eu ②）。
+/// 默认 false：生成的 `callHandler` 只带 token，与既有宿主逐字一致。
 ///
 /// [stopPropagation] 为 true 时额外 `stopImmediatePropagation()`，用于宿主文档里
 /// 还有别的 keydown 监听、且这些键必须**独占**给 Dart 的场合。
@@ -100,6 +106,12 @@ bool get hostOwnsWebViewHoverLookup => isMacOSPlatform;
 /// stopPropagation 时，挂在 document 上的桥会被它截走。配合「桥在页面脚本之前注册」才
 /// 完整（复习卡面把桥写进外壳 `<head>`）。
 ///
+/// [yieldActivationToKeyboardFocus] 为 true 时，Enter / 空格按在**键盘焦点**（`:focus-visible`）
+/// 所在的页内控件（`button` / `summary` / `a[href]` / `[role=button]`）上放行，由控件自己
+/// 激活：复习卡面里的「展开全文」、词典折叠头等用 Tab / 手柄移过去后要能按 Enter 触发，
+/// 不能被翻面 / 评分键截走。只认 `:focus-visible`——鼠标点过控件留下的焦点不算，点过
+/// 之后照样按空格 / Enter 翻面、评分。
+///
 /// [installMouseListeners] 为 true 时额外装 `mousedown`/`auxclick`/`contextmenu`
 /// 监听。默认 false：只用键盘的宿主生成的脚本里完全不含鼠标块（零行为变化）。
 /// 注意它与 [mouseButtons] 是否为空**无关**——弹窗要在「用户当前没绑鼠标键、之后
@@ -116,10 +128,13 @@ String webViewKeyBridgeScript({
   List<String> keys = const <String>[],
   List<int> mouseButtons = const <int>[],
   bool installMouseListeners = false,
+  bool repeatMouseHold = false,
   bool deferToPopupModal = false,
   bool forwardRepeats = true,
+  bool reportRepeats = false,
   bool stopPropagation = false,
   bool listenOnWindow = false,
+  bool yieldActivationToKeyboardFocus = false,
 }) {
   // 空键表 + 不装鼠标监听**是合法的**：脚本每次注入都覆盖 window 上的 token 表，
   // 宿主靠「注入空 spec」来清掉热槽 WebView 上残留的旧表（弹窗跨查词长期存活）。
@@ -130,6 +145,10 @@ String webViewKeyBridgeScript({
     keys.isNotEmpty || installMouseListeners || mouseButtons.isEmpty,
     'a bridge with mouse tokens but no mouse listeners can never fire them',
   );
+  assert(
+    forwardRepeats || !reportRepeats,
+    'reportRepeats needs forwardRepeats: dropped repeats can never be reported',
+  );
   final String keyList = keys.map(_jsStringLiteral).join(', ');
   final String buttonList = mouseButtons.join(', ');
   final String installFlag = _jsStringLiteral(
@@ -139,6 +158,7 @@ String webViewKeyBridgeScript({
   final String buttonsVar = _jsStringLiteral(
     '__fushiKeyBridgeButtons_$handlerName',
   );
+  final String repeatArg = reportRepeats ? ', !!e.repeat' : '';
   final String repeatGuard = forwardRepeats
       ? ''
       : '\n    if (e.repeat) return;';
@@ -153,14 +173,44 @@ String webViewKeyBridgeScript({
   final String propagationGuard = stopPropagation
       ? '\n    e.stopImmediatePropagation();'
       : '';
-  final String mouseListeners = installMouseListeners
+  final String activationGuard = yieldActivationToKeyboardFocus
       ? '''
+    if (t && (e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'Space') &&
+        _fushiKeyboardFocusedControl(t)) return;'''
+      : '';
+  final String activationHelper = yieldActivationToKeyboardFocus
+      ? '''
+  function _fushiKeyboardFocusedControl(t) {
+    try {
+      return !!(t.matches && t.matches('button, summary, a[href], [role="button"]') &&
+        t.matches(':focus-visible'));
+    } catch (err) { return false; }
+  }'''
+      : '';
+  assert(
+    installMouseListeners || !repeatMouseHold,
+    'repeatMouseHold needs installMouseListeners',
+  );
+  // 按住连发：首次按下照常回传，之后按键盘自动重复的节奏带 `true` 再回传同一个
+  // token，handler 回 false（这个动作不连发）或松开即停。
+  final String mouseHoldStart = repeatMouseHold
+      ? '''
+      var _b = e.button;
+      window.__fushiMouseHold.start(_b, function() {
+        return window.flutter_inappwebview.callHandler('$handlerName', 'Mouse' + _b, true);
+      });'''
+      : '';
+  final String mouseHoldInstall = repeatMouseHold
+      ? webViewMouseHoldRepeatScript
+      : '';
+  final String mouseListeners = installMouseListeners
+      ? '''$mouseHoldInstall
   document.addEventListener('mousedown', function(e) {
     if (!e || e.button === 0) return;$popupModalGuard
     if ((window[$buttonsVar] || []).indexOf(e.button) === -1) return;
     e.preventDefault();$propagationGuard
     if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
-      window.flutter_inappwebview.callHandler('$handlerName', 'Mouse' + e.button);
+      window.flutter_inappwebview.callHandler('$handlerName', 'Mouse' + e.button);$mouseHoldStart
     }
   }, {capture: true});
   document.addEventListener('auxclick', function(e) {
@@ -191,7 +241,7 @@ String webViewKeyBridgeScript({
     if (e.key) out.push(mods + e.key);
     if (e.code && e.code !== e.key) out.push(mods + e.code);
     return out;
-  }
+  }$activationHelper
   $keyTarget.addEventListener('keydown', function(e) {
     if (!e) return;
     if (e.isComposing) return;$repeatGuard$popupModalGuard
@@ -199,7 +249,7 @@ String webViewKeyBridgeScript({
     if (t) {
       var tag = t.tagName ? t.tagName.toUpperCase() : '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || t.isContentEditable) return;
-    }
+    }$activationGuard
     var _keys = window[$keysVar] || [];
     var _cand = _fushiBridgeTokens(e);
     var _hit = null;
@@ -209,11 +259,58 @@ String webViewKeyBridgeScript({
     if (_hit === null) return;
     e.preventDefault();$propagationGuard
     if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
-      window.flutter_inappwebview.callHandler('$handlerName', _hit);
+      window.flutter_inappwebview.callHandler('$handlerName', _hit$repeatArg);
     }
   }, {capture: true});
 $mouseListeners  })();''';
 }
+
+/// 页内**鼠标按住连发**的公共 JS（装一次，`window.__fushiMouseHold`）。
+///
+/// 指针归 WebView 的平台（[hostOwnsWebViewPointerInput] 为 false）上，宿主
+/// `dispatchClaimedMouseAction` 的按住连发收不到这片区域的指针，只能在页内补同一份
+/// 语义：`start(button, send)` 在 [kMouseHoldRepeatDelay] 后按
+/// [kMouseHoldRepeatInterval] 反复调 `send()`。每一次都等上一次 `callHandler` 的
+/// 回包才排下一次（Dart 慢时自动降速、不积压），回包是 `false`（这个动作不连发 /
+/// 页面不再接）就停；这颗键 `mouseup`、窗口失焦、页面隐藏也停。
+///
+/// 阅读器正文、歌词模式、漫画鼠标桥三处共用：同一时刻文档里只有一颗键在连发。
+final String webViewMouseHoldRepeatScript =
+    '''
+  if (!window.__fushiMouseHold) {
+    window.__fushiMouseHold = (function() {
+      var timer = null, button = -1, gen = 0;
+      function stop() {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        button = -1;
+        gen++;
+      }
+      function start(b, send) {
+        stop();
+        button = b;
+        var my = gen;
+        function tick() {
+          timer = null;
+          Promise.resolve(send()).then(function(ok) {
+            if (my !== gen) return;
+            if (ok === false) { stop(); return; }
+            timer = setTimeout(tick, ${kMouseHoldRepeatInterval.inMilliseconds});
+          }, function() { if (my === gen) stop(); });
+        }
+        timer = setTimeout(tick, ${kMouseHoldRepeatDelay.inMilliseconds});
+      }
+      document.addEventListener('mouseup', function(e) {
+        if (e && e.button === button) stop();
+      }, {capture: true});
+      window.addEventListener('blur', stop);
+      document.addEventListener('visibilitychange', function() {
+        if (document.hidden) stop();
+      });
+      return {start: start, stop: stop};
+    })();
+  }
+''';
 
 /// 把 Dart 字符串转成安全的 JS 单引号字面量（键名可能含引号 / 反斜杠）。
 String _jsStringLiteral(String value) {

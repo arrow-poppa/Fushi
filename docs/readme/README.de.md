@@ -6,7 +6,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Windows%20%7C%20macOS%20%7C%20iOS%20%7C%20Linux-lightgrey)
 ![License](https://img.shields.io/badge/license-GPLv3-blue)
-![Flutter](https://img.shields.io/badge/Flutter-3.47.6-02569B?logo=flutter&logoColor=white)
+![Flutter](https://img.shields.io/badge/Flutter-3.50.0-02569B?logo=flutter&logoColor=white)
 
 [简体中文](../../README.zh-CN.md) | [English](../../README.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Español](README.es.md) | [Français](README.fr.md) | **Deutsch** | [Português](README.pt-BR.md) | [Русский](README.ru.md) | [Tiếng Việt](README.vi.md) | [ภาษาไทย](README.th.md) | [Bahasa Indonesia](README.id.md) | [Italiano](README.it.md) | [Nederlands](README.nl.md) | [Türkçe](README.tr.md) | [العربية](README.ar.md)
 
@@ -24,12 +24,12 @@
 
 | Plattform | Status | Hinweise |
 |---|---|---|
-| Android | ✅ | Android 7.0 (API 24) oder neuer |
+| Android | ✅ | Android 8.0 (API 26) oder neuer |
 | Windows | ✅ | Das Hooking von Galgame-Text und -Sprache gibt es nur unter Windows |
 | macOS | ✅ | Nur Apple Silicon; Intel-Macs werden nicht unterstützt |
 | iOS | ✅ ([TestFlight](https://testflight.apple.com/join/j88d69jx)) | Keine Entdeckung, Online-Quellen oder Download-Center (App-Store-Richtlinien) |
-| Linux | 🔧 Aus dem Quellcode bauen | Noch kein vorkompiliertes Release; der EPUB-Reader benötigt WPE WebKit |
-| Fushi Server | 🧪 Beta ([fushi-server](https://github.com/hajisensai/fushi-server/releases)) | Headless-Host für Linux / Windows / macOS mit Web-Oberfläche — siehe [packages/fushi_server](../../packages/fushi_server/README.md) |
+| Linux | ✅ Flatpak (x86_64) | Signiertes Flatpak-Repo mit automatischem Update in der App, dazu ein portables `.tar.gz`; nicht auf Flathub |
+| Fushi Server | 🧪 Beta ([fushi-server](https://github.com/hajisensai/fushi-server/releases)) | Headless-Host für Linux x64 / Windows x64 + Docker (ghcr.io) mit Web-Oberfläche — siehe [packages/fushi_server](../../packages/fushi_server/README.md) |
 
 **Designsystem** — auf allen Plattformen ist **Material 3 Expressive** voreingestellt; ein **Cupertino**-Designsystem (Apple-Stil) lässt sich unter *Einstellungen › Erscheinungsbild › Designsystem* auswählen; mit Cupertino nutzt der Fensterhintergrund Mica unter Windows 11 und Vibrancy unter macOS (sofern nicht die Systemeinstellung „Transparenz reduzieren“ oder „Hoher Kontrast“ aktiv ist).
 
@@ -41,9 +41,9 @@ English · 简体中文 · 繁體中文 · 日本語 · 한국어 · Español ·
 
 ## Installation
 
-Lade die neueste Version von der [Fushi-Website](https://fushi.moe/) herunter — verfügbar sind das Android-APK, das Windows-Installationsprogramm und macOS-Builds (nur Apple Silicon; Intel-Macs werden nicht unterstützt); iOS wird über [TestFlight](https://testflight.apple.com/join/j88d69jx) installiert. Für Linux gibt es noch kein vorkompiliertes App-Release; baue es aus dem Quellcode. Der Headless-Server Fushi Server wird separat auf [hajisensai/fushi-server](https://github.com/hajisensai/fushi-server/releases) veröffentlicht.
+Lade die neueste Version von der [Fushi-Website](https://fushi.moe/) herunter — verfügbar sind das Android-APK, das Windows-Installationsprogramm und macOS-Builds (nur Apple Silicon; Intel-Macs werden nicht unterstützt); iOS wird über [TestFlight](https://testflight.apple.com/join/j88d69jx) installiert. Unter Linux installierst du das Flatpak (x86_64) mit `flatpak install --user https://hajisensai.github.io/Fushi/app.fushi.reader.flatpakref` — es aktualisiert sich in der App und per `flatpak update` selbst; für Distributionen ohne Flatpak liegt jedem Release ein portables `.tar.gz` bei (ohne In-App-Installer). Es ist nicht auf Flathub. Der Headless-Server Fushi Server wird separat auf [hajisensai/fushi-server](https://github.com/hajisensai/fushi-server/releases) veröffentlicht.
 
-> Erfordert Android 7.0 (API 24) oder höher.
+> Erfordert Android 8.0 (API 26) oder höher.
 
 ## Build
 
@@ -67,14 +67,14 @@ flutter build ipa --release
 dart build cli
 ```
 
-`tool/bootstrap.sh` / `tool/bootstrap.ps1` fassen `flutter pub get` und `ci/apply-patches.sh` zu einem einzigen Befehl zusammen. Dieses Projekt ist auf Flutter 3.47.6 festgelegt (Dart SDK `>=3.8.0 <4.0.0`); frühere Flutter-Versionen können es nicht bauen, da Material und Cupertino als die Pakete `material_ui` / `cupertino_ui` eingebunden werden. Einige Upstream-Abhängigkeiten sind unter `third_party/` mitgeliefert oder werden von `ci/apply-patches.sh` gepatcht — Details, einschließlich der Build-Abhängigkeiten für den Linux-Desktop, siehe [docs/agent/build.md](../agent/build.md).
+`tool/bootstrap.sh` / `tool/bootstrap.ps1` fassen `flutter pub get` und `ci/apply-patches.sh` zu einem einzigen Befehl zusammen. Dieses Projekt ist auf Flutter 3.50.0 festgelegt (Dart SDK `>=3.8.0 <4.0.0`); frühere Flutter-Versionen können es nicht bauen, da Material und Cupertino als die Pakete `material_ui` / `cupertino_ui` eingebunden werden. Einige Upstream-Abhängigkeiten sind unter `third_party/` mitgeliefert oder werden von `ci/apply-patches.sh` gepatcht — Details, einschließlich der Build-Abhängigkeiten für den Linux-Desktop, siehe [docs/agent/build.md](../agent/build.md).
 
 <details>
 <summary><b>Technologie-Stack</b></summary>
 
 | Schicht | Technologie |
 |---|---|
-| Framework | Flutter 3.47.6 (Dart SDK `>=3.8.0 <4.0.0`), Riverpod |
+| Framework | Flutter 3.50.0 (Dart SDK `>=3.8.0 <4.0.0`), Riverpod |
 | Plattformen | Android / Windows / macOS / iOS / Linux sowie ein Headless-Server |
 | UI | `material_ui` (Material 3 Expressive) / `cupertino_ui` (Cupertino) |
 | Reader | WebView-Paginierungs-Engine (abgeleitet von der Hoshi-Reader-Familie) |

@@ -13,6 +13,9 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart' show AxisDirection;
 import 'package:flutter/services.dart';
+import 'package:fushi/src/floating_ball/screen_ocr_text_block.dart'
+    show screenOcrTextBlockOf;
+import 'package:fushi/src/ocr/system_ocr_channel.dart';
 import 'package:fushi/src/utils/misc/error_log_service.dart';
 
 /// 测试缝，与 `debugDesktopSystemBallPlatformOverride` 同形：「原生会不会上报传感器
@@ -224,6 +227,13 @@ class FloatingBallChannel {
   /// 关冻结层、恢复球（Dart 主动关，原生不回调 `screenOcrDismissed`）。
   static Future<void> stopScreenOcr() => _invoke<void>('stopScreenOcr');
 
+  /// 此刻用户正在用的前台窗口 / app（Windows HWND、macOS pid）；前台就是 Fushi 自己
+  /// 或平台没有这条方法时为 null。截屏识字开始时记下，框选截图临时拉起主窗后经
+  /// `GlobalLookupChannel.restoreAfterCapture` 的 `returnForeground` 把前台还给它
+  /// （反馈 6RETmKY1TH）。
+  static Future<int?> foregroundAppToken() =>
+      _invoke<int>('foregroundAppToken');
+
   // ── iOS ─────────────────────────────────────────────────────────────
 
   /// 截 app 自己的窗口，返回物理像素 PNG；失败返回 null。iOS 用于截屏 OCR；
@@ -272,6 +282,15 @@ class FloatingBallChannel {
   ///    原生 Toast 的一句话（成功 / 失败）；
   ///  - `openSystemOcrSetup`（Android 截屏 OCR 报模型未就绪，Fushi 已被拉到前台）→
   ///    [onOpenSystemOcrSetup]；
+  ///  - `screenOcrEngine`（Android 截屏 OCR 截到帧，问这次用哪个引擎）→
+  ///    [onScreenOcrEngine]，回 `{engine}` 或 `{message, openApp}`（见
+  ///    `ScreenOcrService.recognize`）；
+  ///  - `recognizeScreenOcrFrame {png, engine, fallback, flow}`（Android 截屏 OCR 把
+  ///    定格帧交给 Dart 侧的本机模型 / Lens 识别）→ [onRecognizeScreenOcrFrame]，回
+  ///    `{lines}`（[screenOcrLinesToNative]）/ `{message}` / `{unavailable: true}` /
+  ///    `{cancelled: true}`；
+  ///  - `cancelScreenOcrRecognition {flow}`（用户在识别中的通知上取消了那次流程，
+  ///    BUG-4790）→ [onCancelScreenOcrRecognition]；
   ///  - `systemBallClosedByUser`（系统球 / 常驻通知上点了关闭）→
   ///    [onSystemBallClosedByUser]；
   ///  - `systemBallAction {id, anchor}`（桌面系统球上点了某个动作；anchor 是球在
@@ -285,12 +304,6 @@ class FloatingBallChannel {
   ///  - `sensorHousingEdgeChanged 'left'|'top'|'right'|'bottom'|null`（iOS 界面方向
   ///    变了，含横屏左 ↔ 右翻转——那种翻转窗口尺寸与对称安全区都不变，宿主的
   ///    didChangeMetrics 不一定触发，只能靠原生推）→ [onSensorHousingEdgeChanged]。
-  ///  - `screenOcrUsesDartEngine`（Android 截屏 OCR 截到帧、识别前问一句）→
-  ///    [onScreenOcrUsesDartEngine]，回 bool：true（设置选了 Google Lens 或本地
-  ///    PaddleOCR）时原生把截图送 `recognizeScreenOcrInDart`；
-  ///  - `recognizeScreenOcrInDart {image}`（JPEG 字节）→ [onRecognizeScreenOcrInDart]，
-  ///    回 `{lines: [...]}`（形状见 `ScreenOcrLine.toWire`）或 null；null = Dart 侧引擎
-  ///    没认出来 / 出错 / 模型没下，原生退回 ML Kit。
   ///
   /// 必须先装 handler、再取冷启动时排队的那个词：iOS 原生侧把这次 take 当作
   /// 「Dart 已就绪」的信号，之后才会直接推送。Android 同理：主引擎不在时原生只
@@ -306,15 +319,21 @@ class FloatingBallChannel {
     Future<List<Map<String, Object?>>?> Function()? onProfileMenu,
     Future<String> Function(int id)? onSwitchProfileTo,
     void Function()? onOpenSystemOcrSetup,
+    Future<Map<String, Object?>?> Function()? onScreenOcrEngine,
+    Future<Map<String, Object?>?> Function(
+      Uint8List png,
+      String engine, {
+      required bool fallback,
+      required int flow,
+    })?
+    onRecognizeScreenOcrFrame,
+    void Function(int flow)? onCancelScreenOcrRecognition,
     void Function()? onSystemBallClosedByUser,
     void Function(String id, Rect? anchor)? onSystemBallAction,
     void Function(String dock, double fraction)? onSystemBallPositionChanged,
     void Function(Offset point)? onScreenOcrTap,
     void Function()? onScreenOcrDismissed,
     void Function(AxisDirection? edge)? onSensorHousingEdgeChanged,
-    Future<bool> Function()? onScreenOcrUsesDartEngine,
-    Future<Map<String, Object?>?> Function(Uint8List image)?
-    onRecognizeScreenOcrInDart,
   }) async {
     if (_handlerInstalled) return;
     _handlerInstalled = true;
@@ -344,6 +363,26 @@ class FloatingBallChannel {
           if (id is int) return await onSwitchProfileTo?.call(id);
         case 'openSystemOcrSetup':
           onOpenSystemOcrSetup?.call();
+        case 'screenOcrEngine':
+          return await onScreenOcrEngine?.call();
+        case 'recognizeScreenOcrFrame':
+          final Object? args = call.arguments;
+          if (args is! Map) break;
+          final Object? png = args['png'];
+          final Object? engine = args['engine'];
+          if (png is Uint8List && engine is String) {
+            final Object? flow = args['flow'];
+            return await onRecognizeScreenOcrFrame?.call(
+              png,
+              engine,
+              fallback: args['fallback'] == true,
+              flow: flow is int ? flow : 0,
+            );
+          }
+        case 'cancelScreenOcrRecognition':
+          final Object? args = call.arguments;
+          final Object? flow = args is Map ? args['flow'] : null;
+          if (flow is int) onCancelScreenOcrRecognition?.call(flow);
         case 'systemBallClosedByUser':
           onSystemBallClosedByUser?.call();
         case 'systemBallAction':
@@ -373,13 +412,6 @@ class FloatingBallChannel {
           onSensorHousingEdgeChanged?.call(
             sensorHousingEdgeFromWire(call.arguments),
           );
-        case 'screenOcrUsesDartEngine':
-          return await onScreenOcrUsesDartEngine?.call() ?? false;
-        case 'recognizeScreenOcrInDart':
-          final Object? args = call.arguments;
-          final Object? image = args is Map ? args['image'] : null;
-          if (image is! Uint8List) return null;
-          return await onRecognizeScreenOcrInDart?.call(image);
       }
       return null;
     });
@@ -417,6 +449,61 @@ class FloatingBallChannel {
   }
 }
 
+/// Android 截屏 OCR：Dart 侧识别出的行 → 原生选取层要的形状（决定 4BBSaB12zj）。
+///
+/// 每行 `{text, rect: [l, t, r, b], vertical, segments: [[start, length, l, t, r, b]…],
+/// blockText, blockOffset, blockRect: [l, t, r, b]}`，坐标是定格帧的像素（与屏幕物理
+/// 像素 1:1，见 `ScreenOcrService`），取整交出去；`segments` 是行内逐字 / 逐词框
+/// （[SystemOcrTextLine.segments]），原生据此建字框，空表时原生按行框等分。无面积的行
+/// 与词框丢掉。
+///
+/// `blockText` / `blockOffset` / `blockRect`：这行所在文本块（[screenOcrTextBlockOf]，
+/// 与桌面冻结层、iOS 选取页同一条聚合规则）的全文、本行在其中的偏移、块包围盒
+/// （BUG-5494）。本机模型 / Google Lens 只给行框，不带块时查词窗没有续文，词在 OCR
+/// 折行处被截断；块只在留下的行里聚合。
+List<Map<String, Object?>> screenOcrLinesToNative(
+  List<SystemOcrTextLine> lines,
+) {
+  List<int> box(Rect r) => <int>[
+    r.left.round(),
+    r.top.round(),
+    r.right.round(),
+    r.bottom.round(),
+  ];
+  final List<SystemOcrTextLine> kept = <SystemOcrTextLine>[
+    for (final SystemOcrTextLine line in lines)
+      if (line.text.isNotEmpty &&
+          line.rect.right.round() > line.rect.left.round() &&
+          line.rect.bottom.round() > line.rect.top.round())
+        line,
+  ];
+  final List<Map<String, Object?>> out = <Map<String, Object?>>[];
+  for (int i = 0; i < kept.length; i++) {
+    final SystemOcrTextLine line = kept[i];
+    final ({String text, int offset, Rect rect}) block = screenOcrTextBlockOf(
+      lines: kept,
+      hitIndex: i,
+    );
+    out.add(<String, Object?>{
+      'text': line.text,
+      'rect': box(line.rect),
+      'vertical': line.isVertical,
+      'segments': <List<int>>[
+        for (final SystemOcrTextSegment s in line.segments)
+          if (s.length > 0 &&
+              s.end <= line.text.length &&
+              s.rect.width >= 1 &&
+              s.rect.height >= 1)
+            <int>[s.start, s.length, ...box(s.rect)],
+      ],
+      'blockText': block.text,
+      'blockOffset': block.offset,
+      'blockRect': box(block.rect),
+    });
+  }
+  return out;
+}
+
 /// [FloatingBallChannel.startScreenOcrCapture] 的结果：成功带截图 PNG 与那块显示器
 /// 的屏幕矩形（物理像素、左上原点），失败带 [error]。
 class DesktopScreenOcrCapture {
@@ -424,11 +511,17 @@ class DesktopScreenOcrCapture {
     required Uint8List this.png,
     required Rect this.screen,
     this.diagnostic,
+    this.dpi,
+    this.hdrMonitor,
+    this.capturePath,
   }) : error = null;
 
   const DesktopScreenOcrCapture.failure(String this.error, {this.diagnostic})
     : png = null,
-      screen = null;
+      screen = null,
+      dpi = null,
+      hdrMonitor = null,
+      capturePath = null;
 
   /// 原生回话 → 结果；形状不对一律当截屏失败。
   factory DesktopScreenOcrCapture.fromWire(Map<Object?, Object?>? raw) {
@@ -452,10 +545,18 @@ class DesktopScreenOcrCapture {
         diagnostic: diagnostic,
       );
     }
+    final Object? dpi = raw['dpi'];
+    final Object? hdrMonitor = raw['hdrMonitor'];
+    final Object? capturePath = raw['capturePath'];
     return DesktopScreenOcrCapture.success(
       png: png,
       screen: screen,
       diagnostic: diagnostic,
+      dpi: dpi is num && dpi > 0 ? dpi.toInt() : null,
+      hdrMonitor: hdrMonitor is bool ? hdrMonitor : null,
+      capturePath: capturePath is String && capturePath.isNotEmpty
+          ? capturePath
+          : null,
     );
   }
 
@@ -475,4 +576,10 @@ class DesktopScreenOcrCapture {
   /// 原生取帧路径的诊断（Windows：HDR 显示器走了 DXGI scRGB 取帧，或为什么回落
   /// GDI）；普通 SDR 截屏为 null。只进诊断日志，不影响流程。
   final String? diagnostic;
+
+  /// 取证字段（BUG-4367，Windows 报，其它平台为 null）：被截显示器的 DPI（96 =
+  /// 100%）、是否开着 HDR、这帧走的取帧路径（`gdi` / `dxgi`）。只进诊断日志。
+  final int? dpi;
+  final bool? hdrMonitor;
+  final String? capturePath;
 }

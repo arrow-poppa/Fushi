@@ -2,7 +2,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/utils/components/fushi_floating_toolbar.dart'
     show kFushiFloatingTopBarOverflowHysteresis;
+import 'package:fushi/src/utils/components/fushi_header_more_button.dart';
 import 'package:fushi/src/utils/components/fushi_icon_button.dart';
+import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -92,6 +94,28 @@ void main() {
         const SizedBox(width: 48),
       ];
       expect(fushiHeaderCollapseOrder(actions), <int>[4, 3, 0, 1]);
+    });
+
+    test('禁用的动作（回调随禁用置空）照样参与收纳：收纳顺序不随启用 / 禁用变', () {
+      List<Widget> actions({required bool undoEnabled}) => <Widget>[
+        FushiIconButton(
+          icon: Icons.undo,
+          tooltip: 'undo',
+          enabled: undoEnabled,
+          onTap: undoEnabled ? () {} : null,
+        ),
+        FushiIconButton(icon: Icons.add, tooltip: 'add', onTap: () {}),
+        const FushiIconButton(icon: Icons.info_outline, tooltip: 'deco'),
+      ];
+      expect(
+        fushiIsCollapsibleHeaderAction(actions(undoEnabled: false)[0]),
+        isTrue,
+      );
+      expect(
+        fushiHeaderCollapseOrder(actions(undoEnabled: false)),
+        fushiHeaderCollapseOrder(actions(undoEnabled: true)),
+      );
+      expect(fushiHeaderCollapseOrder(actions(undoEnabled: true)), <int>[1, 0]);
     });
 
     test('收纳颗数：取放得下的最小值；全收仍放不下但更窄就全收，否则不收', () {
@@ -258,6 +282,54 @@ void main() {
     expect(tapped, <String>['E'], reason: '菜单项共用被收动作的 onTap');
   });
 
+  // 设计稿 11-20 #16：手机视频「导入」页头并排两颗「⋮」——页面自己挂了「⋯」
+  // （[FushiHeaderMoreButton]），窄位上自适应收纳又另生一颗。收纳的动作要并进
+  // 页面那颗「⋯」，分隔线隔开（上面是收进来的外露动作，下面是页面原有的低频项）。
+  testWidgets('页面自带「⋯」：收纳的动作并进同一颗「⋯」，分隔线分组，不另生第二颗', (
+    WidgetTester tester,
+  ) async {
+    final List<String> tapped = <String>[];
+    await tester.pumpWidget(
+      host(
+        width: 200,
+        actions: <Widget>[
+          ...buildActions(tapped),
+          FushiHeaderMoreButton(
+            key: const ValueKey<String>('page-more-anchor'),
+            buttonKey: const ValueKey<String>('page-more'),
+            entries: <FushiHeaderMoreEntry>[
+              FushiHeaderMoreEntry(
+                key: const ValueKey<String>('page-more-clear'),
+                icon: Icons.delete_sweep_outlined,
+                label: 'Clear',
+                onSelected: () => tapped.add('Clear'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+    await tester.pump();
+    expect(hasOverflow(), isFalse, reason: '不另生一颗自适应「⋯」');
+    expect(find.byIcon(FushiIcons.more), findsOneWidget, reason: '只有一颗「⋯」');
+    expect(visibleNames().length, lessThan(names.length), reason: '确实收了几颗');
+
+    await tester.tap(find.byKey(const ValueKey<String>('page-more')));
+    await tester.pumpAndSettle();
+    // 菜单把 PopupMenuDivider 画成一条 Divider（M3E 分组线）。
+    expect(find.byType(Divider), findsOneWidget, reason: '两组之间有分隔线');
+    expect(find.text('E'), findsOneWidget, reason: '收纳的动作在菜单里');
+    expect(find.text('Clear'), findsOneWidget, reason: '页面原有项在菜单里');
+    expect(
+      tester.getTopLeft(find.text('E')).dy,
+      lessThan(tester.getTopLeft(find.text('Clear')).dy),
+      reason: '收进来的外露动作在分隔线上面',
+    );
+    await tester.tap(find.text('E'));
+    await tester.pumpAndSettle();
+    expect(tapped, <String>['E']);
+  });
+
   testWidgets('焦点：外露动作在前、⋯ 最后；Tab 能到 ⋯，Enter 打开菜单', (
     WidgetTester tester,
   ) async {
@@ -405,5 +477,82 @@ void main() {
       reason: '逐颗收，而不是全有或全无',
     );
     expect(mid.contains('E'), isFalse, reason: '最低优先级先收');
+  });
+
+  // BUG-5479：视频库页头「⋯」里的刷新项在宽窗被平铺成独立图标钮后，页面又为
+  // 「刷新进行中」另挂一颗同图标的按钮，点一下刷新就并排出现两颗。进行中状态
+  // 改由菜单项自己的 [FushiHeaderMoreEntry.busy] 表达：平铺时就是同一颗置灰，
+  // 窄位上也恒外露（进行中的状态不藏进「⋯」），留在菜单里置灰。
+  group('页面「⋯」项的 busy（BUG-5479）', () {
+    const ValueKey<String> refreshKey = ValueKey<String>('page-refresh');
+
+    Widget pageMore({required bool busy, required List<String> tapped}) =>
+        FushiHeaderMoreButton(
+          key: const ValueKey<String>('page-more-anchor'),
+          buttonKey: const ValueKey<String>('page-more'),
+          entries: <FushiHeaderMoreEntry>[
+            FushiHeaderMoreEntry(
+              key: refreshKey,
+              icon: Icons.refresh_outlined,
+              label: 'Refresh',
+              busy: busy,
+              onSelected: () => tapped.add('Refresh'),
+            ),
+          ],
+        );
+
+    FushiIconButton refreshButton(WidgetTester tester) =>
+        tester.widget<FushiIconButton>(find.byKey(refreshKey));
+
+    testWidgets('宽窗：空闲与进行中都只有一颗刷新，进行中置灰', (WidgetTester tester) async {
+      final List<String> tapped = <String>[];
+      await tester.pumpWidget(
+        host(
+          width: 800,
+          actions: <Widget>[pageMore(busy: false, tapped: tapped)],
+        ),
+      );
+      await tester.pump();
+      expect(find.byIcon(Icons.refresh_outlined), findsOneWidget);
+      expect(refreshButton(tester).enabled, isTrue);
+
+      await tester.pumpWidget(
+        host(
+          width: 800,
+          actions: <Widget>[pageMore(busy: true, tapped: tapped)],
+        ),
+      );
+      await tester.pump();
+      expect(
+        find.byIcon(Icons.refresh_outlined),
+        findsOneWidget,
+        reason: '进行中不再并排出现第二颗刷新',
+      );
+      expect(refreshButton(tester).enabled, isFalse, reason: '进行中不可重入');
+      await tester.tap(find.byKey(refreshKey), warnIfMissed: false);
+      await tester.pump();
+      expect(tapped, isEmpty);
+    });
+
+    testWidgets('窄位：进行中的项恒外露，空闲时照常先收进「⋯」', (WidgetTester tester) async {
+      final List<String> tapped = <String>[];
+      List<Widget> actions({required bool busy}) => <Widget>[
+        ...buildActions(tapped),
+        pageMore(busy: busy, tapped: tapped),
+      ];
+      await tester.pumpWidget(host(width: 200, actions: actions(busy: false)));
+      await tester.pump();
+      expect(
+        find.byKey(refreshKey),
+        findsNothing,
+        reason: '空闲时页面「⋯」的项优先级最低，窄位先收',
+      );
+
+      await tester.pumpWidget(host(width: 200, actions: actions(busy: true)));
+      await tester.pump();
+      expect(find.byKey(refreshKey), findsOneWidget, reason: '进行中恒外露');
+      expect(find.byIcon(Icons.refresh_outlined), findsOneWidget);
+      expect(refreshButton(tester).enabled, isFalse);
+    });
   });
 }

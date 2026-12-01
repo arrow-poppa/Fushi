@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/utils/misc/flatpak_updater.dart';
 import 'package:fushi/src/utils/misc/platform_updater.dart';
 
 List<Map<String, dynamic>> _assets(List<String> names) => names
@@ -223,11 +224,15 @@ void main() {
       expect(platformSupportsInAppInstall(), u.supportsInAppInstall);
     });
 
-    test('in-app install capability is android, windows or macos', () {
-      // 195fbd320 起 macOS 也支持应用内自更新（MacUpdater）；iOS/Linux 仍只
-      // 检查版本后跳转发布页。
+    test('in-app install capability is android, windows, macos or a '
+        'release-branch flatpak', () {
+      // 195fbd320 起 macOS 也支持应用内自更新（MacUpdater）；Linux 只在发布通道的
+      // Flatpak 里经 portal 自更新（FlatpakUpdater），iOS 仍只检查版本后跳转发布页。
       final bool expected =
-          Platform.isAndroid || Platform.isWindows || Platform.isMacOS;
+          Platform.isAndroid ||
+          Platform.isWindows ||
+          Platform.isMacOS ||
+          (Platform.isLinux && FlatpakInstallation.current()?.channel != null);
       expect(platformSupportsInAppInstall(), expected);
     });
   });
@@ -412,8 +417,9 @@ void main() {
       final String launcher = File(
         'windows/runner/update_launcher.cpp',
       ).readAsStringSync();
+      // BUG-5529：launcher 挪到独立目录（目录作用域改 /MT 静态 CRT），源码仍在 runner/。
       final String cmake = File(
-        'windows/runner/CMakeLists.txt',
+        'windows/update_launcher/CMakeLists.txt',
       ).readAsStringSync();
       final String rootCmake = File(
         'windows/CMakeLists.txt',
@@ -430,7 +436,7 @@ void main() {
       expect(launcher, contains('FushiSingleInstanceMutex'));
       expect(launcher, contains('WaitForMutexReleased'));
       expect(cmake, contains('add_executable(fushi_update_launcher WIN32'));
-      expect(cmake, contains('"update_launcher.cpp"'));
+      expect(cmake, contains('/../runner/update_launcher.cpp"'));
       expect(
         cmake,
         isNot(contains('fushi_update_launcher WIN32\n  "main.cpp"')),

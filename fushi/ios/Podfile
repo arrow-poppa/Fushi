@@ -31,6 +31,19 @@ target 'Runner' do
   use_frameworks!
   use_modular_headers!
 
+  # download.onnxruntime.ai（onnxruntime-objc / onnxruntime-c 1.23.0 在 trunk 上的
+  # 唯一源）2026-11-21 起证书错配 + 404，微软 GitHub 仓库自 11-17 起 404。改用本仓
+  # release 镜像的同一份 pod 包（钉 sha256），出处与清理条件见
+  # third_party/onnxruntime_pods/README.md。
+  ort_pods = File.join(File.dirname(File.realpath(__FILE__)), '..', '..', 'third_party', 'onnxruntime_pods')
+  pod 'onnxruntime-c', :podspec => File.join(ort_pods, 'onnxruntime-c.podspec.json')
+  pod 'onnxruntime-objc', :podspec => File.join(ort_pods, 'onnxruntime-objc.podspec.json')
+
+  # UniversalDetector2（flutter_charset_detector_ios 的依赖）在 trunk 上按 git + 子模块取源码，
+  # 子模块在 gitlab.freedesktop.org，2026-11-27 发版时 503 把 iOS 构建弄红。源码已原样收进
+  # third_party/universal_detector2_pod（出处与升级方法见该目录 README.md），本地路径构建不联网。
+  pod 'UniversalDetector2', :path => File.join(File.dirname(File.realpath(__FILE__)), '..', '..', 'third_party', 'universal_detector2_pod')
+
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
 end
 

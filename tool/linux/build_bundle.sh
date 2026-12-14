@@ -77,6 +77,10 @@ if [[ "${FUSHI_STREMIO:-false}" == true ]]; then
   CARGO_NET_GIT_FETCH_WITH_CLI=true bash native/fushi_stremio/build_linux_so.sh
   build_args+=(--dart-define=FUSHI_STREMIO=true)
 fi
+if [[ "${FUSHI_TWITCH:-false}" == true ]]; then
+  bash native/fushi_twitch/build_linux_so.sh
+  build_args+=(--dart-define=FUSHI_TWITCH=true)
+fi
 # build/linux was cleared before staging ONNX Runtime above; clearing it here would drop it.
 (cd fushi && flutter build linux --release --no-pub "${build_args[@]}")
 
@@ -109,6 +113,9 @@ step "verify required native libs are in the bundle"
 missing=0
 if [[ "${FUSHI_STREMIO:-false}" == true ]]; then
   bash native/fushi_stremio/verify_abi.sh "$BUNDLE/lib/libfushi_stremio.so"
+fi
+if [[ "${FUSHI_TWITCH:-false}" == true ]]; then
+  bash native/fushi_twitch/verify_abi.sh "$BUNDLE/lib/libfushi_twitch.so"
 fi
 for lib in libfushi_compute.so libfushi_rwkv.so libfushi_music.so libfushi_web_core.so \
            libfushi_corpus.so libfushi_fsrs.so libfushi_p2p.so libfushi_torrent_ffi.so libfushidicts_ffi.so \

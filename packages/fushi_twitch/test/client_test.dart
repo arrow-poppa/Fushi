@@ -1,0 +1,2106 @@
+@Timeout(Duration(minutes: 3))
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:fushi_twitch/fushi_twitch.dart';
+import 'package:test/test.dart';
+
+/// Path of the release `libfushi_twitch` built by the native CI job.
+final String? _library = Platform.environment['FUSHI_TWITCH_LIBRARY'];
+final Object _skip = _library == null
+    ? 'Native integration job supplies the release library'
+    : false;
+
+const _acceptHeader =
+    'application/x-mpegURL, application/vnd.apple.mpegurl, '
+    'application/json, text/plain';
+
+const _master =
+    '#EXTM3U\n'
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,'
+    'FRAME-RATE=60.000,CODECS="avc1.64002A,mp4a.40.2"\n'
+    'https://video.example/1080p60.m3u8\n'
+    '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,'
+    'FRAME-RATE=30.000,CODECS="avc1.4D001F,mp4a.40.2"\n'
+    'https://video.example/720p.m3u8\n';
+
+const _media =
+    '#EXTM3U\n'
+    '#EXT-X-VERSION:3\n'
+    '#EXT-X-TARGETDURATION:6\n'
+    '#EXT-X-MEDIA-SEQUENCE:100\n'
+    '#EXTINF:6.000,\n'
+    'https://video.example/100.ts\n'
+    '#EXTINF:4.500,\n'
+    'https://video.example/101.ts\n'
+    '#EXT-X-ENDLIST\n';
+
+void main() {
+  group('models', () {
+    test('chat fragments decode every known type and keep unknown ones', () {
+      final fragments = <Map<String, dynamic>>[
+        {'type': 'text', 'text': 'hi '},
+        {
+          'type': 'emote',
+          'id': '25',
+          'name': 'Kappa',
+          'url': 'https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/2.0',
+          'animated': false,
+        },
+        {
+          'type': 'gif',
+          'id': 'g',
+          'asset': 'https://cdn.example/g.gif',
+          'width': 32,
+          'height': 16,
+        },
+        {
+          'type': 'cheermote',
+          'prefix': 'Cheer',
+          'bits': 100,
+          'tier': 1,
+          'text': 'Cheer100',
+        },
+        {
+          'type': 'mention',
+          'userId': '8',
+          'login': 'bob',
+          'name': 'Bob',
+          'text': '@Bob',
+        },
+        {'type': 'link', 'url': 'https://example.org', 'text': 'example.org'},
+        {'type': 'future', 'rawType': 'future', 'fallbackText': '?'},
+      ].map(ChatFragment.fromJson).toList();
+
+      expect(fragments[0], isA<TextChatFragment>());
+      expect(
+        fragments[1],
+        isA<EmoteChatFragment>()
+            .having((f) => f.id, 'id', '25')
+            .having((f) => f.animated, 'animated', false),
+      );
+      expect(
+        fragments[2],
+        isA<GifChatFragment>()
+            .having((f) => f.asset, 'asset', 'https://cdn.example/g.gif')
+            .having((f) => f.width, 'width', 32),
+      );
+      expect(
+        fragments[3],
+        isA<CheermoteChatFragment>().having((f) => f.bits, 'bits', 100),
+      );
+      expect(
+        fragments[4],
+        isA<MentionChatFragment>().having((f) => f.login, 'login', 'bob'),
+      );
+      expect(
+        fragments[5],
+        isA<LinkChatFragment>().having((f) => f.text, 'text', 'example.org'),
+      );
+      expect(
+        fragments[6],
+        isA<UnknownChatFragment>()
+            .having((f) => f.rawType, 'rawType', 'future')
+            .having((f) => f.plainText, 'plainText', '?'),
+      );
+    });
+
+    test('chat items decode and unknown kinds survive', () {
+      expect(
+        ChatItem.fromJson({'kind': 'deletion', 'messageId': 'm1'}),
+        isA<ChatDeletionItem>().having((i) => i.messageId, 'messageId', 'm1'),
+      );
+      expect(
+        ChatItem.fromJson({'kind': 'clear'}),
+        isA<ChatClearItem>().having((i) => i.clearsAll, 'clearsAll', true),
+      );
+      expect(
+        ChatItem.fromJson({'kind': 'clear', 'userId': '7'}),
+        isA<ChatClearItem>().having((i) => i.clearsAll, 'clearsAll', false),
+      );
+      expect(
+        ChatItem.fromJson({'kind': 'poll'}),
+        isA<ChatUnknownItem>().having((i) => i.kind, 'kind', 'poll'),
+      );
+      final batch = ChatBatchEvent.fromJson({
+        'sessionId': 'chat-1',
+        'generation': 1,
+        'items': [
+          {
+            'kind': 'message',
+            'id': 'm',
+            'channelId': '1',
+            'userId': '2',
+            'login': 'a',
+            'displayName': 'A',
+            'text': 'x',
+            'fragments': [
+              {'type': 'text', 'text': 'x'},
+            ],
+            'receivedAtMs': 1700000000000,
+          },
+          {'kind': 'notice', 'noticeType': 'sub', 'systemMessage': 's'},
+        ],
+      });
+      expect(batch.sessionId, 'chat-1');
+      expect(batch.items, hasLength(2));
+      final message = (batch.items.first as ChatMessageItem).message;
+      expect(message.messageType, 'text');
+      expect(message.receivedAt!.isUtc, isTrue);
+      expect(batch.items.last, isA<ChatNoticeItem>());
+    });
+
+    test('playback sources decode capabilities, variants and recovery', () {
+      final source = ResolvedPlaybackSource.fromJson({
+        'sourceUri': 'https://video.example/master.m3u8',
+        'mediaType': 'application/vnd.apple.mpegurl',
+        'isLive': true,
+        'supportsDvr': false,
+        'sessionId': 's-1',
+        'expiresAtMs': 1700000000000,
+        'headers': {'referer': 'https://app.example/', 'bad': 1},
+        'capabilities': {
+          'isLive': true,
+          'hasLiveEdge': true,
+          'supportsAudioOnly': true,
+          'latencyProfile': 'low',
+        },
+        'qualityVariants': [
+          {
+            'id': '1080p',
+            'label': '1080p',
+            'uri': 'https://video.example/1080.m3u8',
+            'bandwidth': 6000000,
+            'height': 1080,
+            'isSource': true,
+          },
+        ],
+        'recoveryMetadata': {
+          'resolver': 'custom',
+          'endpointId': 'a',
+          'attempts': 2,
+          'failoverFrom': ['x:server_error'],
+          'retryable': true,
+          'warnings': ['variants_unavailable'],
+        },
+      });
+      expect(source.sourceUri, 'https://video.example/master.m3u8');
+      expect(source.headers, {'referer': 'https://app.example/'});
+      expect(source.capabilities.latencyProfile, 'low');
+      expect(source.qualityVariants.single.isSource, isTrue);
+      expect(source.recovery.failoverFrom, ['x:server_error']);
+      expect(source.recovery.endpointId, 'a');
+      expect(source.expiresAt!.isUtc, isTrue);
+    });
+
+    test('exceptions keep the code, status and retry hint', () {
+      final error = TwitchException.fromEnvelope({
+        'error': 'rate_limited',
+        'message': 'slow down',
+        'status': 429,
+        'retryAfterMs': 1500,
+      });
+      expect(error.code, 'rate_limited');
+      expect(error.status, 429);
+      expect(error.retryAfter, const Duration(milliseconds: 1500));
+      expect(error.toString(), isNot(contains('slow down')));
+      expect(TwitchException.fromEnvelope(const {}).code, 'bridge');
+    });
+
+    test('endpoint profiles and policies serialise with stable keys', () {
+      final profile = ResolverEndpointProfile(
+        id: 'a',
+        url: 'https://edge.example',
+        headers: const {'user-agent': 'fushi'},
+        healthUrl: 'https://edge.example/health',
+      ).toJson();
+      expect(profile['connectTimeoutMs'], 6000);
+      expect(profile['priority'], 100);
+      expect(profile['headers'], {'user-agent': 'fushi'});
+      expect(profile.containsKey('authorization'), isFalse);
+      final policy = const ResolverPolicy(
+        autoFailover: true,
+        maxRetries: 0,
+      ).toJson();
+      expect(policy['autoFailover'], true);
+      expect(policy['maxRetries'], 0);
+      expect(policy['retryBaseMs'], 300);
+      expect(policy['healthIntervalMs'], 0);
+    });
+
+    test('thumbnail templates fill the size placeholders', () {
+      final stream = TwitchStream.fromJson({
+        'thumbnailUrl': 'https://static.example/live-{width}x{height}.jpg',
+      });
+      expect(
+        stream.thumbnail(320, 180),
+        'https://static.example/live-320x180.jpg',
+      );
+    });
+
+    test('device polls map every status', () {
+      DeviceAuthStatus status(String text) =>
+          DeviceAuthPoll.fromJson({'status': text}).status;
+      expect(status('pending'), DeviceAuthStatus.pending);
+      expect(status('slow_down'), DeviceAuthStatus.slowDown);
+      expect(status('authorized'), DeviceAuthStatus.authorized);
+      expect(status('denied'), DeviceAuthStatus.denied);
+      expect(status('expired'), DeviceAuthStatus.expired);
+      final poll = DeviceAuthPoll.fromJson({
+        'status': 'slow_down',
+        'intervalMs': 10000,
+        'auth': {'authenticated': true, 'login': 'viewer', 'userId': '42'},
+      });
+      expect(poll.interval, const Duration(seconds: 10));
+      expect(poll.auth!.login, 'viewer');
+    });
+
+    test(
+      'a missing library fails closed and construction does no work',
+      () async {
+        final vault = _Vault();
+        final client = TwitchClient(
+          vault: vault,
+          clientId: 'testclient',
+          libraryPath: '/nonexistent/libfushi_twitch.so',
+        );
+        expect(vault.reads, 0);
+        for (var i = 0; i < 2; i++) {
+          expect((await _fails(client.initialize())).code, 'native');
+        }
+        expect(vault.reads, 0);
+        expect((await _fails(client.currentUser())).code, 'not_ready');
+        await client.dispose();
+        expect((await _fails(client.currentUser())).code, 'closed');
+      },
+    );
+  });
+
+  group('native core', skip: _skip, () {
+    test(
+      'without a session every authenticated call fails before the network',
+      () async {
+        final twitch = await _Twitch.start();
+        final vault = _Vault();
+        final client = await _newClient(twitch, vault);
+        expect(client.authenticated, isFalse);
+        expect(vault.reads, 1);
+        expect(vault.writes, isEmpty);
+        expect((await _fails(client.currentUser())).code, 'unauthorized');
+        expect(
+          (await _fails(client.follow('100'))).code,
+          'unsupported_by_helix_api',
+        );
+        expect(
+          (await _fails(client.unfollow('100'))).code,
+          'unsupported_by_helix_api',
+        );
+        expect(
+          (await _fails(client.joinChat('bad/channel'))).code,
+          'invalid_channel',
+        );
+        expect(
+          (await _fails(client.joinChat('somechannel'))).code,
+          'unauthorized',
+        );
+        expect((await _fails(client.users())).code, 'invalid_request');
+        expect(twitch.mock.seen, isEmpty);
+      },
+    );
+
+    test(
+      'device login persists one opaque record and never exposes tokens',
+      () async {
+        final twitch = await _Twitch.start();
+        final vault = _Vault();
+        final client = await _newClient(twitch, vault);
+
+        final challenge = await client.startDeviceLogin();
+        expect(challenge.userCode, 'ABCDEFGH');
+        expect(
+          challenge.verificationUri,
+          startsWith('https://www.twitch.tv/activate'),
+        );
+        expect(challenge.expiresAt.isAfter(DateTime.now().toUtc()), isTrue);
+        final start = twitch.mock.where('POST /oauth2/device').single.form;
+        expect(start['client_id'], 'testclient');
+        expect(start['scopes'], contains('user:read:chat'));
+
+        expect(
+          (await client.pollDeviceLogin()).status,
+          DeviceAuthStatus.pending,
+        );
+        expect(client.authenticated, isFalse);
+        expect(vault.value, isNull);
+
+        final done = await client.pollDeviceLogin();
+        expect(done.status, DeviceAuthStatus.authorized);
+        expect(done.auth!.login, 'viewer');
+        expect(client.authenticated, isTrue);
+        expect(client.auth.userId, '42');
+
+        final polls = twitch.mock
+            .where('POST /oauth2/token')
+            .map((s) => s.form)
+            .toList();
+        expect(polls, hasLength(2));
+        expect(
+          polls.first['grant_type'],
+          'urn:ietf:params:oauth:grant-type:device_code',
+        );
+        expect(polls.first['device_code'], isNotEmpty);
+
+        final record = _record(vault);
+        expect(record['v'], 1);
+        expect(record['clientId'], 'testclient');
+        expect(record['accessToken'], startsWith('access-1-'));
+        expect(record['refreshToken'], startsWith('refresh-1-'));
+        expect(record['userId'], '42');
+        expect(record['login'], 'viewer');
+
+        // No request ever carries a client secret.
+        for (final seen in twitch.mock.seen) {
+          expect(seen.body, isNot(contains('client_secret')));
+        }
+        // The validate call authenticates with the OAuth scheme.
+        expect(
+          twitch.mock
+              .where('GET /oauth2/validate')
+              .first
+              .headers['authorization'],
+          startsWith('OAuth access-1-'),
+        );
+      },
+    );
+
+    test('a failing vault surfaces as a storage error', () async {
+      final twitch = await _Twitch.start();
+      final vault = _Vault()..failWrites = true;
+      final client = await _newClient(twitch, vault);
+      await client.startDeviceLogin();
+      await client.pollDeviceLogin();
+      expect((await _fails(client.pollDeviceLogin())).code, 'storage');
+    });
+
+    test(
+      'helix calls carry the bearer token and client id and decode',
+      () async {
+        final twitch = await _Twitch.start();
+        final vault = _Vault();
+        final client = await _newClient(twitch, vault);
+        await _signIn(client);
+        final loading = <String>[];
+        client
+            .watch('current_user')
+            .listen((e) => loading.add('${e.loading}:${e.error}'));
+
+        final user = await client.currentUser();
+        expect(user.login, 'viewer');
+        expect(user.id, '42');
+        await Future<void>.delayed(Duration.zero);
+        expect(loading, ['true:null', 'false:null']);
+
+        final request = twitch.mock.where('GET /helix/users').single;
+        expect(
+          request.headers['authorization'],
+          startsWith('Bearer access-1-'),
+        );
+        expect(request.headers['client-id'], 'testclient');
+
+        final page = await client.streams(userLogins: ['somechannel']);
+        expect(page.cursor, 'next-page');
+        final stream = page.items.single;
+        expect(stream.userLogin, 'somechannel');
+        expect(stream.viewerCount, 1234);
+        expect(stream.thumbnail(320, 180), endsWith('-320x180.jpg'));
+        final query = twitch.mock.where('GET /helix/streams').single.uri;
+        expect(query.queryParameters['user_login'], 'somechannel');
+
+        final sent = await client.sendChatMessage(
+          broadcasterId: '100',
+          message: 'hello',
+        );
+        expect(sent.isSent, isTrue);
+        expect(sent.messageId, 'sent-1');
+        final body = twitch.mock.where('POST /helix/chat/messages').single.json;
+        expect(body['sender_id'], '42');
+        expect(body['broadcaster_id'], '100');
+        expect(body['message'], 'hello');
+      },
+    );
+
+    test('an error message never contains a token-like value', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      await _signIn(client);
+      twitch.badRequestMessage = 'bad token access-1-${_Twitch.tail}';
+      final error = await _fails(client.currentUser());
+      expect(error.status, 400);
+      expect(error.message ?? '', isNot(contains(_Twitch.tail)));
+      expect(error.toString(), isNot(contains(_Twitch.tail)));
+    });
+
+    test('a 401 refreshes once and the rotated token is persisted', () async {
+      final twitch = await _Twitch.start();
+      final vault = _Vault();
+      final client = await _newClient(twitch, vault);
+      await _signIn(client);
+      twitch.validAccess.clear();
+
+      expect((await client.currentUser()).login, 'viewer');
+      expect(twitch.refreshes, 1);
+      final refresh = twitch.mock
+          .where('POST /oauth2/token')
+          .map((s) => s.form)
+          .firstWhere((f) => f['grant_type'] == 'refresh_token');
+      expect(refresh['refresh_token'], startsWith('refresh-1-'));
+      expect(refresh['client_id'], 'testclient');
+      expect(refresh.containsKey('client_secret'), isFalse);
+
+      final record = _record(vault);
+      expect(record['accessToken'], startsWith('access-2-'));
+      expect(record['refreshToken'], startsWith('refresh-2-'));
+    });
+
+    test(
+      'rotated credentials are persisted even when the call fails',
+      () async {
+        final twitch = await _Twitch.start();
+        final vault = _Vault();
+        final client = await _newClient(twitch, vault);
+        await _signIn(client);
+        twitch.validAccess.clear();
+        twitch.rejectAllHelix = true;
+
+        final error = await _fails(client.currentUser());
+        expect(error.code, 'unauthorized');
+        expect(twitch.refreshes, 1);
+        expect(_record(vault)['accessToken'], startsWith('access-2-'));
+        expect(error.message ?? '', isNot(contains(_Twitch.tail)));
+      },
+    );
+
+    test(
+      'a refresh the server refuses clears the session and the vault',
+      () async {
+        final twitch = await _Twitch.start();
+        final vault = _Vault();
+        final client = await _newClient(twitch, vault);
+        await _signIn(client);
+        twitch.validAccess.clear();
+        twitch.refreshFails = true;
+
+        expect((await _fails(client.currentUser())).code, 'unauthorized');
+        expect(client.authenticated, isFalse);
+        expect(vault.value, isNull);
+        expect((await _fails(client.currentUser())).code, 'unauthorized');
+      },
+    );
+
+    test(
+      'PKCE keeps the verifier in the core and consumes the flow once',
+      () async {
+        final twitch = await _Twitch.start();
+        final vault = _Vault();
+        final client = await _newClient(twitch, vault);
+        const redirect = 'http://localhost:3000/callback';
+
+        final challenge = await client.beginPkceLogin(redirectUri: redirect);
+        final url = Uri.parse(challenge.authorizeUrl);
+        expect(url.path, '/oauth2/authorize');
+        expect(url.queryParameters['client_id'], 'testclient');
+        expect(url.queryParameters['response_type'], 'code');
+        expect(url.queryParameters['code_challenge_method'], 'S256');
+        expect(url.queryParameters['code_challenge'], hasLength(43));
+        expect(url.queryParameters['state'], challenge.state);
+        expect(url.queryParameters['redirect_uri'], redirect);
+        expect(url.queryParameters['scope'], contains('user:read:chat'));
+        expect(url.queryParameters.containsKey('client_secret'), isFalse);
+
+        // A wrong state fails and burns the attempt.
+        expect(
+          (await _fails(
+            client.completePkceLogin(code: 'c', state: 'wrong'),
+          )).code,
+          'state_mismatch',
+        );
+        expect(
+          (await _fails(
+            client.completePkceLogin(code: 'c', state: challenge.state),
+          )).code,
+          'no_pending_flow',
+        );
+        expect(twitch.mock.count('POST /oauth2/token'), 0);
+
+        final second = await client.beginPkceLogin(redirectUri: redirect);
+        final auth = await client.completePkceLogin(
+          code: 'auth-code-1',
+          state: second.state,
+        );
+        expect(auth.authenticated, isTrue);
+        expect(auth.login, 'viewer');
+
+        final form = twitch.mock.where('POST /oauth2/token').single.form;
+        expect(form['grant_type'], 'authorization_code');
+        expect(form['code'], 'auth-code-1');
+        expect(form['redirect_uri'], redirect);
+        expect(form['client_id'], 'testclient');
+        expect(form.containsKey('client_secret'), isFalse);
+        final verifier = form['code_verifier']!;
+        expect(verifier.length, greaterThanOrEqualTo(43));
+        expect(second.authorizeUrl, isNot(contains(verifier)));
+        expect(vault.value, isNot(contains(verifier)));
+      },
+    );
+
+    test('logout revokes the token and wipes the vault', () async {
+      final twitch = await _Twitch.start();
+      final vault = _Vault();
+      final client = await _newClient(twitch, vault);
+      await _signIn(client);
+      expect(vault.value, isNotNull);
+
+      await client.logout();
+      expect(client.authenticated, isFalse);
+      expect(vault.value, isNull);
+      expect(vault.writes.last, isNull);
+      final revoke = twitch.mock.where('POST /oauth2/revoke').single.form;
+      expect(revoke['token'], startsWith('access-1-'));
+      expect(revoke['client_id'], 'testclient');
+      expect((await _fails(client.currentUser())).code, 'unauthorized');
+    });
+
+    test(
+      'a second client restores the session and refreshes a rejected token',
+      () async {
+        final twitch = await _Twitch.start();
+        final vault = _Vault();
+        final first = await _newClient(twitch, vault);
+        await _signIn(first);
+        await first.dispose();
+        expect(vault.value, isNotNull);
+
+        final second = await _newClient(twitch, vault);
+        expect(second.authenticated, isTrue);
+        expect(second.auth.login, 'viewer');
+        expect(second.auth.validated, isTrue);
+        expect((await second.currentUser()).id, '42');
+        await second.dispose();
+
+        twitch.validAccess.clear();
+        final third = await _newClient(twitch, vault);
+        expect(third.auth.validated, isTrue);
+        expect(twitch.refreshes, 1);
+        expect(_record(vault)['accessToken'], startsWith('access-2-'));
+      },
+    );
+
+    test('a record from another client id is discarded', () async {
+      final twitch = await _Twitch.start();
+      final vault = _Vault(
+        jsonEncode({
+          'v': 1,
+          'clientId': 'someone-else',
+          'accessToken': 'access-9-${_Twitch.tail}',
+          'refreshToken': 'refresh-9-${_Twitch.tail}',
+          'expiresAtMs': DateTime.now().millisecondsSinceEpoch + 3600000,
+          'userId': '1',
+          'login': 'x',
+          'scopes': <String>[],
+        }),
+      );
+      final client = await _newClient(twitch, vault);
+      expect(client.authenticated, isFalse);
+      expect(vault.value, isNull);
+      expect(twitch.mock.where('GET /oauth2/validate'), isEmpty);
+    });
+
+    test(
+      'cancel interrupts a running read and the client stays usable',
+      () async {
+        final twitch = await _Twitch.start();
+        final client = await _newClient(twitch, _Vault());
+        await _signIn(client);
+        final gate = Completer<void>();
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+        });
+        twitch.usersGate = gate;
+
+        final pending = _fails(client.currentUser());
+        await _until(
+          () => twitch.mock.count('GET /helix/users') == 1,
+          reason: 'request reaches the server',
+        );
+        final watch = Stopwatch()..start();
+        client.cancel();
+        expect((await pending).code, 'cancelled');
+        expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+
+        twitch.usersGate = null;
+        gate.complete();
+        expect((await client.currentUser()).login, 'viewer');
+      },
+    );
+
+    test('playlists parse and fetch through the request filter', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      await _signIn(client);
+      twitch.mock.routes['GET /hls/master.m3u8'] = _playlist(_master);
+      twitch.mock.routes['GET /hls/bad.m3u8'] = _playlist('not a playlist');
+      twitch.mock.routes['GET /blocked/master.m3u8'] = _playlist(_master);
+
+      final master = await client.parsePlaylist(_master);
+      expect(master.isMaster, isTrue);
+      expect(master.variants.map((v) => v.height), containsAll([1080, 720]));
+      final media = await client.parsePlaylist(_media);
+      expect(media.kind, 'media');
+      expect(media.segments, hasLength(2));
+      expect(media.ended, isTrue);
+      expect(media.mediaSequence, 100);
+      expect(media.totalDuration, const Duration(milliseconds: 10500));
+      expect(
+        (await _fails(client.parsePlaylist('nope'))).code,
+        'playlist_invalid',
+      );
+
+      final fetched = await client.fetchPlaylist(
+        '${twitch.base}/hls/master.m3u8',
+      );
+      expect(fetched.variants, hasLength(2));
+      expect(
+        (await _fails(
+          client.fetchPlaylist('${twitch.base}/hls/bad.m3u8'),
+        )).code,
+        'playlist_invalid',
+      );
+      expect(
+        (await _fails(
+          client.fetchPlaylist('${twitch.base}/hls/missing.m3u8'),
+        )).code,
+        'not_found',
+      );
+      for (final seen in twitch.mock.where('GET /hls/master.m3u8')) {
+        expect(seen.headers.containsKey('authorization'), isFalse);
+        expect(seen.headers.containsKey('client-id'), isFalse);
+      }
+
+      expect(
+        (await client.checkFilter('https://ads.example.net/a.m3u8')).reason,
+        'disabled',
+      );
+      final stats = await client.configureFilter(
+        const RequestFilterConfig(
+          enabled: true,
+          builtin: false,
+          block: ['ads.example.net', 'url:/blocked'],
+          allow: ['ok.ads.example.net'],
+        ),
+      );
+      expect(stats.enabled, isTrue);
+      expect(stats.builtin, isFalse);
+      expect(stats.domainRules, 1);
+      expect(stats.urlRules, 1);
+      expect(stats.builtinRules, 0);
+
+      final blocked = await client.checkFilter(
+        'https://ads.example.net/a.m3u8',
+      );
+      expect(blocked.allowed, isFalse);
+      expect(blocked.reason, 'blocked_domain');
+      final allowed = await client.checkFilter(
+        'https://ok.ads.example.net/a.m3u8',
+      );
+      expect(allowed.allowed, isTrue);
+      expect(allowed.reason, 'allowlist');
+      final other = await client.checkFilter('https://video.example/a.m3u8');
+      expect(other.allowed, isTrue);
+      expect(other.reason, 'no_match');
+      final counted = await client.filterStats();
+      expect(counted.blockedCount, 1);
+      expect(counted.allowedCount, 2);
+
+      expect(
+        (await _fails(
+          client.fetchPlaylist('${twitch.base}/blocked/master.m3u8'),
+        )).code,
+        'blocked_by_filter',
+      );
+      expect(twitch.mock.count('GET /blocked/master.m3u8'), 0);
+    });
+
+    test('fixtures resolve without any network request', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      final summary = await client.configureResolvers(
+        fixtures: [
+          ResolverFixture(
+            key: 'fixturechan',
+            sourceUri: '${twitch.base}/fx/master.m3u8',
+            playlist: _master,
+          ),
+        ],
+      );
+      expect(summary.fixtures, 1);
+      final source = await client.resolve(
+        channel: 'fixturechan',
+        resolver: 'fixture',
+      );
+      expect(source.recovery.resolver, 'fixture');
+      expect(source.qualityVariants, isNotEmpty);
+      expect(source.isLive, isTrue);
+      expect(twitch.mock.seen, isEmpty);
+    });
+
+    test('a bare endpoint base expands and sends no credentials', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      await _signIn(client);
+      twitch.mock.routes['GET /live/somechannel'] = _playlist(_master);
+      final summary = await client.configureResolvers(
+        endpoints: [ResolverEndpointProfile(id: 'a', url: twitch.base)],
+      );
+      expect(summary.endpoints, 1);
+
+      final source = await client.resolve(
+        channel: 'somechannel',
+        resolver: 'custom',
+      );
+      expect(source.recovery.resolver, 'custom');
+      expect(source.recovery.endpointId, 'a');
+      expect(source.sourceUri, contains('/live/somechannel'));
+      expect(source.qualityVariants, isNotEmpty);
+
+      final request = twitch.mock.where('GET /live/somechannel').single;
+      expect(request.uri.queryParameters, {
+        'allow_source': 'true',
+        'allow_audio_only': 'true',
+        'fast_bread': 'true',
+      });
+      expect(request.headers['accept'], _acceptHeader);
+      for (final name in [
+        'authorization',
+        'proxy-authorization',
+        'cookie',
+        'client-id',
+        'x-device-id',
+      ]) {
+        expect(request.headers.containsKey(name), isFalse, reason: name);
+      }
+      final sent = request.headers.values.join(' ');
+      expect(sent, isNot(contains('access-')));
+      expect(sent, isNot(contains(_Twitch.tail)));
+    });
+
+    test('a base path is kept and a trailing slash is dropped', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      twitch.mock.routes['GET /proxy/live/somechannel'] = _playlist(_master);
+      await client.configureResolvers(
+        endpoints: [
+          ResolverEndpointProfile(id: 'a', url: '${twitch.base}/proxy/'),
+        ],
+      );
+      final source = await client.resolve(
+        channel: 'somechannel',
+        resolver: 'custom',
+      );
+      expect(source.sourceUri, contains('/proxy/live/somechannel'));
+      expect(twitch.mock.count('GET /proxy/live/somechannel'), 1);
+    });
+
+    test('both channel placeholders are replaced', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      twitch.mock.routes['GET /dollar/somechannel/index.m3u8'] = _playlist(
+        _master,
+      );
+      twitch.mock.routes['GET /brace/somechannel.m3u8'] = _playlist(_master);
+
+      await client.configureResolvers(
+        endpoints: [
+          ResolverEndpointProfile(
+            id: 'dollar',
+            url: '${twitch.base}/dollar/\$channelName/index.m3u8',
+          ),
+        ],
+      );
+      final first = await client.resolve(
+        channel: 'somechannel',
+        resolver: 'custom',
+      );
+      expect(first.sourceUri, endsWith('/dollar/somechannel/index.m3u8'));
+
+      await client.configureResolvers(
+        endpoints: [
+          ResolverEndpointProfile(
+            id: 'brace',
+            url: '${twitch.base}/brace/{channelName}.m3u8',
+          ),
+        ],
+      );
+      final second = await client.resolve(
+        channel: 'somechannel',
+        resolver: 'custom',
+      );
+      expect(second.sourceUri, endsWith('/brace/somechannel.m3u8'));
+      // An explicit template is not given the bare-base query.
+      expect(
+        twitch.mock.where('GET /brace/somechannel.m3u8').single.uri.hasQuery,
+        isFalse,
+      );
+    });
+
+    test('an invalid channel is rejected before any request is sent', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      await client.configureResolvers(
+        endpoints: [ResolverEndpointProfile(id: 'a', url: twitch.base)],
+      );
+      for (final channel in [
+        'bad/channel',
+        'bad channel',
+        'bad?channel',
+        '../etc',
+        'café',
+        List.filled(65, 'a').join(),
+      ]) {
+        expect(
+          (await _fails(
+            client.resolve(channel: channel, resolver: 'custom'),
+          )).code,
+          'invalid_channel',
+          reason: channel,
+        );
+      }
+      expect(twitch.mock.seen, isEmpty);
+    });
+
+    test('unsafe endpoint profiles are rejected when configured', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      Future<String> reject(ResolverEndpointProfile profile) async =>
+          (await _fails(client.configureResolvers(endpoints: [profile]))).code;
+
+      expect(
+        await reject(
+          ResolverEndpointProfile(id: 'a', url: 'http://edge.example.org/'),
+        ),
+        'insecure_url',
+      );
+      for (final header in ['authorization', 'cookie', 'accept', 'client-id']) {
+        expect(
+          await reject(
+            ResolverEndpointProfile(
+              id: 'a',
+              url: twitch.base,
+              headers: {header: 'x'},
+            ),
+          ),
+          'invalid_profile',
+          reason: header,
+        );
+      }
+      expect(
+        await reject(
+          ResolverEndpointProfile(id: 'a', url: '${twitch.base}/x?token=1'),
+        ),
+        'invalid_profile',
+      );
+      expect(
+        await reject(
+          ResolverEndpointProfile(
+            id: 'a',
+            url: 'https://\$channelName.example.org/live',
+          ),
+        ),
+        'invalid_profile',
+      );
+      expect(twitch.mock.seen, isEmpty);
+    });
+
+    test('profile headers are limited to the allowlist and are sent', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      twitch.mock.routes['GET /live/somechannel'] = _playlist(_master);
+      await client.configureResolvers(
+        endpoints: [
+          ResolverEndpointProfile(
+            id: 'a',
+            url: twitch.base,
+            headers: const {
+              'user-agent': 'fushi-test',
+              'referer': 'https://app.example/',
+            },
+          ),
+        ],
+      );
+      await client.resolve(channel: 'somechannel', resolver: 'custom');
+      final request = twitch.mock.where('GET /live/somechannel').single;
+      expect(request.headers['user-agent'], 'fushi-test');
+      expect(request.headers['referer'], 'https://app.example/');
+      expect(request.headers['accept'], _acceptHeader);
+    });
+
+    test('failover moves to the next endpoint and records why', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      twitch.mock.routes['GET /a/live/somechannel'] = (s, r) =>
+          _reply(r, 500, {'status': 500, 'message': 'boom'});
+      twitch.mock.routes['GET /b/live/somechannel'] = _playlist(_master);
+      final endpoints = [
+        ResolverEndpointProfile(id: 'a', url: '${twitch.base}/a', priority: 1),
+        ResolverEndpointProfile(id: 'b', url: '${twitch.base}/b', priority: 2),
+      ];
+
+      // Without failover only the preferred endpoint is tried.
+      await client.configureResolvers(
+        endpoints: endpoints,
+        policy: const ResolverPolicy(maxRetries: 0),
+      );
+      final refused = await _fails(
+        client.resolve(channel: 'somechannel', resolver: 'custom'),
+      );
+      expect(refused.code, 'endpoint_failed');
+      expect(refused.message, contains('a:server_error'));
+      expect(twitch.mock.count('GET /b/live/somechannel'), 0);
+
+      await client.configureResolvers(
+        endpoints: endpoints,
+        policy: const ResolverPolicy(autoFailover: true, maxRetries: 0),
+      );
+      final source = await client.resolve(
+        channel: 'somechannel',
+        resolver: 'custom',
+      );
+      expect(source.recovery.endpointId, 'b');
+      expect(source.recovery.failoverFrom, ['a:server_error']);
+      expect(source.recovery.attempts, 2);
+      expect(source.sourceUri, contains('/b/live/somechannel'));
+
+      final report = await client.checkEndpoints();
+      final a = report.endpoints.firstWhere((e) => e.id == 'a');
+      final b = report.endpoints.firstWhere((e) => e.id == 'b');
+      expect(a.lastError, 'server_error');
+      expect(a.failures, greaterThanOrEqualTo(1));
+      expect(b.state, 'closed');
+      expect(b.successes, 1);
+    });
+
+    test('a manual selection is tried first', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      twitch.mock.routes['GET /a/live/somechannel'] = _playlist(_master);
+      twitch.mock.routes['GET /b/live/somechannel'] = _playlist(_master);
+      await client.configureResolvers(
+        endpoints: [
+          ResolverEndpointProfile(
+            id: 'a',
+            url: '${twitch.base}/a',
+            priority: 1,
+          ),
+          ResolverEndpointProfile(
+            id: 'b',
+            url: '${twitch.base}/b',
+            priority: 2,
+          ),
+        ],
+        policy: const ResolverPolicy(maxRetries: 0),
+      );
+      await client.selectEndpoint('b');
+      final picked = await client.resolve(
+        channel: 'somechannel',
+        resolver: 'custom',
+      );
+      expect(picked.recovery.endpointId, 'b');
+      expect(twitch.mock.count('GET /a/live/somechannel'), 0);
+
+      await client.selectEndpoint(null);
+      final back = await client.resolve(
+        channel: 'somechannel',
+        resolver: 'custom',
+      );
+      expect(back.recovery.endpointId, 'a');
+    });
+
+    test(
+      'the circuit opens after repeated failures and stops the traffic',
+      () async {
+        final twitch = await _Twitch.start();
+        final client = await _newClient(twitch, _Vault());
+        twitch.mock.routes['GET /a/live/somechannel'] = (s, r) =>
+            _reply(r, 500, {'status': 500});
+        await client.configureResolvers(
+          endpoints: [
+            ResolverEndpointProfile(id: 'a', url: '${twitch.base}/a'),
+          ],
+          policy: const ResolverPolicy(
+            maxRetries: 0,
+            failureThreshold: 1,
+            cooldown: Duration(minutes: 5),
+          ),
+        );
+        expect(
+          (await _fails(
+            client.resolve(channel: 'somechannel', resolver: 'custom'),
+          )).code,
+          'endpoint_failed',
+        );
+        final report = await client.checkEndpoints();
+        expect(report.endpoints.single.state, 'open');
+        expect(report.endpoints.single.consecutiveFailures, 1);
+        expect(
+          report.endpoints.single.cooldownRemaining.inMilliseconds,
+          greaterThan(0),
+        );
+
+        expect(
+          (await _fails(
+            client.resolve(channel: 'somechannel', resolver: 'custom'),
+          )).code,
+          'circuit_open',
+        );
+        expect(twitch.mock.count('GET /a/live/somechannel'), 1);
+      },
+    );
+
+    test(
+      'endpoint health is only probed while the provider is active',
+      () async {
+        final twitch = await _Twitch.start();
+        final client = await _newClient(twitch, _Vault());
+        twitch.mock.routes['GET /health'] = (s, r) =>
+            _reply(r, 200, 'ok', type: 'text/plain');
+        await client.configureResolvers(
+          endpoints: [
+            ResolverEndpointProfile(
+              id: 'a',
+              url: twitch.base,
+              healthUrl: '${twitch.base}/health',
+            ),
+          ],
+        );
+
+        final idle = await client.checkEndpoints(probe: true);
+        expect(idle.providerActive, isFalse);
+        expect(idle.checked, isFalse);
+        expect(twitch.mock.count('GET /health'), 0);
+
+        expect((await client.setProviderActive(true)).providerActive, isTrue);
+        final active = await client.checkEndpoints(probe: true);
+        expect(active.providerActive, isTrue);
+        expect(active.checked, isTrue);
+        expect(active.endpoints.single.state, 'closed');
+        expect(twitch.mock.count('GET /health'), 1);
+        final probe = twitch.mock.where('GET /health').single;
+        expect(probe.headers.containsKey('authorization'), isFalse);
+        expect(probe.headers.containsKey('client-id'), isFalse);
+
+        expect((await client.setProviderActive(false)).providerActive, isFalse);
+        expect((await client.checkEndpoints(probe: true)).checked, isFalse);
+        expect(twitch.mock.count('GET /health'), 1);
+      },
+    );
+
+    test('direct playback needs authorization and a provider', () async {
+      final twitch = await _Twitch.start();
+      final off = await _newClient(twitch, _Vault());
+      expect(
+        (await _fails(
+          off.resolve(channel: 'somechannel', resolver: 'direct'),
+        )).code,
+        'authorization_required',
+      );
+      final on = await _newClient(twitch, _Vault(), direct: true);
+      expect(
+        (await _fails(
+          on.resolve(channel: 'somechannel', resolver: 'direct'),
+        )).code,
+        'direct_unavailable',
+      );
+      expect(twitch.mock.seen, isEmpty);
+    });
+
+    test(
+      'the virtual-clock load scenarios deliver every message in order',
+      () async {
+        final twitch = await _Twitch.start();
+        final client = await _newClient(twitch, _Vault());
+        for (final rate in [10, 50, 100, 250, 500]) {
+          final report = await client.runChatLoadTest(
+            ratePerSecond: rate,
+            duration: const Duration(seconds: 2),
+          );
+          expect(report.ratePerSec, rate);
+          expect(report.produced, closeTo(rate * 2, 2), reason: '$rate/s');
+          expect(report.delivered, report.produced, reason: '$rate/s');
+          expect(report.droppedMessages, 0, reason: '$rate/s');
+          expect(report.ordered, isTrue, reason: '$rate/s');
+          expect(report.maxLatency.inMilliseconds, lessThanOrEqualTo(100));
+        }
+        expect(
+          (await _fails(client.runChatLoadTest(ratePerSecond: 0))).code,
+          'invalid_request',
+        );
+      },
+    );
+  });
+
+  group('native chat', skip: _skip, () {
+    test(
+      'joining subscribes to every chat type and delivers messages in order',
+      () async {
+        final rig = await _Rig.start();
+        final client = rig.client;
+        final session = await client.joinChat('SomeChannel');
+        expect(session.channel, 'somechannel');
+        expect(session.broadcasterId, '100');
+        expect(session.displayName, 'SomeChannel');
+        expect(session.sessionId, 'chat-${session.generation}');
+
+        await _until(
+          () => rig.mock.count('POST /helix/eventsub/subscriptions') == 5,
+          reason: 'five subscriptions',
+        );
+        final bodies = rig.mock
+            .where('POST /helix/eventsub/subscriptions')
+            .map((s) => s.json)
+            .toList();
+        expect(
+          {for (final b in bodies) b['type']},
+          {
+            'channel.chat.message',
+            'channel.chat.message_delete',
+            'channel.chat.clear',
+            'channel.chat.clear_user_messages',
+            'channel.chat.notification',
+          },
+        );
+        for (final body in bodies) {
+          expect(body['version'], '1');
+          expect(body['condition'], {
+            'broadcaster_user_id': '100',
+            'user_id': '42',
+          });
+          expect(body['transport'], {
+            'method': 'websocket',
+            'session_id': 'sess-1',
+          });
+        }
+        await _until(
+          () => rig.sessions.any((e) => e.state == 'connected'),
+          reason: 'connected',
+        );
+
+        final socket = rig.mock.sockets.single;
+        socket.send(
+          _chat(
+            'm1',
+            'hello Kappa @bob see https://example.org/x ??',
+            fragments: [
+              {'type': 'text', 'text': 'hello '},
+              {
+                'type': 'emote',
+                'text': 'Kappa',
+                'emote': {
+                  'id': '25',
+                  'emote_set_id': '0',
+                  'owner_id': '0',
+                  'format': ['static'],
+                },
+              },
+              {'type': 'text', 'text': ' '},
+              {
+                'type': 'mention',
+                'text': '@bob',
+                'mention': {
+                  'user_id': '8',
+                  'user_login': 'bob',
+                  'user_name': 'Bob',
+                },
+              },
+              {'type': 'text', 'text': ' see https://example.org/x '},
+              {
+                'type': 'gif',
+                'text': '',
+                'gif': {
+                  'id': 'g1',
+                  'asset': 'https://cdn.example/g1.gif',
+                  'width': 64,
+                  'height': 48,
+                },
+              },
+              {'type': 'future_thing', 'text': '??'},
+            ],
+          ),
+        );
+        await _until(() => rig.messages.length == 1, reason: 'first message');
+        final message = rig.messages.single;
+        expect(message.id, 'm1');
+        expect(message.channelLogin, 'somechannel');
+        expect(message.login, 'alice');
+        expect(message.displayName, 'Alice');
+        expect(message.color, '#FF0000');
+        expect(message.badges.single.setId, 'moderator');
+        expect(
+          message.fragments.whereType<EmoteChatFragment>().single,
+          isA<EmoteChatFragment>()
+              .having((e) => e.id, 'id', '25')
+              .having(
+                (e) => e.url,
+                'url',
+                'https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/2.0',
+              )
+              .having((e) => e.animated, 'animated', false),
+        );
+        expect(
+          message.fragments.whereType<MentionChatFragment>().single.login,
+          'bob',
+        );
+        expect(
+          message.fragments.whereType<LinkChatFragment>().single.url,
+          'https://example.org/x',
+        );
+        expect(
+          message.fragments.whereType<GifChatFragment>().single,
+          isA<GifChatFragment>()
+              .having((g) => g.asset, 'asset', 'https://cdn.example/g1.gif')
+              .having((g) => g.width, 'width', 64),
+        );
+        expect(
+          message.fragments.whereType<UnknownChatFragment>().single,
+          isA<UnknownChatFragment>()
+              .having((u) => u.rawType, 'rawType', 'future_thing')
+              .having((u) => u.fallbackText, 'fallbackText', '??'),
+        );
+
+        for (var i = 2; i <= 6; i++) {
+          socket.send(_chat('m$i', 'message $i'));
+        }
+        final duplicate = _chat('dup', 'only once');
+        socket.send(duplicate);
+        socket.send(duplicate);
+        socket.send(_chat('m7', 'last'));
+        await _until(() => rig.messages.length == 8, reason: 'eight messages');
+        expect(rig.messages.map((m) => m.id), [
+          'm1',
+          'm2',
+          'm3',
+          'm4',
+          'm5',
+          'm6',
+          'dup',
+          'm7',
+        ]);
+
+        socket.send(
+          _notification('channel.chat.message_delete', {
+            'broadcaster_user_id': '100',
+            'target_user_id': '7',
+            'target_user_login': 'alice',
+            'message_id': 'm2',
+          }),
+        );
+        socket.send(
+          _notification('channel.chat.clear_user_messages', {
+            'broadcaster_user_id': '100',
+            'target_user_id': '7',
+            'target_user_login': 'alice',
+          }),
+        );
+        socket.send(
+          _notification('channel.chat.clear', {'broadcaster_user_id': '100'}),
+        );
+        socket.send(
+          _notification('channel.chat.notification', {
+            'broadcaster_user_id': '100',
+            'chatter_user_id': '7',
+            'chatter_user_login': 'alice',
+            'chatter_user_name': 'Alice',
+            'notice_type': 'sub',
+            'system_message': 'Alice subscribed',
+            'message_id': 'n1',
+            'message': {'text': '', 'fragments': <Object>[]},
+          }),
+        );
+        await _until(() => rig.items.length == 12, reason: 'retained events');
+        final tail = rig.items.skip(8).toList();
+        expect(
+          tail[0],
+          isA<ChatDeletionItem>().having((i) => i.messageId, 'messageId', 'm2'),
+        );
+        expect(
+          tail[1],
+          isA<ChatClearItem>().having((i) => i.userId, 'userId', '7'),
+        );
+        expect(
+          tail[2],
+          isA<ChatClearItem>().having((i) => i.clearsAll, 'clearsAll', true),
+        );
+        expect(
+          tail[3],
+          isA<ChatNoticeItem>().having(
+            (i) => i.noticeType,
+            'noticeType',
+            'sub',
+          ),
+        );
+
+        final metrics = await client.chatMetrics();
+        expect(metrics.duplicates, 1);
+        expect(metrics.droppedMessages, 0);
+        expect(client.staleEventsDropped, 0);
+      },
+    );
+
+    test(
+      'a silent socket is replaced and the new one is subscribed again',
+      () async {
+        final rig = await _Rig.start(
+          onSocket: (mock, conn) {
+            final n = mock.sockets.length;
+            conn.send(_welcome('sess-$n', keepalive: n == 1 ? 1 : 10));
+          },
+        );
+        await rig.client.joinChat('somechannel');
+        await _until(
+          () => rig.mock.count('POST /helix/eventsub/subscriptions') == 10,
+          timeout: const Duration(seconds: 30),
+          reason: 'subscriptions after the keepalive timeout',
+        );
+        final bodies = rig.mock
+            .where('POST /helix/eventsub/subscriptions')
+            .map((s) => s.json)
+            .toList();
+        expect(
+          bodies.skip(5).map((b) => (b['transport'] as Map)['session_id']),
+          everyElement('sess-2'),
+        );
+        await _until(
+          () => rig.sessions.where((e) => e.state == 'connected').length >= 2,
+          reason: 'connected again',
+        );
+        expect(rig.sessions.map((e) => e.state), contains('reconnecting'));
+        await _until(
+          () => rig.mock.sockets.first.closed,
+          reason: 'first closed',
+        );
+        final metrics = await rig.client.chatMetrics();
+        expect(metrics.keepaliveTimeouts, 1);
+        expect(metrics.reconnects, greaterThanOrEqualTo(1));
+
+        rig.mock.sockets.last.send(_chat('after', 'back again'));
+        await _until(() => rig.messages.length == 1, reason: 'message after');
+      },
+    );
+
+    test(
+      'a reconnect handoff keeps one stream without subscribing again',
+      () async {
+        final rig = await _Rig.start(
+          onSocket: (mock, conn) {
+            // The replacement socket is welcomed by the test itself.
+            if (mock.sockets.length == 1) conn.send(_welcome('sess-1'));
+          },
+        );
+        await rig.client.joinChat('somechannel');
+        await _until(
+          () => rig.sessions.any((e) => e.state == 'connected'),
+          reason: 'connected',
+        );
+        final first = rig.mock.sockets.single;
+        first.send(_chat('a1', 'before'));
+        await _until(() => rig.messages.length == 1, reason: 'before');
+
+        first.send({
+          'metadata': {
+            'message_id': 'rc-1',
+            'message_type': 'session_reconnect',
+          },
+          'payload': {
+            'session': {
+              'id': 'sess-1',
+              'status': 'reconnecting',
+              'keepalive_timeout_seconds': null,
+              'reconnect_url': 'ws://127.0.0.1:${rig.mock.port}/ws?handoff=1',
+            },
+          },
+        });
+        await _until(
+          () => rig.mock.sockets.length == 2,
+          reason: 'second socket',
+        );
+        final second = rig.mock.sockets.last;
+
+        // A notification that is still in flight on the old socket is delivered...
+        final inFlight = _chat('x1', 'in flight');
+        first.send(inFlight);
+        await _until(() => rig.messages.length == 2, reason: 'in flight');
+        // ...and the copy on the new socket is recognised as a duplicate.
+        second.send(inFlight);
+        second.send(_welcome('sess-1'));
+        second.send(_chat('b1', 'after'));
+        await _until(() => rig.messages.length == 3, reason: 'after');
+        await _until(() => first.closed, reason: 'old socket closed');
+
+        expect(rig.messages.map((m) => m.id), ['a1', 'x1', 'b1']);
+        expect(rig.mock.count('POST /helix/eventsub/subscriptions'), 5);
+        expect(rig.sessions.where((e) => e.state == 'error'), isEmpty);
+        expect((await rig.client.chatMetrics()).duplicates, 1);
+      },
+    );
+
+    test('switching channels closes the old socket first', () async {
+      final rig = await _Rig.start();
+      final first = await rig.client.joinChat('somechannel');
+      await _until(
+        () => rig.sessions.any((e) => e.state == 'connected'),
+        reason: 'connected',
+      );
+      final oldSocket = rig.mock.sockets.single;
+      oldSocket.send(_chat('old1', 'first channel'));
+      await _until(() => rig.messages.length == 1, reason: 'first message');
+
+      final second = await rig.client.joinChat('otherchan');
+      expect(second.sessionId, isNot(first.sessionId));
+      expect(second.broadcasterId, '200');
+      expect(rig.client.chatSession?.channel, 'otherchan');
+      await _until(() => oldSocket.closed, reason: 'old socket closed');
+      expect(
+        rig.sessions.any(
+          (e) =>
+              e.sessionId == first.sessionId &&
+              e.state == 'closed' &&
+              e.detail == 'switched',
+        ),
+        isTrue,
+      );
+
+      await _until(
+        () => rig.mock.count('POST /helix/eventsub/subscriptions') == 10,
+        reason: 'second subscriptions',
+      );
+      final bodies = rig.mock
+          .where('POST /helix/eventsub/subscriptions')
+          .map((s) => s.json)
+          .skip(5);
+      for (final body in bodies) {
+        expect((body['condition'] as Map)['broadcaster_user_id'], '200');
+        expect((body['transport'] as Map)['session_id'], 'sess-2');
+      }
+      await _until(
+        () => rig.sessions.any(
+          (e) => e.sessionId == second.sessionId && e.state == 'connected',
+        ),
+        reason: 'second connected',
+      );
+      rig.mock.sockets.last.send(_chat('new1', 'second channel'));
+      await _until(() => rig.messages.length == 2, reason: 'second message');
+      expect(rig.batches.last.sessionId, second.sessionId);
+
+      // A join that cannot start keeps the running session.
+      expect(
+        (await _fails(rig.client.joinChat('nosuchuser'))).code,
+        'not_found',
+      );
+      expect(rig.client.chatSession?.sessionId, second.sessionId);
+      expect(rig.mock.sockets.last.closed, isFalse);
+    });
+
+    test(
+      'a refused required subscription ends the session without a loop',
+      () async {
+        final rig = await _Rig.start();
+        rig.twitch.subscriptionStatus['channel.chat.message'] = 403;
+        await rig.client.joinChat('somechannel');
+        await _until(
+          () => rig.sessions.any((e) => e.state == 'error'),
+          reason: 'error state',
+        );
+        await _until(
+          () => rig.client.chatSession == null,
+          reason: 'session ended',
+        );
+        expect(
+          rig.sessions.firstWhere((e) => e.state == 'error').detail,
+          contains('forbidden'),
+        );
+        await Future<void>.delayed(const Duration(seconds: 3));
+        expect(rig.mock.sockets, hasLength(1));
+        expect(rig.sessions.last.state, 'closed');
+      },
+    );
+
+    test('a revoked chat subscription ends the session', () async {
+      final rig = await _Rig.start();
+      await rig.client.joinChat('somechannel');
+      await _until(
+        () => rig.sessions.any((e) => e.state == 'connected'),
+        reason: 'connected',
+      );
+      rig.mock.sockets.single.send({
+        'metadata': {
+          'message_id': 'rev-1',
+          'message_type': 'revocation',
+          'subscription_type': 'channel.chat.message',
+        },
+        'payload': {
+          'subscription': {
+            'type': 'channel.chat.message',
+            'status': 'authorization_revoked',
+          },
+        },
+      });
+      await _until(
+        () => rig.sessions.any((e) => e.state == 'error'),
+        reason: 'revocation error',
+      );
+      await _until(
+        () => rig.client.chatSession == null,
+        reason: 'session ended',
+      );
+    });
+
+    test('a synthetic burst is delivered completely and in order', () async {
+      final rig = await _Rig.start();
+      await rig.client.joinChat('somechannel');
+      await _until(
+        () => rig.sessions.any((e) => e.state == 'connected'),
+        reason: 'connected',
+      );
+      expect(await rig.client.injectSyntheticChat(1000), 1000);
+      await _until(
+        () => rig.messages.length == 1000,
+        timeout: const Duration(seconds: 30),
+        reason: 'all synthetic messages',
+      );
+      final numbers = [
+        for (final m in rig.messages) int.parse(m.id.split('-').last),
+      ];
+      expect(numbers.toSet(), hasLength(1000));
+      for (var i = 1; i < numbers.length; i++) {
+        expect(numbers[i], greaterThan(numbers[i - 1]));
+      }
+      expect(
+        rig.messages.any((m) => m.text.contains(RegExp(r'[^\x00-\x7F]'))),
+        isTrue,
+      );
+      final metrics = await rig.client.chatMetrics();
+      expect(metrics.droppedMessages, 0);
+      expect(metrics.maxQueueDepth, greaterThan(0));
+    });
+
+    test('leaving chat closes the socket and reports the end', () async {
+      final rig = await _Rig.start();
+      await rig.client.joinChat('somechannel');
+      await _until(
+        () => rig.sessions.any((e) => e.state == 'connected'),
+        reason: 'connected',
+      );
+      await rig.client.leaveChat();
+      expect(rig.client.chatSession, isNull);
+      await _until(
+        () => rig.mock.sockets.single.closed,
+        reason: 'socket closed',
+      );
+      await _until(
+        () => rig.sessions.any((e) => e.state == 'closed'),
+        reason: 'closed event',
+      );
+      expect(
+        (await _fails(rig.client.injectSyntheticChat(1))).code,
+        'not_joined',
+      );
+    });
+  });
+}
+
+// ----------------------------------------------------------------- test doubles
+
+final class _Vault implements TwitchVault {
+  _Vault([this.value]);
+
+  String? value;
+  int reads = 0;
+  bool failWrites = false;
+  final writes = <String?>[];
+
+  @override
+  Future<String?> read() async {
+    reads++;
+    return value;
+  }
+
+  @override
+  Future<void> write(String? next) async {
+    if (failWrites) throw StateError('vault unavailable');
+    writes.add(next);
+    value = next;
+  }
+}
+
+Map<String, dynamic> _record(_Vault vault) =>
+    (jsonDecode(vault.value!) as Map).cast<String, dynamic>();
+
+final class _Seen {
+  _Seen(this.method, this.uri, this.headers, this.body);
+
+  final String method;
+  final Uri uri;
+  final Map<String, String> headers;
+  final String body;
+
+  String get route => '$method ${uri.path}';
+  Map<String, String> get form => Uri.splitQueryString(body);
+  Map<String, dynamic> get json =>
+      (jsonDecode(body) as Map).cast<String, dynamic>();
+}
+
+typedef _Route = FutureOr<void> Function(_Seen seen, HttpResponse response);
+
+Future<void> _reply(
+  HttpResponse response,
+  int status,
+  Object? body, {
+  String type = 'application/json',
+}) async {
+  response.statusCode = status;
+  response.headers.contentType = ContentType.parse(type);
+  if (body != null) response.write(body is String ? body : jsonEncode(body));
+  await response.close();
+}
+
+_Route _playlist(String text) =>
+    (seen, response) =>
+        _reply(response, 200, text, type: 'application/vnd.apple.mpegurl');
+
+final class _Conn {
+  _Conn(this.socket, this.uri) {
+    socket.listen(
+      (message) => received.add('$message'),
+      onDone: () => closed = true,
+      onError: (Object _) => closed = true,
+    );
+  }
+
+  final WebSocket socket;
+  final Uri uri;
+  final received = <String>[];
+  bool closed = false;
+
+  void send(Map<String, Object?> frame) {
+    if (!closed) socket.add(jsonEncode(frame));
+  }
+}
+
+/// A localhost server for HTTP routes and one WebSocket endpoint. Nothing
+/// leaves the machine.
+final class _Mock {
+  _Mock._(this.server);
+
+  final HttpServer server;
+  final seen = <_Seen>[];
+  final routes = <String, _Route>{};
+  final sockets = <_Conn>[];
+  void Function(_Mock mock, _Conn conn)? onSocket;
+
+  static Future<_Mock> start() async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final mock = _Mock._(server);
+    server.listen(mock._handle);
+    addTearDown(() => server.close(force: true));
+    return mock;
+  }
+
+  int get port => server.port;
+  String get base => 'http://127.0.0.1:$port';
+  String get wsUrl => 'ws://127.0.0.1:$port/ws';
+
+  List<_Seen> where(String route) =>
+      seen.where((s) => s.route == route).toList();
+  int count(String route) => where(route).length;
+
+  Future<void> _handle(HttpRequest request) async {
+    try {
+      if (WebSocketTransformer.isUpgradeRequest(request)) {
+        final socket = await WebSocketTransformer.upgrade(request);
+        final conn = _Conn(socket, request.uri);
+        sockets.add(conn);
+        onSocket?.call(this, conn);
+        return;
+      }
+      final body = await utf8.decoder.bind(request).join();
+      final headers = <String, String>{};
+      request.headers.forEach(
+        (name, values) => headers[name.toLowerCase()] = values.join(', '),
+      );
+      final record = _Seen(request.method, request.uri, headers, body);
+      seen.add(record);
+      final route = routes[record.route];
+      if (route == null) {
+        await _reply(request.response, 404, {
+          'status': 404,
+          'message': 'no route',
+        });
+        return;
+      }
+      await route(record, request.response);
+    } catch (_) {
+      try {
+        await request.response.close();
+      } catch (_) {}
+    }
+  }
+}
+
+/// Twitch's OAuth and Helix surfaces, reduced to what the core calls.
+final class _Twitch {
+  _Twitch._(this.mock);
+
+  /// Long enough to look like a token to the core's redaction.
+  static const tail = 'SECRETSECRETSECRETSECRET';
+  static const scopes = [
+    'user:read:chat',
+    'user:write:chat',
+    'user:read:follows',
+  ];
+
+  final _Mock mock;
+  final validAccess = <String>{};
+  final subscriptionStatus = <String, int>{};
+  // login -> (id, display name)
+  final channels = <String, (String, String)>{
+    'somechannel': ('100', 'SomeChannel'),
+    'otherchan': ('200', 'OtherChan'),
+  };
+  int issued = 0;
+  int refreshes = 0;
+  int devicePolls = 0;
+  int pendingPolls = 1;
+  bool refreshFails = false;
+  bool rejectAllHelix = false;
+  String? badRequestMessage;
+  Completer<void>? usersGate;
+
+  String get base => mock.base;
+
+  static Future<_Twitch> start() async {
+    final twitch = _Twitch._(await _Mock.start());
+    twitch._install();
+    return twitch;
+  }
+
+  Map<String, Object?> _tokens() {
+    issued++;
+    final access = 'access-$issued-$tail';
+    validAccess.add(access);
+    return {
+      'access_token': access,
+      'refresh_token': 'refresh-$issued-$tail',
+      'expires_in': 14400,
+      'scope': scopes,
+      'token_type': 'bearer',
+    };
+  }
+
+  bool _authorized(_Seen seen) {
+    if (rejectAllHelix) return false;
+    final token = (seen.headers['authorization'] ?? '').replaceFirst(
+      'Bearer ',
+      '',
+    );
+    return validAccess.contains(token);
+  }
+
+  Future<void> _unauthorized(HttpResponse response) =>
+      _reply(response, 401, {'status': 401, 'message': 'Invalid OAuth token'});
+
+  void _install() {
+    final routes = mock.routes;
+    routes['POST /oauth2/device'] = (seen, response) => _reply(response, 200, {
+      'device_code': 'device-code-$tail',
+      'user_code': 'ABCDEFGH',
+      'verification_uri': 'https://www.twitch.tv/activate?device-code=ABCDEFGH',
+      'expires_in': 600,
+      'interval': 1,
+    });
+    routes['POST /oauth2/token'] = (seen, response) {
+      switch (seen.form['grant_type']) {
+        case 'refresh_token':
+          refreshes++;
+          if (refreshFails) {
+            return _reply(response, 400, {
+              'status': 400,
+              'message': 'Invalid refresh token',
+            });
+          }
+          return _reply(response, 200, _tokens());
+        case 'authorization_code':
+          return _reply(response, 200, _tokens());
+        default:
+          devicePolls++;
+          if (devicePolls <= pendingPolls) {
+            return _reply(response, 400, {
+              'status': 400,
+              'message': 'authorization_pending',
+            });
+          }
+          return _reply(response, 200, _tokens());
+      }
+    };
+    routes['GET /oauth2/validate'] = (seen, response) {
+      final token = (seen.headers['authorization'] ?? '').replaceFirst(
+        'OAuth ',
+        '',
+      );
+      if (!validAccess.contains(token)) return _unauthorized(response);
+      return _reply(response, 200, {
+        'client_id': 'testclient',
+        'login': 'viewer',
+        'user_id': '42',
+        'scopes': scopes,
+        'expires_in': 3600,
+      });
+    };
+    routes['POST /oauth2/revoke'] = (seen, response) =>
+        _reply(response, 200, null);
+
+    routes['GET /helix/users'] = (seen, response) async {
+      final gate = usersGate;
+      if (gate != null) await gate.future;
+      if (!_authorized(seen)) return _unauthorized(response);
+      final message = badRequestMessage;
+      if (message != null) {
+        return _reply(response, 400, {
+          'error': 'Bad Request',
+          'status': 400,
+          'message': message,
+        });
+      }
+      final logins = seen.uri.queryParametersAll['login'];
+      if (logins != null) {
+        return _reply(response, 200, {
+          'data': [
+            for (final login in logins.map((l) => l.toLowerCase()))
+              if (channels[login] case (final id, final name))
+                _user(id, login, name),
+          ],
+        });
+      }
+      return _reply(response, 200, {
+        'data': [_user('42', 'viewer', 'Viewer')],
+      });
+    };
+    routes['GET /helix/streams'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 200, {
+        'data': [
+          {
+            'id': 's1',
+            'user_id': '100',
+            'user_login': 'somechannel',
+            'user_name': 'SomeChannel',
+            'game_id': '509658',
+            'game_name': 'Just Chatting',
+            'type': 'live',
+            'title': 'Hello',
+            'viewer_count': 1234,
+            'started_at': '2024-01-02T03:04:05Z',
+            'language': 'en',
+            'thumbnail_url':
+                'https://static-cdn.jtvnw.net/previews-ttv/live_user_somechannel-{width}x{height}.jpg',
+            'tags': ['English'],
+            'is_mature': false,
+          },
+        ],
+        'pagination': {'cursor': 'next-page'},
+      });
+    };
+    routes['POST /helix/chat/messages'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 200, {
+        'data': [
+          {'message_id': 'sent-1', 'is_sent': true},
+        ],
+      });
+    };
+    routes['POST /helix/eventsub/subscriptions'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      final type = seen.json['type'] as String;
+      final status = subscriptionStatus[type];
+      if (status != null) {
+        return _reply(response, status, {
+          'status': status,
+          'message': 'refused',
+        });
+      }
+      return _reply(response, 202, {
+        'data': [
+          {'id': 'sub-$type', 'type': type, 'status': 'enabled'},
+        ],
+      });
+    };
+  }
+
+  static Map<String, Object?> _user(String id, String login, String name) => {
+    'id': id,
+    'login': login,
+    'display_name': name,
+    'type': '',
+    'broadcaster_type': '',
+    'description': '',
+    'profile_image_url': 'https://static-cdn.jtvnw.net/p.png',
+    'offline_image_url': '',
+    'created_at': '2020-01-02T03:04:05Z',
+  };
+}
+
+// ------------------------------------------------------------------- EventSub
+
+int _frameSeq = 0;
+
+Map<String, Object?> _welcome(String id, {int keepalive = 10}) => {
+  'metadata': {
+    'message_id': 'welcome-${_frameSeq++}',
+    'message_type': 'session_welcome',
+  },
+  'payload': {
+    'session': {
+      'id': id,
+      'status': 'connected',
+      'keepalive_timeout_seconds': keepalive,
+      'reconnect_url': null,
+    },
+  },
+};
+
+Map<String, Object?> _notification(
+  String type,
+  Map<String, Object?> event, {
+  String? id,
+}) => {
+  'metadata': {
+    'message_id': id ?? 'note-${_frameSeq++}',
+    'message_type': 'notification',
+    'subscription_type': type,
+  },
+  'payload': {
+    'subscription': {'type': type},
+    'event': event,
+  },
+};
+
+/// A `channel.chat.message` frame whose envelope id is `env-<id>`.
+Map<String, Object?> _chat(
+  String id,
+  String text, {
+  List<Map<String, Object?>>? fragments,
+}) => _notification('channel.chat.message', {
+  'broadcaster_user_id': '100',
+  'broadcaster_user_login': 'somechannel',
+  'chatter_user_id': '7',
+  'chatter_user_login': 'alice',
+  'chatter_user_name': 'Alice',
+  'message_id': id,
+  'message': {
+    'text': text,
+    'fragments':
+        fragments ??
+        [
+          {'type': 'text', 'text': text},
+        ],
+  },
+  'color': '#FF0000',
+  'badges': [
+    {'set_id': 'moderator', 'id': '1', 'info': ''},
+  ],
+  'message_type': 'text',
+}, id: 'env-$id');
+
+// --------------------------------------------------------------------- helpers
+
+Future<TwitchClient> _newClient(
+  _Twitch twitch,
+  _Vault vault, {
+  bool direct = false,
+  Map<String, Object?> options = const {},
+}) async {
+  final client = TwitchClient(
+    vault: vault,
+    clientId: 'testclient',
+    libraryPath: _library,
+    allowLocalOverrides: true,
+    directPlaybackEnabled: direct,
+    oauthBaseUrl: '${twitch.base}/oauth2',
+    helixBaseUrl: '${twitch.base}/helix',
+    eventsubUrl: twitch.mock.wsUrl,
+    options: options,
+  );
+  addTearDown(client.dispose);
+  await client.initialize();
+  return client;
+}
+
+Future<void> _signIn(TwitchClient client) async {
+  await client.startDeviceLogin();
+  expect((await client.pollDeviceLogin()).status, DeviceAuthStatus.pending);
+  expect((await client.pollDeviceLogin()).status, DeviceAuthStatus.authorized);
+  expect(client.authenticated, isTrue);
+}
+
+Future<TwitchException> _fails(Future<Object?> call) async {
+  try {
+    await call;
+  } on TwitchException catch (error) {
+    return error;
+  }
+  fail('expected a TwitchException');
+}
+
+Future<void> _until(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 15),
+  required String reason,
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) fail('timed out waiting for $reason');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+}
+
+/// A signed-in client wired to a mock whose WebSocket endpoint plays EventSub.
+final class _Rig {
+  _Rig(this.twitch, this.client);
+
+  final _Twitch twitch;
+  final TwitchClient client;
+  final batches = <ChatBatchEvent>[];
+  final sessions = <ChatSessionEvent>[];
+
+  _Mock get mock => twitch.mock;
+  List<ChatItem> get items => [for (final b in batches) ...b.items];
+  List<NormalizedChatMessage> get messages => [
+    for (final item in items)
+      if (item is ChatMessageItem) item.message,
+  ];
+
+  static Future<_Rig> start({
+    void Function(_Mock mock, _Conn conn)? onSocket,
+  }) async {
+    final twitch = await _Twitch.start();
+    twitch.mock.onSocket =
+        onSocket ??
+        (mock, conn) => conn.send(_welcome('sess-${mock.sockets.length}'));
+    final client = await _newClient(twitch, _Vault());
+    final rig = _Rig(twitch, client);
+    client.chatBatches.listen(rig.batches.add);
+    client.chatSessions.listen(rig.sessions.add);
+    await _signIn(client);
+    return rig;
+  }
+}

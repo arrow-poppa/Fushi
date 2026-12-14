@@ -1,0 +1,987 @@
+//! Helix client: rate-limit aware, bounded retries with exponential backoff and jitter, an
+//! 8 MiB response cap and HTTPS validation (plain http only for explicit local overrides).
+//!
+//! Follow/unfollow: Twitch removed the public `PUT`/`DELETE /users/follows` endpoints in
+//! 2023 and offers no supported public write endpoint, so those mutations return the
+//! structured `unsupported_by_helix_api` error. The follow *relationship* is read through
+//! `GET /channels/followed`.
+
+use crate::auth::AuthManager;
+use crate::config::{Ctx, MAX_BODY_BYTES};
+use crate::error::{TwError, TwResult, code};
+use crate::net::{
+    header_u64, is_retryable, join_base, map_reqwest_error, parse_json_body, parse_url,
+    read_limited, status_error,
+};
+use crate::util::{
+    backoff_ms, get_bool, get_str, get_str_list, get_u64, jitter_unit, lock, now_ms, valid_id,
+    valid_login,
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Tracks `Ratelimit-Remaining` / `Ratelimit-Reset` (epoch seconds) from the last response.
+#[derive(Debug, Default)]
+pub struct RateLimiter {
+    remaining: Option<u64>,
+    reset_at_ms: u64,
+}
+
+impl RateLimiter {
+    pub fn observe(&mut self, remaining: Option<u64>, reset_secs: Option<u64>) {
+        if remaining.is_some() {
+            self.remaining = remaining;
+        }
+        if let Some(reset) = reset_secs {
+            self.reset_at_ms = reset.saturating_mul(1000);
+        }
+    }
+
+    /// How long to hold the next request back. Zero unless the bucket is empty.
+    pub fn wait_ms(&self, now_ms: u64, max_wait_ms: u64) -> u64 {
+        match self.remaining {
+            Some(0) if self.reset_at_ms > now_ms => (self.reset_at_ms - now_ms).min(max_wait_ms),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Query(pub Vec<(String, String)>);
+
+impl Query {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, key: &str, value: impl Into<String>) -> &mut Self {
+        self.0.push((key.to_string(), value.into()));
+        self
+    }
+
+    pub fn opt(&mut self, key: &str, value: Option<String>) -> &mut Self {
+        if let Some(value) = value {
+            self.0.push((key.to_string(), value));
+        }
+        self
+    }
+
+    pub fn multi(&mut self, key: &str, values: &[String]) -> &mut Self {
+        for value in values {
+            self.0.push((key.to_string(), value.clone()));
+        }
+        self
+    }
+}
+
+pub struct Helix {
+    auth: Arc<AuthManager>,
+    limiter: Mutex<RateLimiter>,
+}
+
+fn build_url(ctx: &Ctx, path: &str, query: &[(String, String)]) -> TwResult<url::Url> {
+    let mut url = parse_url(
+        &join_base(&ctx.cfg.helix_base_url, path),
+        ctx.allow_local(),
+        false,
+    )?;
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (key, value) in query {
+            pairs.append_pair(key, value);
+        }
+    }
+    Ok(url)
+}
+
+fn jittered(ctx: &Ctx, attempt: u32) -> Duration {
+    Duration::from_millis(backoff_ms(
+        attempt,
+        ctx.cfg.retry_base_ms,
+        ctx.cfg.retry_cap_ms,
+        jitter_unit(),
+    ))
+}
+
+impl Helix {
+    pub fn new(auth: Arc<AuthManager>) -> Arc<Self> {
+        Arc::new(Self {
+            auth,
+            limiter: Mutex::new(RateLimiter::default()),
+        })
+    }
+
+    pub fn auth(&self) -> &Arc<AuthManager> {
+        &self.auth
+    }
+
+    pub async fn get(&self, ctx: &Ctx, path: &str, query: &[(String, String)]) -> TwResult<Value> {
+        self.send(ctx, Method::GET, path, query, None).await
+    }
+
+    pub async fn post_json(&self, ctx: &Ctx, path: &str, body: &Value) -> TwResult<Value> {
+        self.send(ctx, Method::POST, path, &[], Some(body)).await
+    }
+
+    async fn send(
+        &self,
+        ctx: &Ctx,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Option<&Value>,
+    ) -> TwResult<Value> {
+        let client_id = ctx.client_id()?.to_string();
+        let max_retries = ctx.cfg.max_retries;
+        let mut attempt: u32 = 0;
+        let mut refreshed = false;
+        loop {
+            let token = self.auth.access_token(ctx).await?;
+            let wait = lock(&self.limiter).wait_ms(now_ms(), ctx.cfg.rate_limit_max_wait_ms);
+            if wait > 0 {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            let url = build_url(ctx, path, query)?;
+            let mut request = ctx
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(&token)
+                .header("Client-Id", client_id.as_str());
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            let mut response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    let mapped = map_reqwest_error(&error);
+                    if is_retryable(&mapped) && attempt < max_retries {
+                        tokio::time::sleep(jittered(ctx, attempt)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(mapped);
+                }
+            };
+            let status = response.status().as_u16();
+            let remaining = header_u64(response.headers(), "ratelimit-remaining");
+            let reset = header_u64(response.headers(), "ratelimit-reset");
+            let retry_after = header_u64(response.headers(), "retry-after");
+            lock(&self.limiter).observe(remaining, reset);
+            let bytes = read_limited(&mut response, MAX_BODY_BYTES).await?;
+            match status {
+                200..=299 => return parse_json_body(&bytes),
+                401 if !refreshed => {
+                    refreshed = true;
+                    self.auth.on_unauthorized(ctx, &token).await?;
+                    continue;
+                }
+                429 => {
+                    let wait_ms = reset
+                        .map(|reset| reset.saturating_mul(1000).saturating_sub(now_ms()))
+                        .or_else(|| retry_after.map(|seconds| seconds.saturating_mul(1000)))
+                        .unwrap_or_else(|| jittered(ctx, attempt).as_millis() as u64)
+                        .min(ctx.cfg.rate_limit_max_wait_ms);
+                    if attempt < max_retries {
+                        tokio::time::sleep(Duration::from_millis(wait_ms.saturating_add(50))).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    let body = parse_json_body(&bytes).unwrap_or(Value::Null);
+                    return Err(status_error(status, &body, Some(wait_ms)));
+                }
+                500 | 502 | 503 | 504 if attempt < max_retries => {
+                    tokio::time::sleep(jittered(ctx, attempt)).await;
+                    attempt += 1;
+                    continue;
+                }
+                _ => {
+                    let body = parse_json_body(&bytes).unwrap_or(Value::Null);
+                    return Err(status_error(status, &body, None));
+                }
+            }
+        }
+    }
+
+    /// Runs a Helix operation. `None` means the op is not a Helix op.
+    pub async fn dispatch(&self, ctx: &Ctx, op: &str, req: &Value) -> Option<TwResult<Value>> {
+        let result = match op {
+            "current_user" => self.current_user(ctx).await,
+            "users" => self.users(ctx, req).await,
+            "followed_streams" => self.followed_streams(ctx, req).await,
+            "streams" => self.streams(ctx, req).await,
+            "top_categories" => self.top_categories(ctx, req).await,
+            "search_channels" => self.search_channels(ctx, req).await,
+            "search_categories" => self.search_categories(ctx, req).await,
+            "channel_profile" => self.channel_profile(ctx, req).await,
+            "follow_status" => self.follow_status(ctx, req).await,
+            "follow" | "unfollow" => Err(unsupported_follow()),
+            "videos" => self.videos(ctx, req).await,
+            "clips" => self.clips(ctx, req).await,
+            "send_chat_message" => self.send_chat_message(ctx, req).await,
+            _ => return None,
+        };
+        Some(result)
+    }
+
+    fn self_id(&self) -> TwResult<String> {
+        self.auth
+            .user_id()
+            .ok_or_else(|| TwError::with_message(code::UNAUTHORIZED, "not signed in"))
+    }
+
+    async fn current_user(&self, ctx: &Ctx) -> TwResult<Value> {
+        let response = self.get(ctx, "/users", &[]).await?;
+        match response["data"].get(0) {
+            Some(user) => Ok(norm_user(user)),
+            None => Err(TwError::new(code::NOT_FOUND)),
+        }
+    }
+
+    async fn users(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let ids = checked_ids(&get_str_list(req, "ids"), 100)?;
+        let logins = checked_logins(&get_str_list(req, "logins"), 100)?;
+        if ids.is_empty() && logins.is_empty() {
+            return Err(invalid("ids or logins are required"));
+        }
+        let mut query = Query::new();
+        query.multi("id", &ids).multi("login", &logins);
+        let response = self.get(ctx, "/users", &query.0).await?;
+        Ok(json!({"items": rows(&response, norm_user)}))
+    }
+
+    async fn followed_streams(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let user_id = self.self_id()?;
+        let mut query = Query::new();
+        query
+            .add("user_id", user_id)
+            .add("first", first(req))
+            .opt("after", cursor(req)?);
+        let response = self.get(ctx, "/streams/followed", &query.0).await?;
+        Ok(page(&response, norm_stream))
+    }
+
+    async fn streams(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let languages = get_str_list(req, "languages");
+        if languages.len() > 100
+            || languages
+                .iter()
+                .any(|l| l.len() > 8 || !l.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-'))
+        {
+            return Err(invalid("invalid language filter"));
+        }
+        let games = checked_ids(&get_str_list(req, "gameIds"), 100)?;
+        let user_ids = checked_ids(&get_str_list(req, "userIds"), 100)?;
+        let user_logins = checked_logins(&get_str_list(req, "userLogins"), 100)?;
+        let mut query = Query::new();
+        query
+            .add("type", "live")
+            .add("first", first(req))
+            .opt("after", cursor(req)?)
+            .multi("language", &languages)
+            .multi("game_id", &games)
+            .multi("user_id", &user_ids)
+            .multi("user_login", &user_logins);
+        let response = self.get(ctx, "/streams", &query.0).await?;
+        Ok(page(&response, norm_stream))
+    }
+
+    async fn top_categories(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let mut query = Query::new();
+        query.add("first", first(req)).opt("after", cursor(req)?);
+        let response = self.get(ctx, "/games/top", &query.0).await?;
+        Ok(page(&response, norm_category))
+    }
+
+    async fn search_channels(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let text = search_text(req)?;
+        let mut query = Query::new();
+        query
+            .add("query", text)
+            .add("first", first(req))
+            .opt("after", cursor(req)?);
+        if get_bool(req, "liveOnly") == Some(true) {
+            query.add("live_only", "true");
+        }
+        let response = self.get(ctx, "/search/channels", &query.0).await?;
+        Ok(page(&response, norm_search_channel))
+    }
+
+    async fn search_categories(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let text = search_text(req)?;
+        let mut query = Query::new();
+        query
+            .add("query", text)
+            .add("first", first(req))
+            .opt("after", cursor(req)?);
+        let response = self.get(ctx, "/search/categories", &query.0).await?;
+        Ok(page(&response, norm_category))
+    }
+
+    async fn channel_profile(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let mut query = Query::new();
+        match (get_str(req, "login"), get_str(req, "id")) {
+            (Some(login), _) if valid_login(&login) => {
+                query.add("login", login);
+            }
+            (None, Some(id)) if valid_id(&id) => {
+                query.add("id", id);
+            }
+            _ => return Err(invalid("a valid login or id is required")),
+        }
+        let users = self.get(ctx, "/users", &query.0).await?;
+        let user = users["data"]
+            .get(0)
+            .cloned()
+            .ok_or_else(|| TwError::new(code::NOT_FOUND))?;
+        let broadcaster_id = user["id"].as_str().unwrap_or("").to_string();
+        let mut channel_query = Query::new();
+        channel_query.add("broadcaster_id", broadcaster_id.clone());
+        let channel = self.get(ctx, "/channels", &channel_query.0).await?;
+        let mut stream_query = Query::new();
+        stream_query.add("user_id", broadcaster_id.clone());
+        let stream = self.get(ctx, "/streams", &stream_query.0).await?;
+        let live = stream["data"].get(0).map(norm_stream);
+        let following =
+            if get_bool(req, "includeFollow") == Some(true) && self.auth.user_id().is_some() {
+                Some(self.follow_relation(ctx, &broadcaster_id).await?)
+            } else {
+                None
+            };
+        Ok(json!({
+            "user": norm_user(&user),
+            "channel": norm_channel(channel["data"].get(0).unwrap_or(&Value::Null)),
+            "stream": live,
+            "isLive": live.is_some(),
+            "following": following,
+        }))
+    }
+
+    async fn follow_relation(&self, ctx: &Ctx, broadcaster_id: &str) -> TwResult<Value> {
+        let user_id = self.self_id()?;
+        let mut query = Query::new();
+        query
+            .add("user_id", user_id)
+            .add("broadcaster_id", broadcaster_id);
+        let response = self.get(ctx, "/channels/followed", &query.0).await?;
+        Ok(match response["data"].get(0) {
+            Some(row) => json!({"following": true, "followedAt": vo(row, "followed_at")}),
+            None => json!({"following": false, "followedAt": null}),
+        })
+    }
+
+    async fn follow_status(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let broadcaster = get_str(req, "broadcasterId")
+            .filter(|id| valid_id(id))
+            .ok_or_else(|| invalid("broadcasterId is required"))?;
+        self.follow_relation(ctx, &broadcaster).await
+    }
+
+    async fn videos(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let ids = checked_ids(&get_str_list(req, "ids"), 100)?;
+        let user_id = get_str(req, "userId");
+        let game_id = get_str(req, "gameId");
+        if ids.is_empty() && user_id.is_none() && game_id.is_none() {
+            return Err(invalid("ids, userId or gameId is required"));
+        }
+        for id in user_id.iter().chain(game_id.iter()) {
+            if !valid_id(id) {
+                return Err(invalid("invalid id"));
+            }
+        }
+        let mut query = Query::new();
+        query
+            .multi("id", &ids)
+            .opt("user_id", user_id)
+            .opt("game_id", game_id)
+            .add("first", first(req))
+            .opt("after", cursor(req)?)
+            .opt(
+                "type",
+                one_of(req, "type", &["all", "archive", "highlight", "upload"])?,
+            )
+            .opt("sort", one_of(req, "sort", &["time", "trending", "views"])?)
+            .opt(
+                "period",
+                one_of(req, "period", &["all", "day", "week", "month"])?,
+            )
+            .opt(
+                "language",
+                get_str(req, "language").filter(|l| l.len() <= 8),
+            );
+        let response = self.get(ctx, "/videos", &query.0).await?;
+        Ok(page(&response, norm_video))
+    }
+
+    async fn clips(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let ids = checked_ids(&get_str_list(req, "ids"), 100)?;
+        let broadcaster = get_str(req, "broadcasterId");
+        let game_id = get_str(req, "gameId");
+        if ids.is_empty() && broadcaster.is_none() && game_id.is_none() {
+            return Err(invalid("ids, broadcasterId or gameId is required"));
+        }
+        for id in broadcaster.iter().chain(game_id.iter()) {
+            if !valid_id(id) {
+                return Err(invalid("invalid id"));
+            }
+        }
+        let mut query = Query::new();
+        query
+            .multi("id", &ids)
+            .opt("broadcaster_id", broadcaster)
+            .opt("game_id", game_id)
+            .add("first", first(req))
+            .opt("after", cursor(req)?)
+            .opt("started_at", timestamp(req, "startedAt")?)
+            .opt("ended_at", timestamp(req, "endedAt")?);
+        let response = self.get(ctx, "/clips", &query.0).await?;
+        Ok(page(&response, norm_clip))
+    }
+
+    async fn send_chat_message(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let sender = self.self_id()?;
+        let broadcaster = get_str(req, "broadcasterId")
+            .filter(|id| valid_id(id))
+            .ok_or_else(|| invalid("broadcasterId is required"))?;
+        let message = req
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| invalid("message is required"))?;
+        if message.chars().count() > 500 {
+            return Err(invalid("message is longer than 500 characters"));
+        }
+        let mut body = json!({
+            "broadcaster_id": broadcaster,
+            "sender_id": sender,
+            "message": message,
+        });
+        if let Some(parent) = get_str(req, "replyParentMessageId") {
+            if !valid_id(&parent) {
+                return Err(invalid("invalid replyParentMessageId"));
+            }
+            body["reply_parent_message_id"] = json!(parent);
+        }
+        let response = self.post_json(ctx, "/chat/messages", &body).await?;
+        let row = response["data"].get(0).unwrap_or(&Value::Null);
+        Ok(json!({
+            "messageId": vo(row, "message_id"),
+            "isSent": vb(row, "is_sent"),
+            "dropReason": row.get("drop_reason").filter(|r| !r.is_null()).map(|r| json!({
+                "code": vs(r, "code"),
+                "message": vs(r, "message"),
+            })),
+        }))
+    }
+}
+
+pub fn unsupported_follow() -> TwError {
+    TwError::with_message(
+        code::UNSUPPORTED_BY_HELIX,
+        "Twitch removed the public Helix follow and unfollow endpoints in 2023; following must be done on twitch.tv",
+    )
+}
+
+fn invalid(message: &str) -> TwError {
+    TwError::with_message(code::INVALID_REQUEST, message)
+}
+
+fn first(req: &Value) -> String {
+    get_u64(req, "first")
+        .unwrap_or(20)
+        .clamp(1, 100)
+        .to_string()
+}
+
+fn cursor(req: &Value) -> TwResult<Option<String>> {
+    match get_str(req, "after") {
+        Some(value)
+            if value.len() <= 512
+                && value.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'=' | b'_' | b'-' | b'+' | b'/' | b'.')
+                }) =>
+        {
+            Ok(Some(value))
+        }
+        Some(_) => Err(invalid("invalid cursor")),
+        None => Ok(None),
+    }
+}
+
+fn search_text(req: &Value) -> TwResult<String> {
+    let text = get_str(req, "query").ok_or_else(|| invalid("query is required"))?;
+    if text.chars().count() > 100 {
+        return Err(invalid("query is too long"));
+    }
+    Ok(text)
+}
+
+fn one_of(req: &Value, key: &str, allowed: &[&str]) -> TwResult<Option<String>> {
+    match get_str(req, key) {
+        Some(value) if allowed.contains(&value.as_str()) => Ok(Some(value)),
+        Some(_) => Err(invalid(&format!("unsupported {key}"))),
+        None => Ok(None),
+    }
+}
+
+fn timestamp(req: &Value, key: &str) -> TwResult<Option<String>> {
+    match get_str(req, key) {
+        Some(value)
+            if value.len() <= 32
+                && value.bytes().all(|b| {
+                    b.is_ascii_digit() || matches!(b, b'T' | b'Z' | b':' | b'-' | b'+' | b'.')
+                }) =>
+        {
+            Ok(Some(value))
+        }
+        Some(_) => Err(invalid(&format!("invalid {key}"))),
+        None => Ok(None),
+    }
+}
+
+fn checked_ids(values: &[String], max: usize) -> TwResult<Vec<String>> {
+    if values.len() > max || values.iter().any(|v| !valid_id(v)) {
+        return Err(invalid("invalid id list"));
+    }
+    Ok(values.to_vec())
+}
+
+fn checked_logins(values: &[String], max: usize) -> TwResult<Vec<String>> {
+    if values.len() > max || values.iter().any(|v| !valid_login(v)) {
+        return Err(invalid("invalid login list"));
+    }
+    Ok(values.to_vec())
+}
+
+// ---------------------------------------------------------------------- normalization
+
+fn vs(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn vo(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn vi(value: &Value, key: &str) -> i64 {
+    value.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn vb(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn vtags(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Helix thumbnail templates use `{width}x{height}` (streams) or `%{width}x%{height}` (videos).
+/// Both are normalized to `{width}x{height}` for the Dart side to fill in.
+pub fn thumbnail_template(url: &str) -> String {
+    url.replace("%{width}", "{width}")
+        .replace("%{height}", "{height}")
+}
+
+/// Parses Helix video durations such as `3h2m1s`.
+pub fn parse_duration_secs(text: &str) -> u64 {
+    let mut total: u64 = 0;
+    let mut number: u64 = 0;
+    for c in text.chars() {
+        if let Some(digit) = c.to_digit(10) {
+            number = number.saturating_mul(10).saturating_add(u64::from(digit));
+            continue;
+        }
+        match c {
+            'h' => total = total.saturating_add(number.saturating_mul(3600)),
+            'm' => total = total.saturating_add(number.saturating_mul(60)),
+            's' => total = total.saturating_add(number),
+            _ => {}
+        }
+        number = 0;
+    }
+    total
+}
+
+fn rows(response: &Value, map: fn(&Value) -> Value) -> Vec<Value> {
+    response["data"]
+        .as_array()
+        .map(|items| items.iter().map(map).collect())
+        .unwrap_or_default()
+}
+
+fn page(response: &Value, map: fn(&Value) -> Value) -> Value {
+    json!({
+        "items": rows(response, map),
+        "cursor": response["pagination"].get("cursor").and_then(Value::as_str),
+    })
+}
+
+pub fn norm_user(v: &Value) -> Value {
+    json!({
+        "id": vs(v, "id"),
+        "login": vs(v, "login"),
+        "displayName": vs(v, "display_name"),
+        "type": vs(v, "type"),
+        "broadcasterType": vs(v, "broadcaster_type"),
+        "description": vs(v, "description"),
+        "profileImageUrl": vs(v, "profile_image_url"),
+        "offlineImageUrl": vs(v, "offline_image_url"),
+        "createdAt": vo(v, "created_at"),
+    })
+}
+
+pub fn norm_stream(v: &Value) -> Value {
+    json!({
+        "id": vs(v, "id"),
+        "userId": vs(v, "user_id"),
+        "userLogin": vs(v, "user_login"),
+        "userName": vs(v, "user_name"),
+        "gameId": vs(v, "game_id"),
+        "gameName": vs(v, "game_name"),
+        "type": vs(v, "type"),
+        "title": vs(v, "title"),
+        "viewerCount": vi(v, "viewer_count"),
+        "startedAt": vo(v, "started_at"),
+        "language": vs(v, "language"),
+        "thumbnailUrl": thumbnail_template(&vs(v, "thumbnail_url")),
+        "tags": vtags(v, "tags"),
+        "isMature": vb(v, "is_mature"),
+    })
+}
+
+pub fn norm_category(v: &Value) -> Value {
+    json!({
+        "id": vs(v, "id"),
+        "name": vs(v, "name"),
+        "boxArtUrl": thumbnail_template(&vs(v, "box_art_url")),
+        "igdbId": vo(v, "igdb_id"),
+    })
+}
+
+pub fn norm_search_channel(v: &Value) -> Value {
+    json!({
+        "id": vs(v, "id"),
+        "login": vs(v, "broadcaster_login"),
+        "displayName": vs(v, "display_name"),
+        "gameId": vs(v, "game_id"),
+        "gameName": vs(v, "game_name"),
+        "isLive": vb(v, "is_live"),
+        "title": vs(v, "title"),
+        "thumbnailUrl": vs(v, "thumbnail_url"),
+        "tags": vtags(v, "tags"),
+        "startedAt": vo(v, "started_at"),
+        "language": vs(v, "broadcaster_language"),
+    })
+}
+
+pub fn norm_channel(v: &Value) -> Value {
+    json!({
+        "broadcasterId": vs(v, "broadcaster_id"),
+        "broadcasterLogin": vs(v, "broadcaster_login"),
+        "broadcasterName": vs(v, "broadcaster_name"),
+        "language": vs(v, "broadcaster_language"),
+        "gameId": vs(v, "game_id"),
+        "gameName": vs(v, "game_name"),
+        "title": vs(v, "title"),
+        "delay": vi(v, "delay"),
+        "tags": vtags(v, "tags"),
+    })
+}
+
+pub fn norm_video(v: &Value) -> Value {
+    let duration = vs(v, "duration");
+    json!({
+        "id": vs(v, "id"),
+        "streamId": vo(v, "stream_id"),
+        "userId": vs(v, "user_id"),
+        "userLogin": vs(v, "user_login"),
+        "userName": vs(v, "user_name"),
+        "title": vs(v, "title"),
+        "description": vs(v, "description"),
+        "createdAt": vo(v, "created_at"),
+        "publishedAt": vo(v, "published_at"),
+        "url": vs(v, "url"),
+        "thumbnailUrl": thumbnail_template(&vs(v, "thumbnail_url")),
+        "viewCount": vi(v, "view_count"),
+        "language": vs(v, "language"),
+        "type": vs(v, "type"),
+        "durationSeconds": parse_duration_secs(&duration),
+        "duration": duration,
+    })
+}
+
+pub fn norm_clip(v: &Value) -> Value {
+    json!({
+        "id": vs(v, "id"),
+        "url": vs(v, "url"),
+        "embedUrl": vs(v, "embed_url"),
+        "broadcasterId": vs(v, "broadcaster_id"),
+        "broadcasterName": vs(v, "broadcaster_name"),
+        "creatorId": vs(v, "creator_id"),
+        "creatorName": vs(v, "creator_name"),
+        "videoId": vo(v, "video_id"),
+        "gameId": vs(v, "game_id"),
+        "language": vs(v, "language"),
+        "title": vs(v, "title"),
+        "viewCount": vi(v, "view_count"),
+        "createdAt": vo(v, "created_at"),
+        "thumbnailUrl": thumbnail_template(&vs(v, "thumbnail_url")),
+        "durationSeconds": v.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+        "vodOffset": v.get("vod_offset").and_then(Value::as_i64),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Shared;
+
+    fn ctx() -> Ctx {
+        let shared = Shared::new().unwrap();
+        shared
+            .configure(&json!({"clientId": "testclient123"}))
+            .unwrap();
+        shared.ctx()
+    }
+
+    fn signed_in_helix() -> Arc<Helix> {
+        let auth = AuthManager::new();
+        let record = json!({
+            "v": 1, "clientId": "testclient123", "accessToken": "token",
+            "refreshToken": "refresh", "expiresAtMs": 0, "userId": "42",
+            "login": "me", "scopes": [],
+        });
+        assert!(auth.import_record(&record, "testclient123"));
+        Helix::new(auth)
+    }
+
+    #[test]
+    fn rate_limiter_waits_only_when_the_bucket_is_empty() {
+        let mut limiter = RateLimiter::default();
+        assert_eq!(limiter.wait_ms(1_000, 10_000), 0);
+        limiter.observe(Some(5), Some(2));
+        assert_eq!(limiter.wait_ms(1_000, 10_000), 0, "tokens remain");
+        limiter.observe(Some(0), Some(4));
+        assert_eq!(limiter.wait_ms(1_000, 10_000), 3_000);
+        assert_eq!(limiter.wait_ms(1_000, 1_500), 1_500, "capped");
+        assert_eq!(limiter.wait_ms(4_000, 10_000), 0, "window already reset");
+        limiter.observe(Some(30), None);
+        assert_eq!(limiter.wait_ms(1_000, 10_000), 0);
+    }
+
+    #[test]
+    fn query_builder_keeps_order_and_repeats_multi_values() {
+        let mut query = Query::new();
+        query
+            .add("first", "20")
+            .opt("after", None)
+            .opt("cursor", Some("abc".to_string()))
+            .multi("language", &["ja".to_string(), "en".to_string()]);
+        assert_eq!(
+            query.0,
+            vec![
+                ("first".to_string(), "20".to_string()),
+                ("cursor".to_string(), "abc".to_string()),
+                ("language".to_string(), "ja".to_string()),
+                ("language".to_string(), "en".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn urls_are_built_from_the_configured_base_with_encoded_queries() {
+        let ctx = ctx();
+        let query = vec![("query".to_string(), "日本語 & more".to_string())];
+        let url = build_url(&ctx, "/search/channels", &query).unwrap();
+        assert_eq!(url.host_str(), Some("api.twitch.tv"));
+        assert_eq!(url.path(), "/helix/search/channels");
+        let pairs: Vec<_> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            vec![("query".to_string(), "日本語 & more".to_string())]
+        );
+        assert!(build_url(&ctx, "/users", &[]).unwrap().query().is_none());
+    }
+
+    #[test]
+    fn video_durations_parse() {
+        assert_eq!(parse_duration_secs("3h2m1s"), 10_921);
+        assert_eq!(parse_duration_secs("45s"), 45);
+        assert_eq!(parse_duration_secs("1h"), 3_600);
+        assert_eq!(parse_duration_secs(""), 0);
+    }
+
+    #[test]
+    fn thumbnails_are_normalized_to_one_template_form() {
+        assert_eq!(
+            thumbnail_template("https://x/y-{width}x{height}.jpg"),
+            "https://x/y-{width}x{height}.jpg"
+        );
+        assert_eq!(
+            thumbnail_template("https://x/y-%{width}x%{height}.jpg"),
+            "https://x/y-{width}x{height}.jpg"
+        );
+    }
+
+    #[test]
+    fn stream_and_user_normalization_use_stable_camel_case_keys() {
+        let stream = norm_stream(&json!({
+            "id": "1", "user_id": "2", "user_login": "name", "user_name": "Name",
+            "game_id": "3", "game_name": "Game", "type": "live", "title": "配信",
+            "viewer_count": 12, "started_at": "2026-01-01T00:00:00Z", "language": "ja",
+            "thumbnail_url": "https://t/{width}x{height}.jpg", "tags": ["日本語"], "is_mature": true,
+        }));
+        assert_eq!(stream["userLogin"], "name");
+        assert_eq!(stream["viewerCount"], 12);
+        assert_eq!(stream["title"], "配信");
+        assert_eq!(stream["tags"][0], "日本語");
+        assert_eq!(stream["isMature"], true);
+        let user = norm_user(&json!({"id": "9", "login": "a", "display_name": "A"}));
+        assert_eq!(user["displayName"], "A");
+        assert_eq!(user["createdAt"], Value::Null);
+        let video = norm_video(
+            &json!({"id": "v", "duration": "1h1m1s", "thumbnail_url": "https://t/%{width}x%{height}.jpg"}),
+        );
+        assert_eq!(video["durationSeconds"], 3_661);
+        assert_eq!(video["thumbnailUrl"], "https://t/{width}x{height}.jpg");
+        let clip = norm_clip(&json!({"id": "c", "duration": 29.9, "vod_offset": 120}));
+        assert_eq!(clip["vodOffset"], 120);
+        assert!((clip["durationSeconds"].as_f64().unwrap() - 29.9).abs() < 1e-9);
+        let category = norm_category(
+            &json!({"id": "1", "name": "N", "box_art_url": "https://b/{width}x{height}.jpg"}),
+        );
+        assert_eq!(category["name"], "N");
+    }
+
+    #[test]
+    fn pages_carry_the_pagination_cursor() {
+        let response =
+            json!({"data": [{"id": "1"}, {"id": "2"}], "pagination": {"cursor": "next"}});
+        let result = page(&response, norm_category);
+        assert_eq!(result["items"].as_array().unwrap().len(), 2);
+        assert_eq!(result["cursor"], "next");
+        let last = page(&json!({"data": [], "pagination": {}}), norm_category);
+        assert_eq!(last["cursor"], Value::Null);
+    }
+
+    #[test]
+    fn argument_validation_rejects_injection_attempts() {
+        assert_eq!(first(&json!({"first": 500})), "100");
+        assert_eq!(first(&json!({})), "20");
+        assert_eq!(first(&json!({"first": 0})), "1");
+        assert!(cursor(&json!({"after": "abc==_-"})).unwrap().is_some());
+        assert!(cursor(&json!({"after": "a&b=c"})).is_err());
+        assert!(
+            one_of(&json!({"type": "archive"}), "type", &["archive"])
+                .unwrap()
+                .is_some()
+        );
+        assert!(one_of(&json!({"type": "x&y"}), "type", &["archive"]).is_err());
+        assert!(
+            timestamp(&json!({"startedAt": "2026-01-01T00:00:00Z"}), "startedAt")
+                .unwrap()
+                .is_some()
+        );
+        assert!(timestamp(&json!({"startedAt": "now; drop"}), "startedAt").is_err());
+        assert!(checked_ids(&["12".to_string(), "../x".to_string()], 100).is_err());
+        assert!(checked_logins(&["ok_name".to_string()], 100).is_ok());
+        assert!(search_text(&json!({"query": ""})).is_err());
+    }
+
+    #[tokio::test]
+    async fn follow_and_unfollow_return_the_structured_unsupported_error() {
+        let helix = signed_in_helix();
+        let ctx = ctx();
+        for op in ["follow", "unfollow"] {
+            let result = helix
+                .dispatch(&ctx, op, &json!({"broadcasterId": "1"}))
+                .await;
+            let error = result.unwrap().unwrap_err();
+            assert_eq!(error.code, code::UNSUPPORTED_BY_HELIX);
+            assert_eq!(error.to_json()["error"], "unsupported_by_helix_api");
+        }
+        assert!(
+            helix
+                .dispatch(&ctx, "not_a_helix_op", &json!({}))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_validation_fails_before_any_network_request() {
+        let helix = signed_in_helix();
+        let ctx = ctx();
+        let long = "x".repeat(501);
+        let result = helix
+            .dispatch(
+                &ctx,
+                "send_chat_message",
+                &json!({"broadcasterId": "1", "message": long}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+        let result = helix
+            .dispatch(
+                &ctx,
+                "send_chat_message",
+                &json!({"broadcasterId": "1", "message": "  "}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+        let result = helix.dispatch(&ctx, "videos", &json!({})).await.unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+        let result = helix
+            .dispatch(&ctx, "clips", &json!({"gameId": "../x"}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+        let result = helix
+            .dispatch(&ctx, "channel_profile", &json!({"login": "a/b"}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+        let result = helix
+            .dispatch(&ctx, "search_channels", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_session_are_unauthorized_before_the_network() {
+        let helix = Helix::new(AuthManager::new());
+        let result = helix
+            .dispatch(&ctx(), "current_user", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::UNAUTHORIZED);
+        let result = helix
+            .dispatch(&ctx(), "followed_streams", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::UNAUTHORIZED);
+    }
+}

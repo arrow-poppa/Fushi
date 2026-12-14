@@ -1,0 +1,2188 @@
+//! Chat model, EventSub normalization, the bounded event hub and the synthetic load generator.
+//!
+//! The hub is the only place where chat data waits for Dart. It has two bounded queues:
+//!
+//! * `messages` is sheddable: when it is full the *oldest* message is dropped and counted.
+//! * `retained` holds deletions, clears, notices, session and health events. These are never
+//!   shed in favour of messages; only when the retained queue itself overflows is the oldest
+//!   non-session entry dropped (and counted).
+//!
+//! Both queues share one sequence counter, so a poll merges them back into arrival order. Time
+//! is always passed in (`now_ms`), which keeps batching and load tests deterministic.
+
+use crate::error::sanitize;
+use crate::util::{get_str, lock, mono_ms, valid_id};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
+use url::Url;
+
+pub const MAX_MESSAGE_CHARS: usize = 600;
+pub const MAX_FRAGMENTS: usize = 150;
+pub const MAX_BADGES: usize = 12;
+pub const MAX_FIELD_CHARS: usize = 100;
+pub const MAX_BATCH_ITEMS: usize = 256;
+pub const DEDUP_CAPACITY: usize = 2048;
+pub const MIN_BATCH_WINDOW_MS: u64 = 16;
+pub const MAX_BATCH_WINDOW_MS: u64 = 50;
+pub const MAX_IDLE_POLL_MS: u64 = 250;
+/// Twitch's documented emote CDN. Only the emote id from the EventSub payload is appended.
+pub const EMOTE_CDN_BASE: &str = "https://static-cdn.jtvnw.net/emoticons/v2";
+
+// ------------------------------------------------------------------------------ text
+
+fn is_extender(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FE20}'..='\u{FE2F}'
+        | '\u{200D}'
+        | '\u{1F3FB}'..='\u{1F3FF}'
+        | '\u{E0020}'..='\u{E007F}'
+        | '\u{E0100}'..='\u{E01EF}'
+        | '\u{3099}'..='\u{309A}')
+}
+
+/// Keeps at most `max` user-perceived characters. This approximates extended grapheme clusters
+/// (combining marks, variation selectors, ZWJ sequences, skin tones, tag sequences, regional
+/// indicator pairs) so emoji and accented text are never cut in the middle.
+/// Returns `(text, cluster_count, truncated)`.
+pub fn truncate_graphemes(text: &str, max: usize) -> (String, usize, bool) {
+    let mut clusters = 0usize;
+    let mut previous: Option<char> = None;
+    let mut ri_run = 0usize;
+    for (index, c) in text.char_indices() {
+        let is_ri = ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+        let joins = match previous {
+            None => false,
+            Some(p) => is_extender(c) || p == '\u{200D}' || (is_ri && ri_run % 2 == 1),
+        };
+        if !joins {
+            if clusters == max {
+                return (text[..index].to_string(), clusters, true);
+            }
+            clusters += 1;
+        }
+        ri_run = if is_ri { ri_run + 1 } else { 0 };
+        previous = Some(c);
+    }
+    (text.to_string(), clusters, false)
+}
+
+fn clean_text(text: &str, max: usize) -> String {
+    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+    truncate_graphemes(&filtered, max).0
+}
+
+fn field(value: &Value, key: &str, max: usize) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|text| clean_text(text, max))
+        .filter(|text| !text.is_empty())
+}
+
+fn valid_color(raw: &str) -> bool {
+    raw.len() == 7 && raw.starts_with('#') && raw[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// -------------------------------------------------------------------------- fragments
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatFragment {
+    Text {
+        text: String,
+    },
+    Emote {
+        id: String,
+        name: String,
+        url: String,
+        animated: bool,
+    },
+    Gif {
+        id: String,
+        asset: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        preview_url: Option<String>,
+    },
+    Cheermote {
+        prefix: String,
+        bits: u64,
+        tier: u64,
+        text: String,
+    },
+    Mention {
+        user_id: Option<String>,
+        login: Option<String>,
+        name: Option<String>,
+        text: String,
+    },
+    Link {
+        url: String,
+        text: String,
+    },
+    Unknown {
+        raw_type: String,
+        fallback_text: String,
+    },
+}
+
+fn is_link_boundary(text: &str, index: usize) -> bool {
+    text[..index]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+fn trim_link(raw: &str) -> &str {
+    raw.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ','
+                | '!'
+                | '?'
+                | ';'
+                | ':'
+                | ')'
+                | ']'
+                | '}'
+                | '>'
+                | '\''
+                | '"'
+                | '。'
+                | '、'
+                | '！'
+                | '？'
+                | '」'
+                | '』'
+                | '）'
+                | '】'
+                | '…'
+        )
+    })
+}
+
+/// Splits plain text into `Text` and `Link` fragments. Only http(s) urls with a host qualify.
+pub fn split_links(text: &str) -> Vec<ChatFragment> {
+    let mut out = Vec::new();
+    let mut pending_start = 0usize;
+    let mut search = 0usize;
+    while let Some(found) = text[search..].find("http") {
+        let start = search + found;
+        let rest = &text[start..];
+        let scheme_ok = rest.starts_with("http://") || rest.starts_with("https://");
+        if !scheme_ok || !is_link_boundary(text, start) {
+            search = start + 4;
+            continue;
+        }
+        // A link ends at whitespace or at the first non-ASCII character, so text that follows
+        // directly in Japanese chat ("https://example.com/x。よろしく") is not swallowed.
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| !c.is_ascii_graphic())
+            .map(|(offset, _)| start + offset)
+            .unwrap_or(text.len());
+        let candidate = trim_link(&text[start..end]);
+        let valid = Url::parse(candidate)
+            .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+            .unwrap_or(false);
+        if !valid || candidate.len() < 8 {
+            search = start + 4;
+            continue;
+        }
+        if start > pending_start {
+            out.push(ChatFragment::Text {
+                text: text[pending_start..start].to_string(),
+            });
+        }
+        out.push(ChatFragment::Link {
+            url: candidate.to_string(),
+            text: candidate.to_string(),
+        });
+        pending_start = start + candidate.len();
+        search = pending_start;
+    }
+    if pending_start < text.len() {
+        out.push(ChatFragment::Text {
+            text: text[pending_start..].to_string(),
+        });
+    }
+    out
+}
+
+fn emote_path_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn https_url(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    (url.scheme() == "https" && url.host_str().is_some() && url.username().is_empty())
+        .then(|| url.to_string())
+}
+
+fn small_u32(value: Option<&Value>) -> Option<u32> {
+    value
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=8192).contains(n))
+        .map(|n| n as u32)
+}
+
+fn unknown(raw: &Value, text: &str) -> ChatFragment {
+    ChatFragment::Unknown {
+        raw_type: raw
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|t| clean_text(t, 32))
+            .unwrap_or_default(),
+        fallback_text: text.to_string(),
+    }
+}
+
+fn gif_fragment(raw: &Value, text: &str) -> ChatFragment {
+    // Tolerates `{"type":"gif","gif":{...}}` as well as fields at the top level.
+    let body = raw.get("gif").filter(|v| v.is_object()).unwrap_or(raw);
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|key| body.get(*key).or_else(|| raw.get(*key)))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let asset = pick(&["asset", "url", "src"]).and_then(|raw_url| https_url(&raw_url));
+    let id = pick(&["id"])
+        .map(|id| clean_text(&id, 64))
+        .filter(|id| !id.is_empty());
+    match (id, asset) {
+        (Some(id), Some(asset)) => ChatFragment::Gif {
+            id,
+            asset,
+            width: small_u32(body.get("width").or_else(|| raw.get("width"))),
+            height: small_u32(body.get("height").or_else(|| raw.get("height"))),
+            preview_url: pick(&["preview_url", "previewUrl", "preview"])
+                .and_then(|raw_url| https_url(&raw_url)),
+        },
+        _ => unknown(raw, text),
+    }
+}
+
+/// Converts one EventSub fragment. `text` is the (already clipped) visible text.
+pub fn convert_fragment(raw: &Value, text: &str) -> Vec<ChatFragment> {
+    let kind = raw.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "text" => split_links(text),
+        "emote" => {
+            let emote = raw.get("emote").filter(|v| v.is_object());
+            let id = emote
+                .and_then(|e| e.get("id"))
+                .and_then(Value::as_str)
+                .filter(|id| emote_path_ok(id));
+            match id {
+                Some(id) => {
+                    let animated = emote
+                        .and_then(|e| e.get("format"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|formats| {
+                            formats.iter().any(|f| f.as_str() == Some("animated"))
+                        });
+                    let format = if animated { "animated" } else { "static" };
+                    vec![ChatFragment::Emote {
+                        id: id.to_string(),
+                        name: text.to_string(),
+                        url: format!("{EMOTE_CDN_BASE}/{id}/{format}/dark/2.0"),
+                        animated,
+                    }]
+                }
+                None => vec![unknown(raw, text)],
+            }
+        }
+        "cheermote" => {
+            let cheer = raw.get("cheermote").filter(|v| v.is_object());
+            match cheer.and_then(|c| field(c, "prefix", 32)) {
+                Some(prefix) => vec![ChatFragment::Cheermote {
+                    prefix,
+                    bits: cheer
+                        .and_then(|c| c.get("bits"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    tier: cheer
+                        .and_then(|c| c.get("tier"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    text: text.to_string(),
+                }],
+                None => vec![unknown(raw, text)],
+            }
+        }
+        "mention" => {
+            let mention = raw.get("mention").filter(|v| v.is_object());
+            vec![ChatFragment::Mention {
+                user_id: mention.and_then(|m| field(m, "user_id", 32)),
+                login: mention.and_then(|m| field(m, "user_login", 64)),
+                name: mention.and_then(|m| field(m, "user_name", MAX_FIELD_CHARS)),
+                text: text.to_string(),
+            }]
+        }
+        "gif" => vec![gif_fragment(raw, text)],
+        _ => vec![unknown(raw, text)],
+    }
+}
+
+// ------------------------------------------------------------------------ messages
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBadge {
+    pub set_id: String,
+    pub id: String,
+    pub info: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReply {
+    pub parent_message_id: String,
+    pub parent_user_id: Option<String>,
+    pub parent_user_login: Option<String>,
+    pub parent_message_body: Option<String>,
+    pub thread_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub channel_login: String,
+    pub user_id: String,
+    pub login: String,
+    pub display_name: String,
+    pub color: Option<String>,
+    pub badges: Vec<ChatBadge>,
+    pub fragments: Vec<ChatFragment>,
+    pub text: String,
+    pub message_type: String,
+    pub reply: Option<ChatReply>,
+    pub bits: Option<u64>,
+    pub received_at_ms: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChatItem {
+    Message(ChatMessage),
+    Deletion {
+        message_id: String,
+        user_id: Option<String>,
+        login: Option<String>,
+    },
+    Clear {
+        user_id: Option<String>,
+        login: Option<String>,
+    },
+    Notice {
+        notice_type: String,
+        system_message: String,
+        text: String,
+        message_id: Option<String>,
+        user_id: Option<String>,
+        login: Option<String>,
+        display_name: Option<String>,
+    },
+}
+
+/// Normalizes a `channel.chat.message` event. Returns `None` for payloads without an id or a
+/// chatter, which the caller counts as malformed.
+pub fn normalize_chat_message(event: &Value, received_at_ms: u64) -> Option<ChatMessage> {
+    let id = field(event, "message_id", 64).filter(|id| valid_id(id))?;
+    let user_id = field(event, "chatter_user_id", 32)?;
+    let message = event.get("message").filter(|v| v.is_object())?;
+    let raw_text = message.get("text").and_then(Value::as_str).unwrap_or("");
+    let mut budget = MAX_MESSAGE_CHARS;
+    let mut truncated = false;
+    let mut fragments: Vec<ChatFragment> = Vec::new();
+    let raw_fragments = message
+        .get("fragments")
+        .and_then(Value::as_array)
+        .filter(|list| !list.is_empty());
+    match raw_fragments {
+        Some(list) => {
+            for raw in list.iter().take(MAX_FRAGMENTS) {
+                if budget == 0 {
+                    truncated = true;
+                    break;
+                }
+                let raw_fragment_text = raw.get("text").and_then(Value::as_str).unwrap_or("");
+                let stripped: String = raw_fragment_text
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                let (clipped, clusters, cut) = truncate_graphemes(&stripped, budget);
+                if cut {
+                    truncated = true;
+                    fragments.extend(split_links(&clipped));
+                    break;
+                }
+                budget -= clusters;
+                fragments.extend(convert_fragment(raw, &clipped));
+            }
+            if list.len() > MAX_FRAGMENTS {
+                truncated = true;
+            }
+        }
+        None => {
+            let stripped: String = raw_text.chars().filter(|c| !c.is_control()).collect();
+            let (clipped, _, cut) = truncate_graphemes(&stripped, MAX_MESSAGE_CHARS);
+            truncated = cut;
+            fragments = split_links(&clipped);
+        }
+    }
+    fragments.truncate(MAX_FRAGMENTS);
+    let stripped_text: String = raw_text.chars().filter(|c| !c.is_control()).collect();
+    let (text, _, text_cut) = truncate_graphemes(&stripped_text, MAX_MESSAGE_CHARS);
+    let login = field(event, "chatter_user_login", 64).unwrap_or_default();
+    let badges = event
+        .get("badges")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .take(MAX_BADGES)
+                .filter_map(|badge| {
+                    Some(ChatBadge {
+                        set_id: field(badge, "set_id", 64)?,
+                        id: field(badge, "id", 64)?,
+                        info: field(badge, "info", 64).unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let reply = event
+        .get("reply")
+        .filter(|v| v.is_object())
+        .and_then(|reply| {
+            Some(ChatReply {
+                parent_message_id: field(reply, "parent_message_id", 64)?,
+                parent_user_id: field(reply, "parent_user_id", 32),
+                parent_user_login: field(reply, "parent_user_login", 64),
+                parent_message_body: field(reply, "parent_message_body", 200),
+                thread_message_id: field(reply, "thread_message_id", 64),
+            })
+        });
+    Some(ChatMessage {
+        id,
+        channel_id: field(event, "broadcaster_user_id", 32).unwrap_or_default(),
+        channel_login: field(event, "broadcaster_user_login", 64).unwrap_or_default(),
+        display_name: field(event, "chatter_user_name", MAX_FIELD_CHARS)
+            .unwrap_or_else(|| login.clone()),
+        user_id,
+        login,
+        color: event
+            .get("color")
+            .and_then(Value::as_str)
+            .filter(|c| valid_color(c))
+            .map(str::to_string),
+        badges,
+        fragments,
+        text,
+        message_type: field(event, "message_type", 40).unwrap_or_else(|| "text".to_string()),
+        reply,
+        bits: event
+            .get("cheer")
+            .filter(|v| v.is_object())
+            .and_then(|cheer| cheer.get("bits"))
+            .and_then(Value::as_u64),
+        received_at_ms,
+        truncated: truncated || text_cut,
+    })
+}
+
+/// Maps an EventSub subscription type plus its `event` object to a chat item.
+pub fn normalize_notification(
+    subscription_type: &str,
+    event: &Value,
+    received_at_ms: u64,
+) -> Option<ChatItem> {
+    match subscription_type {
+        "channel.chat.message" => {
+            normalize_chat_message(event, received_at_ms).map(ChatItem::Message)
+        }
+        "channel.chat.message_delete" => Some(ChatItem::Deletion {
+            message_id: field(event, "message_id", 64)?,
+            user_id: field(event, "target_user_id", 32),
+            login: field(event, "target_user_login", 64),
+        }),
+        "channel.chat.clear" => Some(ChatItem::Clear {
+            user_id: None,
+            login: None,
+        }),
+        "channel.chat.clear_user_messages" => Some(ChatItem::Clear {
+            user_id: Some(field(event, "target_user_id", 32)?),
+            login: field(event, "target_user_login", 64),
+        }),
+        "channel.chat.notification" => Some(ChatItem::Notice {
+            notice_type: field(event, "notice_type", 40).unwrap_or_else(|| "unknown".to_string()),
+            system_message: field(event, "system_message", 400).unwrap_or_default(),
+            text: event
+                .get("message")
+                .and_then(|m| m.get("text"))
+                .and_then(Value::as_str)
+                .map(|t| clean_text(t, MAX_MESSAGE_CHARS))
+                .unwrap_or_default(),
+            message_id: field(event, "message_id", 64),
+            user_id: field(event, "chatter_user_id", 32),
+            login: field(event, "chatter_user_login", 64),
+            display_name: field(event, "chatter_user_name", MAX_FIELD_CHARS),
+        }),
+        _ => None,
+    }
+}
+
+// ----------------------------------------------------------------------------- dedup
+
+/// Fixed-size memory of recently seen keys.
+#[derive(Debug)]
+pub struct DedupRing {
+    capacity: usize,
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl DedupRing {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Returns `true` when the key is new.
+    pub fn insert(&mut self, key: &str) -> bool {
+        if self.seen.contains(key) {
+            return false;
+        }
+        if self.order.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.to_string());
+        self.seen.insert(key.to_string());
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.seen.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+// ------------------------------------------------------------------------------- hub
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubMetrics {
+    pub queue_depth: u64,
+    pub max_queue_depth: u64,
+    pub dropped_messages: u64,
+    pub dropped_retained: u64,
+    pub events_processed: u64,
+    pub duplicates: u64,
+    pub stale_rejected: u64,
+    pub batches_emitted: u64,
+    pub delivered: u64,
+    pub reconnects: u64,
+    pub keepalive_timeouts: u64,
+    pub malformed: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    Accepted,
+    Duplicate,
+    Stale,
+}
+
+#[derive(Debug)]
+enum Retained {
+    Chat(ChatItem),
+    Session(Value),
+    Health(Value),
+}
+
+#[derive(Debug)]
+struct Queued<T> {
+    seq: u64,
+    generation: u64,
+    at_ms: u64,
+    item: T,
+}
+
+#[derive(Debug)]
+struct HubState {
+    queue_capacity: usize,
+    retained_capacity: usize,
+    window_ms: u64,
+    next_seq: u64,
+    generation_counter: u64,
+    active_generation: u64,
+    channel: String,
+    messages: VecDeque<Queued<ChatMessage>>,
+    retained: VecDeque<Queued<Retained>>,
+    dedup: DedupRing,
+    metrics: HubMetrics,
+    idle_polls: u32,
+    provider_active: bool,
+}
+
+impl HubState {
+    fn seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    fn depth(&self) -> u64 {
+        (self.messages.len() + self.retained.len()) as u64
+    }
+
+    fn touch_depth(&mut self) {
+        let depth = self.depth();
+        if depth > self.metrics.max_queue_depth {
+            self.metrics.max_queue_depth = depth;
+        }
+    }
+
+    fn push_retained(&mut self, entry: Queued<Retained>) {
+        if self.retained.len() >= self.retained_capacity {
+            let victim = self
+                .retained
+                .iter()
+                .position(|q| !matches!(q.item, Retained::Session(_)));
+            match victim {
+                Some(index) => {
+                    self.retained.remove(index);
+                }
+                None => {
+                    self.retained.pop_front();
+                }
+            }
+            self.metrics.dropped_retained += 1;
+        }
+        self.retained.push_back(entry);
+        self.touch_depth();
+    }
+
+    fn session_value(&self, generation: u64, state: &str, detail: Option<&str>) -> Value {
+        let mut value = json!({
+            "type": "session",
+            "sessionId": session_id(generation),
+            "generation": generation,
+            "channel": self.channel,
+            "state": state,
+        });
+        if let Some(detail) = detail {
+            value["detail"] = json!(sanitize(detail));
+        }
+        value
+    }
+
+    /// True when a poll at `now_ms` would deliver something: the oldest queued item has
+    /// waited a full window, or a session / health event is waiting.
+    fn is_ready(&self, now_ms: u64) -> bool {
+        let standalone = self
+            .retained
+            .iter()
+            .any(|q| !matches!(q.item, Retained::Chat(_)));
+        match self.oldest_at() {
+            None => false,
+            Some(oldest) => standalone || now_ms.saturating_sub(oldest) >= self.window_ms,
+        }
+    }
+
+    fn oldest_at(&self) -> Option<u64> {
+        match (self.messages.front(), self.retained.front()) {
+            (Some(m), Some(r)) => Some(m.at_ms.min(r.at_ms)),
+            (Some(m), None) => Some(m.at_ms),
+            (None, Some(r)) => Some(r.at_ms),
+            (None, None) => None,
+        }
+    }
+}
+
+pub fn session_id(generation: u64) -> String {
+    format!("chat-{generation}")
+}
+
+#[derive(Debug, Clone)]
+pub struct PollOutput {
+    pub events: Vec<Value>,
+    pub metrics: HubMetrics,
+    pub next_poll_ms: u64,
+    pub active: bool,
+}
+
+impl PollOutput {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "events": self.events,
+            "metrics": self.metrics,
+            "nextPollMs": self.next_poll_ms,
+            "active": self.active,
+        })
+    }
+}
+
+pub struct EventHub {
+    state: Mutex<HubState>,
+}
+
+impl EventHub {
+    pub fn new(queue_capacity: usize, retained_capacity: usize, batch_window_ms: u64) -> Self {
+        Self {
+            state: Mutex::new(HubState {
+                queue_capacity: queue_capacity.max(1),
+                retained_capacity: retained_capacity.max(1),
+                window_ms: batch_window_ms.clamp(MIN_BATCH_WINDOW_MS, MAX_BATCH_WINDOW_MS),
+                next_seq: 0,
+                generation_counter: 0,
+                active_generation: 0,
+                channel: String::new(),
+                messages: VecDeque::new(),
+                retained: VecDeque::new(),
+                dedup: DedupRing::new(DEDUP_CAPACITY),
+                metrics: HubMetrics::default(),
+                idle_polls: 0,
+                provider_active: false,
+            }),
+        }
+    }
+
+    /// Applies new limits in place; queued items beyond a reduced capacity are shed (oldest
+    /// first) and counted.
+    pub fn reconfigure(
+        &self,
+        queue_capacity: usize,
+        retained_capacity: usize,
+        batch_window_ms: u64,
+    ) {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        st.queue_capacity = queue_capacity.max(1);
+        st.retained_capacity = retained_capacity.max(1);
+        st.window_ms = batch_window_ms.clamp(MIN_BATCH_WINDOW_MS, MAX_BATCH_WINDOW_MS);
+        while st.messages.len() > st.queue_capacity {
+            st.messages.pop_front();
+            st.metrics.dropped_messages += 1;
+        }
+        while st.retained.len() > st.retained_capacity {
+            st.retained.pop_front();
+            st.metrics.dropped_retained += 1;
+        }
+    }
+
+    /// Starts a new session: drops everything still queued for the previous one and returns the
+    /// new generation. Entries pushed with an older generation are rejected from now on.
+    pub fn begin_session(&self, channel: &str) -> u64 {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        st.generation_counter += 1;
+        let generation = st.generation_counter;
+        st.messages.clear();
+        st.retained.retain(|q| q.generation == 0);
+        st.dedup.clear();
+        st.metrics = HubMetrics::default();
+        st.idle_polls = 0;
+        st.active_generation = generation;
+        st.channel = clean_text(channel, 64);
+        generation
+    }
+
+    /// Queues a final `closed` session event and rejects any later push for `generation`.
+    pub fn end_session(&self, generation: u64, reason: Option<&str>, now_ms: u64) {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        if generation == 0 || generation != st.active_generation {
+            return;
+        }
+        let value = st.session_value(generation, "closed", reason);
+        let seq = st.seq();
+        st.push_retained(Queued {
+            seq,
+            generation,
+            at_ms: now_ms,
+            item: Retained::Session(value),
+        });
+        st.active_generation = 0;
+    }
+
+    pub fn active_generation(&self) -> u64 {
+        lock(&self.state).active_generation
+    }
+
+    pub fn push_session(
+        &self,
+        generation: u64,
+        state: &str,
+        detail: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        if generation == 0 || generation != st.active_generation {
+            st.metrics.stale_rejected += 1;
+            return false;
+        }
+        let value = st.session_value(generation, state, detail);
+        let seq = st.seq();
+        st.push_retained(Queued {
+            seq,
+            generation,
+            at_ms: now_ms,
+            item: Retained::Session(value),
+        });
+        true
+    }
+
+    /// Endpoint health is not tied to a chat session (generation 0) and survives
+    /// `begin_session`.
+    pub fn push_health(&self, payload: Value) {
+        let mut value = json!({"type": "health"});
+        if let (Some(target), Some(source)) = (value.as_object_mut(), payload.as_object()) {
+            for (key, entry) in source {
+                target.insert(key.clone(), entry.clone());
+            }
+        }
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        let seq = st.seq();
+        st.push_retained(Queued {
+            seq,
+            generation: 0,
+            at_ms: mono_ms(),
+            item: Retained::Health(value),
+        });
+    }
+
+    pub fn set_provider_active(&self, active: bool) {
+        lock(&self.state).provider_active = active;
+    }
+
+    pub fn push_chat_item(
+        &self,
+        generation: u64,
+        key: &str,
+        item: ChatItem,
+        now_ms: u64,
+    ) -> PushOutcome {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        if generation == 0 || generation != st.active_generation {
+            st.metrics.stale_rejected += 1;
+            return PushOutcome::Stale;
+        }
+        if !key.is_empty() && !st.dedup.insert(key) {
+            st.metrics.duplicates += 1;
+            return PushOutcome::Duplicate;
+        }
+        st.metrics.events_processed += 1;
+        let seq = st.seq();
+        match item {
+            ChatItem::Message(message) => {
+                if st.messages.len() >= st.queue_capacity {
+                    st.messages.pop_front();
+                    st.metrics.dropped_messages += 1;
+                }
+                st.messages.push_back(Queued {
+                    seq,
+                    generation,
+                    at_ms: now_ms,
+                    item: message,
+                });
+                st.touch_depth();
+            }
+            other => st.push_retained(Queued {
+                seq,
+                generation,
+                at_ms: now_ms,
+                item: Retained::Chat(other),
+            }),
+        }
+        PushOutcome::Accepted
+    }
+
+    pub fn push_message(
+        &self,
+        generation: u64,
+        key: &str,
+        message: ChatMessage,
+        now_ms: u64,
+    ) -> PushOutcome {
+        self.push_chat_item(generation, key, ChatItem::Message(message), now_ms)
+    }
+
+    pub fn note_reconnect(&self) {
+        lock(&self.state).metrics.reconnects += 1;
+    }
+
+    pub fn note_keepalive_timeout(&self) {
+        lock(&self.state).metrics.keepalive_timeouts += 1;
+    }
+
+    pub fn note_malformed(&self) {
+        lock(&self.state).metrics.malformed += 1;
+    }
+
+    pub fn metrics(&self) -> HubMetrics {
+        let st = lock(&self.state);
+        let mut metrics = st.metrics.clone();
+        metrics.queue_depth = st.depth();
+        metrics
+    }
+
+    pub fn metrics_json(&self) -> Value {
+        json!(self.metrics())
+    }
+
+    /// Builds the next set of events for Dart. Chat items are grouped into `chatBatch` events
+    /// (per generation, at most [`MAX_BATCH_ITEMS`] each); session and health events stand
+    /// alone. Nothing is returned until the oldest queued item has waited one batch window,
+    /// unless a session or health event is queued, which flushes at once.
+    pub fn poll(&self, now_ms: u64, max_events: usize) -> PollOutput {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        let max_events = max_events.clamp(1, 64);
+        let window = st.window_ms;
+        let mut events: Vec<Value> = Vec::new();
+        if st.is_ready(now_ms) {
+            let mut batch: Vec<Value> = Vec::new();
+            let mut batch_generation = 0u64;
+            let mut delivered = 0u64;
+            let mut batches = 0u64;
+            loop {
+                let from_messages = match (st.messages.front(), st.retained.front()) {
+                    (None, None) => break,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (Some(m), Some(r)) => m.seq < r.seq,
+                };
+                let (item_generation, is_chat) = if from_messages {
+                    (st.messages.front().map_or(0, |q| q.generation), true)
+                } else {
+                    st.retained.front().map_or((0, true), |q| {
+                        (q.generation, matches!(q.item, Retained::Chat(_)))
+                    })
+                };
+                if is_chat {
+                    if !batch.is_empty()
+                        && (batch_generation != item_generation || batch.len() >= MAX_BATCH_ITEMS)
+                    {
+                        events.push(batch_event(batch_generation, std::mem::take(&mut batch)));
+                        batches += 1;
+                    }
+                    if batch.is_empty() && events.len() >= max_events {
+                        break;
+                    }
+                    batch_generation = item_generation;
+                    let value = if from_messages {
+                        st.messages
+                            .pop_front()
+                            .map(|q| json!(ChatItem::Message(q.item)))
+                    } else {
+                        st.retained.pop_front().and_then(|q| match q.item {
+                            Retained::Chat(item) => Some(json!(item)),
+                            _ => None,
+                        })
+                    };
+                    if let Some(value) = value {
+                        batch.push(value);
+                        delivered += 1;
+                    }
+                } else {
+                    if !batch.is_empty() {
+                        events.push(batch_event(batch_generation, std::mem::take(&mut batch)));
+                        batches += 1;
+                    }
+                    if events.len() >= max_events {
+                        break;
+                    }
+                    if let Some(q) = st.retained.pop_front() {
+                        match q.item {
+                            Retained::Session(value) | Retained::Health(value) => {
+                                events.push(value)
+                            }
+                            Retained::Chat(_) => {}
+                        }
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                events.push(batch_event(batch_generation, batch));
+                batches += 1;
+            }
+            st.metrics.delivered += delivered;
+            st.metrics.batches_emitted += batches;
+        }
+        let remaining = st.depth();
+        let next_poll_ms = if remaining > 0 {
+            match st.oldest_at() {
+                _ if st.is_ready(now_ms) => 0,
+                Some(oldest) => window.saturating_sub(now_ms.saturating_sub(oldest)),
+                None => window,
+            }
+        } else if !events.is_empty() {
+            st.idle_polls = 0;
+            window
+        } else {
+            st.idle_polls = st.idle_polls.saturating_add(1);
+            let shift = st.idle_polls.saturating_sub(1).min(3);
+            (window << shift).min(MAX_IDLE_POLL_MS)
+        };
+        if remaining > 0 && !events.is_empty() {
+            st.idle_polls = 0;
+        }
+        let active = st.active_generation != 0 || st.provider_active || remaining > 0;
+        let mut metrics = st.metrics.clone();
+        metrics.queue_depth = remaining;
+        PollOutput {
+            events,
+            metrics,
+            next_poll_ms: if active { next_poll_ms } else { 0 },
+            active,
+        }
+    }
+}
+
+fn batch_event(generation: u64, items: Vec<Value>) -> Value {
+    json!({
+        "type": "chatBatch",
+        "sessionId": session_id(generation),
+        "generation": generation,
+        "items": items,
+    })
+}
+
+// ------------------------------------------------------------------- synthetic load
+
+const CORPUS: &[&str] = &[
+    "hello chat, this is a plain ASCII message",
+    "こんばんは！今日の配信も楽しみです",
+    "初見です。よろしくお願いします🙏",
+    "👨‍👩‍👧‍👦 family 🇯🇵🇺🇸 flags 👍🏽 tones ❤️ hearts",
+    "مرحبا بالجميع في هذا البث الرائع",
+    "שלום לכולם, איזה סטרים מדהים",
+    "mixed العربية and English و日本語 in one line",
+    "e\u{0301}le\u{0300}ve with combining marks and a\u{20E3} keycap",
+    "LUL LUL LUL LUL LUL",
+    "どうして？？？？？？？？？？？？？？？？？？？？？？？？",
+];
+
+#[derive(Debug, Clone)]
+pub struct SyntheticGenerator {
+    state: u64,
+    index: u64,
+}
+
+impl SyntheticGenerator {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+            index: 0,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // splitmix64: deterministic, no external state.
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+
+    pub fn next_message(&mut self, received_at_ms: u64) -> ChatMessage {
+        let index = self.index;
+        self.index += 1;
+        let pick = (self.next_u64() % CORPUS.len() as u64) as usize;
+        let user = self.next_u64() % 40;
+        let mut text = CORPUS[pick].to_string();
+        let mut fragments = split_links(&text);
+        if index % 7 == 0 {
+            text.push_str(" Kappa");
+            fragments.push(ChatFragment::Text { text: " ".into() });
+            fragments.push(ChatFragment::Emote {
+                id: "25".into(),
+                name: "Kappa".into(),
+                url: format!("{EMOTE_CDN_BASE}/25/static/dark/2.0"),
+                animated: false,
+            });
+        }
+        if index % 11 == 0 {
+            text.push_str(" @viewer3");
+            fragments.push(ChatFragment::Mention {
+                user_id: Some("3".into()),
+                login: Some("viewer3".into()),
+                name: Some("viewer3".into()),
+                text: " @viewer3".into(),
+            });
+        }
+        if index % 13 == 0 {
+            let link = " https://example.com/clip";
+            text.push_str(link);
+            fragments.extend(split_links(link));
+        }
+        ChatMessage {
+            id: format!("synthetic-{index}"),
+            channel_id: "1".into(),
+            channel_login: "synthetic".into(),
+            user_id: format!("{}", 1000 + user),
+            login: format!("viewer{user}"),
+            display_name: if user % 5 == 0 {
+                format!("視聴者{user}")
+            } else {
+                format!("viewer{user}")
+            },
+            color: Some("#00FF7F".into()),
+            badges: Vec::new(),
+            fragments,
+            text,
+            message_type: "text".into(),
+            reply: None,
+            bits: None,
+            received_at_ms,
+            truncated: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadReport {
+    pub rate_per_sec: u32,
+    pub duration_ms: u64,
+    pub produced: u64,
+    pub delivered: u64,
+    pub dropped_messages: u64,
+    pub dropped_retained: u64,
+    pub retained_produced: u64,
+    pub retained_delivered: u64,
+    pub ordered: bool,
+    pub max_queue_depth: u64,
+    pub batches: u64,
+    pub polls: u64,
+    pub max_batch_items: u64,
+    pub max_latency_ms: u64,
+}
+
+/// Runs a whole load scenario on a virtual clock (1 ms steps, no sleeping): one message per
+/// `1000 / rate` ms and a deletion after every 100th message, polled every `poll_interval_ms`.
+pub fn run_virtual(
+    rate_per_sec: u32,
+    duration_ms: u64,
+    poll_interval_ms: u64,
+    queue_capacity: usize,
+    retained_capacity: usize,
+    window_ms: u64,
+) -> LoadReport {
+    let hub = EventHub::new(queue_capacity, retained_capacity, window_ms);
+    let generation = hub.begin_session("synthetic");
+    let poll_interval = poll_interval_ms.max(1);
+    let mut generator = SyntheticGenerator::new(7);
+    let mut pushed_at: Vec<u64> = Vec::new();
+    let mut produced = 0u64;
+    let mut retained_produced = 0u64;
+    let mut delivered = 0u64;
+    let mut retained_delivered = 0u64;
+    let mut ordered = true;
+    let mut last_message: i64 = -1;
+    let mut last_deletion: i64 = -1;
+    let mut max_latency = 0u64;
+    let mut max_batch = 0u64;
+    let mut polls = 0u64;
+    let mut consume = |output: &PollOutput, now: u64, pushed_at: &[u64]| {
+        for event in &output.events {
+            if event["type"] != "chatBatch" {
+                continue;
+            }
+            let items = event["items"].as_array().map_or(&[][..], Vec::as_slice);
+            max_batch = max_batch.max(items.len() as u64);
+            for item in items {
+                match item["kind"].as_str() {
+                    Some("message") => {
+                        let index = item["id"]
+                            .as_str()
+                            .and_then(|id| id.strip_prefix("synthetic-"))
+                            .and_then(|n| n.parse::<i64>().ok())
+                            .unwrap_or(-2);
+                        if index <= last_message {
+                            ordered = false;
+                        }
+                        last_message = index;
+                        delivered += 1;
+                        if let Some(at) = pushed_at.get(index.max(0) as usize) {
+                            max_latency = max_latency.max(now.saturating_sub(*at));
+                        }
+                    }
+                    Some("deletion") => {
+                        let index = item["messageId"]
+                            .as_str()
+                            .and_then(|id| id.strip_prefix("synthetic-"))
+                            .and_then(|n| n.parse::<i64>().ok())
+                            .unwrap_or(-2);
+                        if index <= last_deletion {
+                            ordered = false;
+                        }
+                        last_deletion = index;
+                        retained_delivered += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    for now in 0..=duration_ms {
+        let target = u64::from(rate_per_sec) * now / 1000;
+        while produced < target {
+            let message = generator.next_message(now);
+            let id = message.id.clone();
+            pushed_at.push(now);
+            hub.push_message(generation, &id, message, now);
+            produced += 1;
+            if produced % 100 == 0 {
+                retained_produced += 1;
+                hub.push_chat_item(
+                    generation,
+                    &format!("del-{produced}"),
+                    ChatItem::Deletion {
+                        message_id: id,
+                        user_id: None,
+                        login: None,
+                    },
+                    now,
+                );
+            }
+        }
+        if now % poll_interval == 0 {
+            let output = hub.poll(now, 64);
+            polls += 1;
+            consume(&output, now, &pushed_at);
+        }
+    }
+    let mut now = duration_ms;
+    for _ in 0..10_000 {
+        now += window_ms.clamp(MIN_BATCH_WINDOW_MS, MAX_BATCH_WINDOW_MS);
+        let output = hub.poll(now, 64);
+        polls += 1;
+        consume(&output, now, &pushed_at);
+        if output.metrics.queue_depth == 0 {
+            break;
+        }
+    }
+    let metrics = hub.metrics();
+    LoadReport {
+        rate_per_sec,
+        duration_ms,
+        produced,
+        delivered,
+        dropped_messages: metrics.dropped_messages,
+        dropped_retained: metrics.dropped_retained,
+        retained_produced,
+        retained_delivered,
+        ordered,
+        max_queue_depth: metrics.max_queue_depth,
+        batches: metrics.batches_emitted,
+        polls,
+        max_batch_items: max_batch,
+        max_latency_ms: max_latency,
+    }
+}
+
+/// Extracts the optional `login`/`channel` string used by chat commands.
+pub fn requested_channel(req: &Value) -> Option<String> {
+    get_str(req, "channel").or_else(|| get_str(req, "login"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(id: &str) -> ChatMessage {
+        let mut generator = SyntheticGenerator::new(1);
+        let mut m = generator.next_message(0);
+        m.id = id.to_string();
+        m
+    }
+
+    fn deletion(id: &str) -> ChatItem {
+        ChatItem::Deletion {
+            message_id: id.to_string(),
+            user_id: None,
+            login: None,
+        }
+    }
+
+    fn item_ids(output: &PollOutput) -> Vec<String> {
+        output
+            .events
+            .iter()
+            .filter(|e| e["type"] == "chatBatch")
+            .flat_map(|e| e["items"].as_array().cloned().unwrap_or_default())
+            .map(|item| {
+                item["id"]
+                    .as_str()
+                    .or_else(|| item["messageId"].as_str())
+                    .unwrap_or("?")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------------------------ text helpers
+
+    #[test]
+    fn truncation_never_splits_perceived_characters() {
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(
+            truncate_graphemes(&format!("ab{family}cd"), 3),
+            (format!("ab{family}"), 3, true)
+        );
+        assert_eq!(
+            truncate_graphemes("e\u{0301}x", 1),
+            ("e\u{0301}".to_string(), 1, true)
+        );
+        assert_eq!(
+            truncate_graphemes("🇯🇵🇺🇸🇧🇷", 2),
+            ("🇯🇵🇺🇸".to_string(), 2, true)
+        );
+        assert_eq!(truncate_graphemes("👍🏽👍", 1), ("👍🏽".to_string(), 1, true));
+        assert_eq!(
+            truncate_graphemes("❤\u{FE0F}❤", 1),
+            ("❤\u{FE0F}".to_string(), 1, true)
+        );
+        assert_eq!(
+            truncate_graphemes("日本語", 2),
+            ("日本".to_string(), 2, true)
+        );
+        assert_eq!(truncate_graphemes("abc", 3), ("abc".to_string(), 3, false));
+        assert_eq!(truncate_graphemes("", 0), (String::new(), 0, false));
+        assert_eq!(truncate_graphemes("abc", 0), (String::new(), 0, true));
+    }
+
+    #[test]
+    fn links_are_split_trimmed_and_validated() {
+        let parts = split_links("see https://example.com/a?b=1, ok");
+        assert_eq!(
+            parts,
+            vec![
+                ChatFragment::Text {
+                    text: "see ".into()
+                },
+                ChatFragment::Link {
+                    url: "https://example.com/a?b=1".into(),
+                    text: "https://example.com/a?b=1".into()
+                },
+                ChatFragment::Text {
+                    text: ", ok".into()
+                },
+            ]
+        );
+        let jp = split_links("詳細はhttps://example.com/x。よろしく");
+        assert!(matches!(&jp[1], ChatFragment::Link { url, .. } if url == "https://example.com/x"));
+        for text in [
+            "ftp://example.com",
+            "xhttps://example.com",
+            "http://",
+            "https://",
+            "httpx://a.b",
+            "plain",
+        ] {
+            assert!(
+                split_links(text)
+                    .iter()
+                    .all(|f| matches!(f, ChatFragment::Text { .. })),
+                "{text}"
+            );
+        }
+        assert_eq!(split_links(""), Vec::<ChatFragment>::new());
+        let two = split_links("http://a.example/x https://b.example/y");
+        assert_eq!(
+            two.iter()
+                .filter(|f| matches!(f, ChatFragment::Link { .. }))
+                .count(),
+            2
+        );
+    }
+
+    // ----------------------------------------------------------------- normalization
+
+    fn chat_event() -> Value {
+        json!({
+            "broadcaster_user_id": "100", "broadcaster_user_login": "streamer",
+            "chatter_user_id": "200", "chatter_user_login": "viewer", "chatter_user_name": "Viewer",
+            "message_id": "msg-1", "color": "#1E90FF", "message_type": "text",
+            "badges": [{"set_id": "moderator", "id": "1", "info": ""}, {"set_id": "", "id": "x"}],
+            "cheer": {"bits": 100},
+            "reply": {"parent_message_id": "p-1", "parent_user_login": "other", "parent_message_body": "hi", "thread_message_id": "t-1"},
+            "message": {
+                "text": "Kappa @other cheer100 https://example.com 🎉 ???",
+                "fragments": [
+                    {"type": "emote", "text": "Kappa", "emote": {"id": "25", "emote_set_id": "0", "format": ["static", "animated"]}},
+                    {"type": "text", "text": " "},
+                    {"type": "mention", "text": "@other", "mention": {"user_id": "300", "user_login": "other", "user_name": "Other"}},
+                    {"type": "text", "text": " "},
+                    {"type": "cheermote", "text": "cheer100", "cheermote": {"prefix": "cheer", "bits": 100, "tier": 1}},
+                    {"type": "text", "text": " https://example.com 🎉 "},
+                    {"type": "gif", "text": "wave", "gif": {"id": "g1", "asset": "https://media.example/wave.webp", "width": 120, "height": 90, "preview_url": "https://media.example/wave.png"}},
+                    {"type": "gif", "text": "top", "id": "g2", "asset": "https://media.example/top.webp"},
+                    {"type": "gif", "text": "bad", "id": "g3", "asset": "http://media.example/insecure.webp"},
+                    {"type": "powerup", "text": "boom"},
+                    {"text": "no type"}
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn chat_messages_are_normalized_with_every_fragment_variant() {
+        let m = normalize_chat_message(&chat_event(), 42).unwrap();
+        assert_eq!(
+            (m.id.as_str(), m.user_id.as_str(), m.login.as_str()),
+            ("msg-1", "200", "viewer")
+        );
+        assert_eq!(m.display_name, "Viewer");
+        assert_eq!(m.channel_id, "100");
+        assert_eq!(m.color.as_deref(), Some("#1E90FF"));
+        assert_eq!(m.bits, Some(100));
+        assert_eq!(m.received_at_ms, 42);
+        assert_eq!(m.badges.len(), 1, "badges without a set id are dropped");
+        assert_eq!(m.reply.as_ref().unwrap().parent_message_id, "p-1");
+        assert!(!m.truncated);
+        let kinds: Vec<&str> = m
+            .fragments
+            .iter()
+            .map(|f| match f {
+                ChatFragment::Text { .. } => "text",
+                ChatFragment::Emote { .. } => "emote",
+                ChatFragment::Gif { .. } => "gif",
+                ChatFragment::Cheermote { .. } => "cheermote",
+                ChatFragment::Mention { .. } => "mention",
+                ChatFragment::Link { .. } => "link",
+                ChatFragment::Unknown { .. } => "unknown",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "emote",
+                "text",
+                "mention",
+                "text",
+                "cheermote",
+                "text",
+                "link",
+                "text",
+                "gif",
+                "gif",
+                "unknown",
+                "unknown",
+                "unknown"
+            ]
+        );
+        match &m.fragments[0] {
+            ChatFragment::Emote {
+                id,
+                name,
+                url,
+                animated,
+            } => {
+                assert_eq!(
+                    (id.as_str(), name.as_str(), *animated),
+                    ("25", "Kappa", true)
+                );
+                assert_eq!(
+                    url,
+                    "https://static-cdn.jtvnw.net/emoticons/v2/25/animated/dark/2.0"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            matches!(&m.fragments[8], ChatFragment::Gif { id, asset, width: Some(120), height: Some(90), preview_url: Some(p) } if id == "g1" && asset.ends_with("wave.webp") && p.ends_with("wave.png"))
+        );
+        assert!(
+            matches!(&m.fragments[9], ChatFragment::Gif { id, width: None, .. } if id == "g2"),
+            "top-level gif fields"
+        );
+        assert!(
+            matches!(&m.fragments[10], ChatFragment::Unknown { raw_type, fallback_text } if raw_type == "gif" && fallback_text == "bad"),
+            "insecure gif asset falls back"
+        );
+        assert!(
+            matches!(&m.fragments[11], ChatFragment::Unknown { raw_type, fallback_text } if raw_type == "powerup" && fallback_text == "boom")
+        );
+        assert!(
+            matches!(&m.fragments[12], ChatFragment::Unknown { raw_type, .. } if raw_type.is_empty())
+        );
+    }
+
+    #[test]
+    fn fragments_serialize_with_a_type_tag_and_camel_case() {
+        let value = json!(ChatFragment::Unknown {
+            raw_type: "x".into(),
+            fallback_text: "y".into()
+        });
+        assert_eq!(
+            value,
+            json!({"type": "unknown", "rawType": "x", "fallbackText": "y"})
+        );
+        let gif = json!(ChatFragment::Gif {
+            id: "1".into(),
+            asset: "https://a.example/g".into(),
+            width: None,
+            height: Some(2),
+            preview_url: None
+        });
+        assert_eq!(gif["type"], "gif");
+        assert_eq!(gif["previewUrl"], Value::Null);
+        assert_eq!(gif["height"], 2);
+        let item = json!(deletion("m"));
+        assert_eq!(
+            item,
+            json!({"kind": "deletion", "messageId": "m", "userId": null, "login": null})
+        );
+        let message = json!(ChatItem::Message(message("a")));
+        assert_eq!(message["kind"], "message");
+        assert_eq!(message["id"], "a");
+        assert!(message["fragments"].is_array());
+        assert!(message["receivedAtMs"].is_number());
+    }
+
+    #[test]
+    fn malformed_and_hostile_messages_are_rejected_or_bounded() {
+        assert!(normalize_chat_message(&json!({}), 0).is_none());
+        assert!(
+            normalize_chat_message(&json!({"message_id": "a", "message": {}}), 0).is_none(),
+            "no chatter"
+        );
+        assert!(
+            normalize_chat_message(
+                &json!({"message_id": "a/../b", "chatter_user_id": "1", "message": {"text": "x"}}),
+                0
+            )
+            .is_none()
+        );
+        assert!(
+            normalize_chat_message(&json!({"message_id": "a", "chatter_user_id": "1"}), 0)
+                .is_none(),
+            "no message object"
+        );
+        let bad_color = normalize_chat_message(&json!({"message_id": "a", "chatter_user_id": "1", "color": "red", "message": {"text": "x"}}), 0).unwrap();
+        assert_eq!(bad_color.color, None);
+        assert_eq!(
+            bad_color.fragments,
+            vec![ChatFragment::Text { text: "x".into() }],
+            "falls back to the plain text"
+        );
+
+        let long = "あ".repeat(900);
+        let m = normalize_chat_message(&json!({"message_id": "a", "chatter_user_id": "1", "message": {"text": long, "fragments": [{"type": "text", "text": long}]}}), 0).unwrap();
+        assert!(m.truncated);
+        assert_eq!(m.text.chars().count(), MAX_MESSAGE_CHARS);
+        assert_eq!(m.fragments.len(), 1);
+        match &m.fragments[0] {
+            ChatFragment::Text { text } => assert_eq!(text.chars().count(), MAX_MESSAGE_CHARS),
+            other => panic!("{other:?}"),
+        }
+
+        let many: Vec<Value> = (0..400)
+            .map(|i| json!({"type": "text", "text": format!("w{i} ")}))
+            .collect();
+        let m = normalize_chat_message(&json!({"message_id": "a", "chatter_user_id": "1", "message": {"text": "x", "fragments": many}}), 0).unwrap();
+        assert!(m.fragments.len() <= MAX_FRAGMENTS);
+        assert!(m.truncated);
+
+        let ctrl = normalize_chat_message(&json!({"message_id": "a", "chatter_user_id": "1", "chatter_user_name": "Na\u{0}me\u{7}", "message": {"text": "a\u{0}b\nc"}}), 0).unwrap();
+        assert_eq!(ctrl.text, "abc");
+        assert_eq!(ctrl.display_name, "Name");
+    }
+
+    #[test]
+    fn long_text_is_cut_on_a_cluster_boundary() {
+        let family = "👨‍👩‍👧‍👦";
+        let text = format!("{}{family}", "a".repeat(MAX_MESSAGE_CHARS - 1));
+        let m = normalize_chat_message(&json!({"message_id": "a", "chatter_user_id": "1", "message": {"text": text, "fragments": [{"type": "text", "text": text}]}}), 0).unwrap();
+        assert!(
+            !m.truncated,
+            "exactly at the limit: the whole family counts as one character"
+        );
+        assert!(m.text.ends_with(family));
+        let over = format!("{}{family}x", "a".repeat(MAX_MESSAGE_CHARS - 1));
+        let m = normalize_chat_message(
+            &json!({"message_id": "a", "chatter_user_id": "1", "message": {"text": over}}),
+            0,
+        )
+        .unwrap();
+        assert!(m.truncated);
+        assert!(
+            m.text.ends_with(family),
+            "never a partial sequence: {:?}",
+            m.text.chars().last()
+        );
+    }
+
+    #[test]
+    fn other_notification_types_are_normalized() {
+        let deleted = normalize_notification(
+            "channel.chat.message_delete",
+            &json!({"message_id": "m1", "target_user_id": "9", "target_user_login": "bob"}),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            deleted,
+            ChatItem::Deletion {
+                message_id: "m1".into(),
+                user_id: Some("9".into()),
+                login: Some("bob".into())
+            }
+        );
+        assert_eq!(
+            normalize_notification("channel.chat.clear", &json!({}), 0),
+            Some(ChatItem::Clear {
+                user_id: None,
+                login: None
+            })
+        );
+        assert_eq!(
+            normalize_notification(
+                "channel.chat.clear_user_messages",
+                &json!({"target_user_id": "9", "target_user_login": "bob"}),
+                0
+            ),
+            Some(ChatItem::Clear {
+                user_id: Some("9".into()),
+                login: Some("bob".into())
+            })
+        );
+        assert!(
+            normalize_notification("channel.chat.clear_user_messages", &json!({}), 0).is_none()
+        );
+        assert!(normalize_notification("channel.chat.message_delete", &json!({}), 0).is_none());
+        let notice = normalize_notification("channel.chat.notification", &json!({"notice_type": "sub", "system_message": "Bob subscribed", "message": {"text": "hi"}, "chatter_user_id": "9"}), 0).unwrap();
+        assert!(
+            matches!(notice, ChatItem::Notice { ref notice_type, ref system_message, ref text, .. } if notice_type == "sub" && system_message == "Bob subscribed" && text == "hi")
+        );
+        assert!(normalize_notification("channel.follow", &json!({}), 0).is_none());
+    }
+
+    // ------------------------------------------------------------------------ dedup
+
+    #[test]
+    fn dedup_ring_forgets_the_oldest_key_first() {
+        let mut ring = DedupRing::new(3);
+        assert!(ring.is_empty());
+        assert!(ring.insert("a") && ring.insert("b") && ring.insert("c"));
+        assert!(!ring.insert("a"));
+        assert!(ring.insert("d"), "evicts a");
+        assert!(ring.insert("a"), "a was forgotten");
+        assert_eq!(ring.len(), 3);
+        ring.clear();
+        assert!(ring.is_empty());
+        assert!(ring.insert("d"));
+    }
+
+    // -------------------------------------------------------------------------- hub
+
+    #[test]
+    fn nothing_is_delivered_before_the_batch_window_expires() {
+        let hub = EventHub::new(64, 64, 33);
+        let g = hub.begin_session("abc");
+        hub.push_message(g, "1", message("m1"), 100);
+        hub.push_message(g, "2", message("m2"), 120);
+        let early = hub.poll(110, 8);
+        assert!(early.events.is_empty());
+        assert_eq!(
+            early.next_poll_ms, 23,
+            "window is measured from the oldest queued item"
+        );
+        assert!(early.active);
+        let out = hub.poll(133, 8);
+        assert_eq!(out.events.len(), 1);
+        assert_eq!(out.events[0]["type"], "chatBatch");
+        assert_eq!(out.events[0]["sessionId"], "chat-1");
+        assert_eq!(
+            item_ids(&out),
+            ["m1", "m2"],
+            "the whole queue is flushed on expiry"
+        );
+        assert_eq!(out.metrics.delivered, 2);
+        assert_eq!(out.metrics.batches_emitted, 1);
+        assert_eq!(out.next_poll_ms, 33);
+    }
+
+    #[test]
+    fn full_message_queue_drops_the_oldest_and_counts_it() {
+        let hub = EventHub::new(3, 8, 33);
+        let g = hub.begin_session("abc");
+        for n in 1..=5 {
+            hub.push_message(g, &format!("k{n}"), message(&format!("m{n}")), 0);
+        }
+        let out = hub.poll(100, 8);
+        assert_eq!(item_ids(&out), ["m3", "m4", "m5"]);
+        assert_eq!(out.metrics.dropped_messages, 2);
+        assert_eq!(out.metrics.max_queue_depth, 3);
+        assert_eq!(out.metrics.events_processed, 5);
+    }
+
+    #[test]
+    fn retained_events_survive_a_message_flood_and_keep_their_order() {
+        let hub = EventHub::new(4, 8, 33);
+        let g = hub.begin_session("abc");
+        hub.push_message(g, "k1", message("m1"), 0);
+        hub.push_chat_item(g, "d1", deletion("m1"), 0);
+        for n in 2..=11 {
+            hub.push_message(g, &format!("k{n}"), message(&format!("m{n}")), 0);
+        }
+        hub.push_chat_item(
+            g,
+            "c1",
+            ChatItem::Clear {
+                user_id: None,
+                login: None,
+            },
+            0,
+        );
+        let out = hub.poll(100, 8);
+        // m1 was shed, its deletion is retained; clear has neither id nor messageId.
+        assert_eq!(item_ids(&out), ["m1", "m8", "m9", "m10", "m11", "?"]);
+        assert_eq!(out.metrics.dropped_messages, 7);
+        assert_eq!(out.metrics.dropped_retained, 0);
+        let kinds: Vec<String> = out.events[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "deletion", "message", "message", "message", "message", "clear"
+            ]
+        );
+    }
+
+    #[test]
+    fn retained_overflow_drops_the_oldest_non_session_entry_and_counts_it() {
+        let hub = EventHub::new(8, 3, 33);
+        let g = hub.begin_session("abc");
+        hub.push_session(g, "connected", None, 0);
+        hub.push_chat_item(g, "d1", deletion("a"), 0);
+        hub.push_chat_item(g, "d2", deletion("b"), 0);
+        hub.push_chat_item(g, "d3", deletion("c"), 0);
+        hub.push_chat_item(g, "d4", deletion("d"), 0);
+        let out = hub.poll(0, 8);
+        assert_eq!(out.metrics.dropped_retained, 2);
+        assert_eq!(
+            out.events[0]["state"], "connected",
+            "session events are shed last"
+        );
+        assert_eq!(item_ids(&out), ["c", "d"]);
+    }
+
+    #[test]
+    fn duplicates_are_rejected_and_counted() {
+        let hub = EventHub::new(8, 8, 33);
+        let g = hub.begin_session("abc");
+        assert_eq!(
+            hub.push_message(g, "same", message("m1"), 0),
+            PushOutcome::Accepted
+        );
+        assert_eq!(
+            hub.push_message(g, "same", message("m1"), 1),
+            PushOutcome::Duplicate
+        );
+        assert_eq!(
+            hub.push_chat_item(g, "same", deletion("m1"), 1),
+            PushOutcome::Duplicate,
+            "keys are shared across item kinds"
+        );
+        let out = hub.poll(100, 8);
+        assert_eq!(item_ids(&out), ["m1"]);
+        assert_eq!(out.metrics.duplicates, 2);
+        assert_eq!(out.metrics.events_processed, 1);
+    }
+
+    #[test]
+    fn a_new_session_purges_the_queue_and_rejects_stale_generations() {
+        let hub = EventHub::new(8, 8, 33);
+        let old = hub.begin_session("first");
+        hub.push_message(old, "a", message("old1"), 0);
+        hub.push_chat_item(old, "b", deletion("old1"), 0);
+        hub.push_health(json!({"endpoints": []}));
+        let new = hub.begin_session("second");
+        assert_eq!((old, new), (1, 2));
+        assert_eq!(
+            hub.push_message(old, "c", message("late"), 1),
+            PushOutcome::Stale
+        );
+        assert!(!hub.push_session(old, "connected", None, 1));
+        assert_eq!(
+            hub.push_message(0, "d", message("zero"), 1),
+            PushOutcome::Stale
+        );
+        hub.push_message(new, "a", message("new1"), 1);
+        let out = hub.poll(200, 8);
+        assert_eq!(
+            out.metrics.stale_rejected, 3,
+            "counters restart with the session"
+        );
+        assert_eq!(item_ids(&out), ["new1"]);
+        let types: Vec<&str> = out
+            .events
+            .iter()
+            .map(|e| e["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            ["health", "chatBatch"],
+            "health (generation 0) survives, old chat does not"
+        );
+        assert_eq!(out.events[1]["sessionId"], "chat-2");
+    }
+
+    #[test]
+    fn ending_a_session_delivers_closed_once_then_goes_inactive() {
+        let hub = EventHub::new(8, 8, 33);
+        let g = hub.begin_session("abc");
+        hub.push_message(g, "a", message("m1"), 0);
+        hub.end_session(g, Some("left"), 5);
+        assert_eq!(
+            hub.push_message(g, "b", message("m2"), 6),
+            PushOutcome::Stale
+        );
+        hub.end_session(g, None, 7);
+        let out = hub.poll(10, 8);
+        assert_eq!(item_ids(&out), ["m1"]);
+        let closed = out.events.last().unwrap();
+        assert_eq!(closed["type"], "session");
+        assert_eq!(closed["state"], "closed");
+        assert_eq!(closed["detail"], "left");
+        assert_eq!(closed["sessionId"], "chat-1");
+        assert!(
+            !out.active,
+            "queue drained and no session: Dart can stop polling"
+        );
+        assert_eq!(out.next_poll_ms, 0);
+        assert_eq!(hub.active_generation(), 0);
+        let again = hub.poll(500, 8);
+        assert!(again.events.is_empty() && !again.active);
+    }
+
+    #[test]
+    fn session_events_flush_immediately_and_split_chat_batches() {
+        let hub = EventHub::new(8, 8, 33);
+        let g = hub.begin_session("abc");
+        hub.push_message(g, "a", message("m1"), 0);
+        hub.push_session(g, "reconnecting", Some("keepalive"), 1);
+        hub.push_message(g, "b", message("m2"), 2);
+        let out = hub.poll(3, 8);
+        let types: Vec<&str> = out
+            .events
+            .iter()
+            .map(|e| e["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["chatBatch", "session", "chatBatch"]);
+        assert_eq!(out.events[1]["state"], "reconnecting");
+        assert_eq!(out.metrics.batches_emitted, 2);
+    }
+
+    #[test]
+    fn max_events_limits_a_poll_and_leaves_the_rest_for_the_next_one() {
+        let hub = EventHub::new(32, 32, 33);
+        let g = hub.begin_session("abc");
+        for n in 0..3 {
+            hub.push_message(g, &format!("m{n}"), message(&format!("m{n}")), 0);
+            hub.push_session(g, &format!("s{n}"), None, 0);
+        }
+        let first = hub.poll(0, 2);
+        assert_eq!(first.events.len(), 2);
+        assert_eq!(first.next_poll_ms, 0, "work is waiting: poll again at once");
+        assert!(first.active);
+        let mut all = first.events;
+        for _ in 0..10 {
+            let out = hub.poll(1, 2);
+            all.extend(out.events);
+            if out.metrics.queue_depth == 0 {
+                break;
+            }
+        }
+        let states: Vec<&str> = all
+            .iter()
+            .filter(|e| e["type"] == "session")
+            .map(|e| e["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            all.len(),
+            6,
+            "three batches and three session events, none lost"
+        );
+        assert_eq!(
+            states,
+            ["s0", "s1", "s2"],
+            "order is preserved across polls"
+        );
+        assert_eq!(hub.metrics().queue_depth, 0);
+    }
+
+    #[test]
+    fn large_bursts_are_split_into_bounded_batches() {
+        let hub = EventHub::new(2048, 8, 33);
+        let g = hub.begin_session("abc");
+        for n in 0..600 {
+            hub.push_message(g, &format!("k{n}"), message(&format!("m{n}")), 0);
+        }
+        let out = hub.poll(100, 64);
+        let sizes: Vec<usize> = out
+            .events
+            .iter()
+            .map(|e| e["items"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(
+            sizes,
+            [MAX_BATCH_ITEMS, MAX_BATCH_ITEMS, 600 - 2 * MAX_BATCH_ITEMS]
+        );
+        assert_eq!(out.metrics.delivered, 600);
+        assert_eq!(out.metrics.batches_emitted, 3);
+    }
+
+    #[test]
+    fn idle_polling_backs_off_and_resets_after_activity() {
+        let hub = EventHub::new(8, 8, 33);
+        let g = hub.begin_session("abc");
+        let idle: Vec<u64> = (0..6).map(|n| hub.poll(1000 + n, 8).next_poll_ms).collect();
+        assert_eq!(idle, [33, 66, 132, 250, 250, 250]);
+        hub.push_message(g, "a", message("m1"), 2000);
+        let busy = hub.poll(2100, 8);
+        assert_eq!(busy.next_poll_ms, 33);
+        assert_eq!(
+            hub.poll(2200, 8).next_poll_ms,
+            33,
+            "first idle poll after activity"
+        );
+    }
+
+    #[test]
+    fn provider_activity_keeps_polling_alive_without_a_chat_session() {
+        let hub = EventHub::new(8, 8, 33);
+        let idle = hub.poll(0, 8);
+        assert!(!idle.active);
+        assert_eq!(idle.next_poll_ms, 0);
+        hub.set_provider_active(true);
+        assert!(hub.poll(1, 8).active);
+        hub.push_health(json!({"endpoints": [{"id": "a"}]}));
+        let out = hub.poll(2, 8);
+        assert_eq!(out.events[0]["type"], "health");
+        assert_eq!(out.events[0]["endpoints"][0]["id"], "a");
+        hub.set_provider_active(false);
+        assert!(!hub.poll(3, 8).active);
+    }
+
+    #[test]
+    fn poll_json_has_the_documented_shape_and_counters_are_exposed() {
+        let hub = EventHub::new(8, 8, 33);
+        let g = hub.begin_session("abc");
+        hub.note_reconnect();
+        hub.note_keepalive_timeout();
+        hub.note_malformed();
+        hub.push_message(g, "a", message("m1"), 0);
+        let json = hub.poll(100, 8).to_json();
+        assert!(json["events"].is_array());
+        assert_eq!(json["active"], true);
+        assert!(json["nextPollMs"].is_number());
+        let metrics = &json["metrics"];
+        for key in [
+            "queueDepth",
+            "maxQueueDepth",
+            "droppedMessages",
+            "droppedRetained",
+            "eventsProcessed",
+            "duplicates",
+            "staleRejected",
+            "batchesEmitted",
+            "delivered",
+            "reconnects",
+            "keepaliveTimeouts",
+            "malformed",
+        ] {
+            assert!(metrics[key].is_number(), "{key}");
+        }
+        assert_eq!(
+            (
+                metrics["reconnects"].as_u64(),
+                metrics["keepaliveTimeouts"].as_u64(),
+                metrics["malformed"].as_u64()
+            ),
+            (Some(1), Some(1), Some(1))
+        );
+        assert_eq!(hub.metrics_json()["queueDepth"], 0);
+    }
+
+    #[test]
+    fn reconfigure_applies_limits_in_place_and_sheds_the_excess() {
+        let hub = EventHub::new(10, 10, 33);
+        let g = hub.begin_session("abc");
+        for n in 0..8 {
+            hub.push_message(g, &format!("k{n}"), message(&format!("m{n}")), 0);
+        }
+        hub.reconfigure(3, 10, 50);
+        let out = hub.poll(100, 8);
+        assert_eq!(item_ids(&out), ["m5", "m6", "m7"]);
+        assert_eq!(out.metrics.dropped_messages, 5);
+        assert_eq!(out.next_poll_ms, 50, "the new window is in effect");
+    }
+
+    #[test]
+    fn batch_window_is_clamped_to_the_documented_range() {
+        for (asked, expected) in [(1u64, 16u64), (33, 33), (500, 50)] {
+            let hub = EventHub::new(8, 8, asked);
+            hub.begin_session("abc");
+            assert_eq!(
+                hub.poll(0, 8).next_poll_ms,
+                expected,
+                "idle poll reports the window"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------ synthetic load
+
+    #[test]
+    fn synthetic_messages_are_deterministic_and_cover_the_corpora() {
+        let mut a = SyntheticGenerator::new(99);
+        let mut b = SyntheticGenerator::new(99);
+        let first: Vec<ChatMessage> = (0..200).map(|n| a.next_message(n)).collect();
+        let second: Vec<ChatMessage> = (0..200).map(|n| b.next_message(n)).collect();
+        assert_eq!(first, second);
+        assert_eq!(a.index(), 200);
+        let ids: HashSet<&str> = first.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), 200);
+        assert!(first.iter().any(|m| m.text.contains("こんばんは")));
+        assert!(first.iter().any(|m| m.text.contains('👨')));
+        assert!(first.iter().any(|m| m.text.contains("مرحبا")));
+        assert!(first.iter().any(|m| m.text.contains("שלום")));
+        assert!(first.iter().any(|m| {
+            m.fragments
+                .iter()
+                .any(|f| matches!(f, ChatFragment::Emote { .. }))
+        }));
+        assert!(first.iter().any(|m| {
+            m.fragments
+                .iter()
+                .any(|f| matches!(f, ChatFragment::Mention { .. }))
+        }));
+        assert!(first.iter().any(|m| {
+            m.fragments
+                .iter()
+                .any(|f| matches!(f, ChatFragment::Link { .. }))
+        }));
+        assert_ne!(SyntheticGenerator::new(1).next_message(0).text.len(), 0);
+    }
+
+    #[test]
+    fn realistic_rates_lose_nothing_stay_ordered_and_stay_within_the_batch_window() {
+        for rate in [10u32, 50, 100, 250, 500] {
+            let report = run_virtual(rate, 10_000, 33, 2048, 1024, 33);
+            assert_eq!(report.produced, u64::from(rate) * 10, "{rate}/s");
+            assert_eq!(report.delivered, report.produced, "{rate}/s");
+            assert_eq!(report.dropped_messages, 0, "{rate}/s");
+            assert_eq!(report.dropped_retained, 0, "{rate}/s");
+            assert_eq!(
+                report.retained_delivered, report.retained_produced,
+                "{rate}/s"
+            );
+            assert!(report.ordered, "{rate}/s");
+            assert!(
+                report.max_latency_ms <= 33 + 33,
+                "{rate}/s latency {}",
+                report.max_latency_ms
+            );
+            assert!(report.max_batch_items <= MAX_BATCH_ITEMS as u64);
+            assert!(report.max_queue_depth <= 2048);
+        }
+    }
+
+    #[test]
+    fn overload_sheds_messages_but_never_retained_events_or_order() {
+        let report = run_virtual(500, 10_000, 1_000, 64, 1024, 33);
+        assert_eq!(report.produced, 5_000);
+        assert!(report.dropped_messages > 0);
+        assert_eq!(report.delivered + report.dropped_messages, report.produced);
+        assert_eq!(report.retained_produced, 50);
+        assert_eq!(
+            report.retained_delivered, 50,
+            "deletions are retained, not shed"
+        );
+        assert_eq!(report.dropped_retained, 0);
+        assert!(report.ordered);
+        assert!(report.max_queue_depth <= 64 + 1024);
+    }
+
+    #[test]
+    fn load_reports_serialize_in_camel_case() {
+        let value = json!(run_virtual(10, 200, 33, 64, 64, 33));
+        for key in [
+            "ratePerSec",
+            "durationMs",
+            "produced",
+            "delivered",
+            "droppedMessages",
+            "retainedDelivered",
+            "ordered",
+            "maxLatencyMs",
+        ] {
+            assert!(value.get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn requested_channel_accepts_either_key() {
+        assert_eq!(
+            requested_channel(&json!({"channel": "a"})).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            requested_channel(&json!({"login": "b"})).as_deref(),
+            Some("b")
+        );
+        assert_eq!(requested_channel(&json!({})), None);
+    }
+}

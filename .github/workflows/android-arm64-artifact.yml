@@ -28,6 +28,10 @@ on:
         description: 'Include the Stremio validation route and native library'
         type: boolean
         default: false
+      twitch:
+        description: 'Include the native Twitch client library'
+        type: boolean
+        default: false
   pull_request:
     types: [labeled]
 
@@ -234,11 +238,18 @@ jobs:
           bash native/fushi_stremio/build_android_so.sh "$ANDROID_NDK_LATEST_HOME" arm64-v8a
           bash native/fushi_stremio/verify_abi.sh native/fushi_stremio/prebuilt/android/arm64-v8a/libfushi_stremio.so
 
+      - name: Bundle optional Twitch library
+        if: inputs.twitch
+        run: |
+          bash native/fushi_twitch/build_android_so.sh "$ANDROID_NDK_LATEST_HOME" arm64-v8a
+          bash native/fushi_twitch/verify_abi.sh native/fushi_twitch/prebuilt/android/arm64-v8a/libfushi_twitch.so
+
       - name: Build arm64-v8a release APK
         working-directory: fushi
         run: >-
           flutter build apk --release
           --dart-define=FUSHI_STREMIO=${{ inputs.stremio || false }}
+          --dart-define=FUSHI_TWITCH=${{ inputs.twitch || false }}
           --target-platform android-arm64 --split-per-abi
           --build-number "$RELEASE_SEQUENCE"
 
@@ -249,6 +260,15 @@ jobs:
           set -euo pipefail
           for apk in build/app/outputs/flutter-apk/*arm64-v8a*.apk; do
             unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libfushi_stremio.so'
+          done
+
+      - name: Verify Twitch is present in the arm64 APK
+        if: inputs.twitch
+        working-directory: fushi
+        run: |
+          set -euo pipefail
+          for apk in build/app/outputs/flutter-apk/*arm64-v8a*.apk; do
+            unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libfushi_twitch.so'
           done
 
       - name: List build output

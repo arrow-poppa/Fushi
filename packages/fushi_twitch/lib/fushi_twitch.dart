@@ -53,10 +53,10 @@ final class TwitchClient {
   final Map<String, Object?> options;
 
   /// How long [dispose] waits, separately, for the last running command and
-  /// for the native worker to confirm that `ftw_close` returned. A worker that
-  /// stays busy past it is reported through [closeTimedOut] and [bridgeState]
-  /// (`closing`): the handle is then released as soon as the worker gets to
-  /// close it, never from another isolate.
+  /// for the native worker to confirm that `ftw_close` returned and exit. A
+  /// worker that stays busy past it is reported through [closeTimedOut] and
+  /// [bridgeState] (`closing`): the handle is then released as soon as the
+  /// worker gets to close it, never from another isolate while it lives.
   final Duration closeGrace;
 
   final String? _libraryPath;
@@ -68,10 +68,10 @@ final class TwitchClient {
       _Bridge(_libraryPath, closeGrace: closeGrace, onCrash: _onBridgeCrashed);
 
   // Retired bridges only keep the diagnostics honest: a handle whose teardown
-  // never got confirmed stays visible in [teardownConfirmed].
+  // never got confirmed, and every crashed worker, stay visible in
+  // [teardownConfirmed], [workerCrashed] and [crashReclaimed].
   final _retired = <_Bridge>[];
-  bool _retiredTimedOut = false, _retiredCrashed = false;
-  int _retiredCrashes = 0;
+  bool _retiredTimedOut = false;
 
   final _events = StreamController<TwitchEvent>.broadcast();
   final _batches = StreamController<ChatBatchEvent>.broadcast();
@@ -125,15 +125,29 @@ final class TwitchClient {
   /// True once a worker isolate died without closing its handle. Sticky for
   /// the lifetime of this client, also after a clean recovery.
   bool get workerCrashed =>
-      _retiredCrashed ||
-      _bridge.workerCrashed ||
-      _retired.any((bridge) => bridge.workerCrashed);
+      _bridge.workerCrashed || _retired.any((bridge) => bridge.workerCrashed);
+
+  /// True when at least one worker crashed and the native handle of EVERY
+  /// crashed worker was reclaimed after its isolate exited (the bridge closes
+  /// it by token from a throw-away isolate). It does not make
+  /// [teardownConfirmed] true: no worker confirmed that close, and the
+  /// reclamation is reported separately so a crash is never masked. `false`
+  /// when nothing crashed, and `false` when a handle could not be reclaimed
+  /// (for example a worker that died before it reported its handle).
+  bool get crashReclaimed {
+    final crashed = [
+      _bridge,
+      ..._retired,
+    ].where((bridge) => bridge.workerCrashed).toList();
+    return crashed.isNotEmpty &&
+        crashed.every((bridge) => bridge.crashReclaimed);
+  }
 
   /// True only when every native handle this client opened was confirmed
-  /// closed by its worker (`ftw_close` returned), and none was leaked by a
-  /// crash. A timeout or a crash never turns this on.
+  /// closed by its worker (`ftw_close` returned) and that worker exited. A
+  /// timeout or a crash never turns this on, not even after the reaper
+  /// reclaimed the handle.
   bool get teardownConfirmed =>
-      _retiredCrashes == 0 &&
       _retired.every((bridge) => bridge.teardownConfirmed) &&
       _bridge.teardownConfirmed;
 
@@ -149,9 +163,24 @@ final class TwitchClient {
   int get workerId => _bridge._id;
 
   /// Test-only: forcefully terminates the worker isolate without calling
-  /// close(). The native handle stays allocated, as in a real crash.
+  /// close(). The native handle stays allocated until the reaper reclaims it
+  /// (see [crashReclaimed]), as after a real crash; this completes after that.
   Future<void> debugTerminateWorkerForTest() =>
       _bridge.debugTerminateWorkerForTest();
+
+  /// Test-only: closes the current bridge right now, bypassing the command
+  /// queue, so a test can race a close against a running [initialize]. Reports
+  /// the final diagnostics of THAT bridge once its close returned.
+  Future<({bool teardownConfirmed, bool closeTimedOut, bool terminated})>
+  debugCloseBridgeForTest() async {
+    final bridge = _bridge;
+    await bridge.close();
+    return (
+      teardownConfirmed: bridge.teardownConfirmed,
+      closeTimedOut: bridge.closeTimedOut,
+      terminated: bridge._terminated.isCompleted,
+    );
+  }
 
   void _emit(TwitchEvent event) {
     if (!_events.isClosed) _events.add(event);
@@ -160,12 +189,10 @@ final class TwitchClient {
   void _retire(_Bridge old) {
     if (old.state == BridgeLifecycleState.idle) return;
     _retiredTimedOut = _retiredTimedOut || old.closeTimedOut;
-    if (old.workerCrashed) {
-      _retiredCrashed = true;
-      _retiredCrashes++;
-    } else if (!old.teardownConfirmed) {
-      _retired.add(old);
-    }
+    // A crashed bridge is never `teardownConfirmed`, so it stays here for good
+    // and keeps [workerCrashed], [teardownConfirmed] and [crashReclaimed]
+    // honest; a bridge that is still closing is judged again when it settles.
+    if (old.workerCrashed || !old.teardownConfirmed) _retired.add(old);
   }
 
   void _replaceBridge() {
@@ -429,6 +456,13 @@ final class TwitchClient {
         const TwitchEvent('worker', loading: false, error: 'close_timeout'),
       );
     }
+    // Earlier crashed workers may still be waiting for their handle to be
+    // reclaimed; give them the same bounded chance to finish.
+    await Future.wait([
+      for (final old in _retired)
+        if (old.workerCrashed)
+          old.whenWorkerTerminated.timeout(closeGrace, onTimeout: () {}),
+    ]);
     await _authTail;
     _chatSession = null;
     await _events.close();

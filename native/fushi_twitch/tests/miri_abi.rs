@@ -4,7 +4,8 @@
 //! cargo +nightly-2026-12-14 miri test --locked --test miri_abi
 //! ```
 //!
-//! Miri checks the unsafe string ownership of the C ABI (`CString::into_raw` /
+//! Miri checks the handle registry (a made-up token without provenance is answered, never
+//! dereferenced), the unsafe string ownership of the C ABI (`CString::into_raw` /
 //! `CString::from_raw`, `CStr::from_ptr` on library-owned buffers), the lifecycle gate, the
 //! event hub (queues, retained shedding, the out-of-band `resyncRequired` and terminal
 //! `closed`), the dedup ring and the parsers, for undefined behaviour, data races on the
@@ -24,7 +25,7 @@ use fushi_twitch::eventsub::{FrameKind, parse_frame};
 use fushi_twitch::filter::RequestFilter;
 use fushi_twitch::hls::parse_playlist;
 use fushi_twitch::lifecycle::{CLOSED, CLOSING, Lifecycle, OPEN};
-use fushi_twitch::{ftw_call, ftw_cancel, ftw_close, ftw_free, ftw_poll_events};
+use fushi_twitch::{Worker, ftw_call, ftw_cancel, ftw_close, ftw_free, ftw_poll_events};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString};
 
@@ -77,6 +78,40 @@ fn null_arguments_answer_with_data_and_a_null_poll_without_touching_a_worker() {
     // SAFETY: closing null is a documented no-op.
     unsafe { ftw_close(std::ptr::null_mut()) };
     ftw_cancel(u64::MAX, 1);
+}
+
+/// Handles are registry tokens, not addresses. A token that was never issued carries no
+/// provenance (`without_provenance`), so any attempt to dereference it would be reported by Miri
+/// under `-Zmiri-strict-provenance`; the library must answer with data and touch nothing.
+#[test]
+fn a_made_up_handle_without_provenance_is_answered_with_data_and_never_dereferenced() {
+    let bogus_const = std::ptr::without_provenance::<Worker>(0xdead_beef);
+    let bogus_mut = std::ptr::without_provenance_mut::<Worker>(0xdead_beef);
+    let input = CString::new(r#"{"op":"init"}"#).unwrap();
+
+    // SAFETY: the handle is only looked up in the registry, never dereferenced; `input` is a
+    // live NUL-terminated string.
+    let reply = unsafe { ftw_call(bogus_const, input.as_ptr()) };
+    assert!(!reply.is_null());
+    // SAFETY: `reply` is a live, NUL-terminated string just returned by the library.
+    let text = unsafe { CStr::from_ptr(reply) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    // SAFETY: `reply` came from the library and is freed exactly once.
+    unsafe { ftw_free(reply) };
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["error"], "closed");
+
+    // SAFETY: the handle is only looked up, never dereferenced.
+    let poll = unsafe { ftw_poll_events(bogus_const, 8) };
+    assert!(poll.is_null(), "an unknown worker polls as null");
+
+    // SAFETY: the handle is only looked up, never dereferenced; closing it is a no-op, also
+    // when repeated.
+    unsafe { ftw_close(bogus_mut) };
+    // SAFETY: as above.
+    unsafe { ftw_close(bogus_mut) };
 }
 
 #[test]

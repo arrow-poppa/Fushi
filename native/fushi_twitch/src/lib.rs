@@ -2,11 +2,11 @@
 //!
 //! Exports (all wrapped in `catch_unwind`, none unwinds across the boundary):
 //!
-//! * `ftw_open() -> *mut Worker`
+//! * `ftw_open() -> *mut Worker`: the returned value is an opaque **handle token**, not the
+//!   address of anything (see "Handle registry" below).
 //! * `ftw_call(worker, json) -> *mut c_char`: one command, one JSON envelope back.
 //! * `ftw_poll_events(worker, max_events) -> *mut c_char`: drains the chat/health hub. Safe to
-//!   call from another thread than `ftw_call`; the caller must stop polling before
-//!   `ftw_close`.
+//!   call from another thread than `ftw_call`, also while `ftw_close` runs.
 //! * `ftw_cancel(id, generation)`: the only function that may be called without the worker.
 //! * `ftw_free(ptr)`: frees any string returned above; null is a no-op.
 //! * `ftw_close(worker)`
@@ -24,18 +24,27 @@
 //!   (`invalid_request`) that the caller must release with `ftw_free`.
 //! * `ftw_poll_events(null, _)` returns `null` directly; `ftw_free(null)` is a no-op. The
 //!   asymmetry is deliberate: a poll has no error channel, `null` means "stop polling".
-//! * `ftw_call` on a worker that is closing answers `{"error": "closed"}`; `ftw_poll_events`
-//!   answers `null`. Requests above 8 MiB answer `size`, bytes that are not JSON answer
-//!   `invalid_request`.
+//! * `ftw_call` on a worker that is closing, already closed or never existed answers
+//!   `{"error": "closed"}`; `ftw_poll_events` answers `null`; `ftw_close` is a no-op. Requests
+//!   above 8 MiB answer `size`, bytes that are not JSON answer `invalid_request`.
 //!
-//! Violating a pointer precondition is undefined behaviour and cannot be detected: a `worker`
-//! that was not returned by `ftw_open` or that was already closed, an `input` that is not
-//! NUL-terminated, a string passed to `ftw_free` twice or not allocated by this library, and any
-//! call that *starts* after `ftw_close` was entered. Calls that were already admitted when
-//! `ftw_close` began are tolerated: they are cancelled where possible and waited for (bounded by
-//! `CLOSE_GRACE`); if one is still running afterwards the worker is intentionally leaked rather
-//! than freed under it. See `docs/twitch-ffi-safety.md` for the full table and the `unsafe`
-//! audit inventory.
+//! # Handle registry
+//!
+//! A worker handle is a process-wide, monotonically allocated, non-zero token (an address-sized
+//! integer carrying no provenance), looked up in a registry that owns every live worker as an
+//! `Arc<Worker>`. No entry point ever dereferences a handle: each one resolves the token first,
+//! so a handle that is stale, repeated, closed concurrently or simply made up is answered with
+//! data (`closed` / `null` / no-op) instead of being read through. A call or poll holds its own
+//! `Arc` for its whole duration, so `ftw_close` can remove the registry entry at any time: the
+//! worker is torn down when the last reference goes away, never under a running operation.
+//!
+//! Two preconditions remain, and violating them is undefined behaviour that cannot be detected:
+//! an `input` that is not NUL-terminated or not readable for the duration of the call, and a
+//! string passed to `ftw_free` twice or not allocated by this library. `ftw_close` waits up to
+//! `CLOSE_GRACE` for admitted calls to leave; if one is still running afterwards it returns
+//! anyway (an unclean drop in `ffi-audit` builds) and the worker finishes tearing down as soon as
+//! that call returns. See `docs/twitch-ffi-safety.md` for the full table and the `unsafe` audit
+//! inventory.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -73,8 +82,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use util::{get_bool, get_str, get_str_list, get_u64, mono_ms};
@@ -167,6 +176,12 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
+/// Next handle token. Tokens are never zero (zero is the null handle) and never reused while
+/// their worker is registered.
+static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
+/// handle token -> live worker. The registry owns one `Arc`; every in-flight call or poll owns
+/// another, so a worker outlives the operations that are inside it.
+static WORKERS: LazyLock<RwLock<HashMap<usize, Arc<Worker>>>> = LazyLock::new(Default::default);
 /// worker id -> latest valid request generation. Written by `ftw_cancel` from any thread.
 static CANCEL: LazyLock<Mutex<HashMap<u64, watch::Sender<u64>>>> = LazyLock::new(Default::default);
 
@@ -450,7 +465,7 @@ pub struct Worker {
     cancel: watch::Receiver<u64>,
 }
 
-// `ftw_poll_events` runs on another thread than `ftw_call` against the same `&Worker`.
+// `ftw_poll_events` runs on another thread than `ftw_call` against the same `Arc<Worker>`.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Worker>();
@@ -500,11 +515,10 @@ impl Worker {
         Some(guard)
     }
 
-    /// First half of `ftw_close`: `Open -> Closing`, wake every cancellable read, stop the
-    /// background tasks, then wait up to `grace` for admitted operations to leave. Returns
-    /// `true` when nothing is in flight any more, i.e. when freeing the worker is safe.
-    /// Idempotent, and it takes `&self` so it can run while other threads are still inside.
-    fn quiesce(&self, grace: Duration) -> bool {
+    /// Non-blocking half of closing: `Open -> Closing` (new calls and polls are refused), wake
+    /// every cancellable read and stop the background tasks. Idempotent, and it takes `&self`
+    /// so it can run while other threads are still inside.
+    fn start_closing(&self) {
         self.lifecycle.begin_close();
         // Dropping the sender wakes `cancel.changed()` in every in-flight cancellable read.
         if let Ok(mut map) = CANCEL.lock() {
@@ -512,6 +526,13 @@ impl Worker {
         }
         self.core.chat.shutdown();
         self.core.resolvers.shutdown();
+    }
+
+    /// [`Self::start_closing`], then wait up to `grace` for admitted operations to leave.
+    /// Returns `true` when nothing is in flight any more.
+    #[cfg(test)]
+    fn quiesce(&self, grace: Duration) -> bool {
+        self.start_closing();
         let deadline = Instant::now() + grace;
         while self.lifecycle.in_flight() != 0 {
             if Instant::now() >= deadline {
@@ -593,23 +614,83 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // `ftw_close` has normally quiesced the worker already; every step is idempotent, so a
-        // worker dropped any other way (a failed open, a unit test) is torn down the same way.
-        self.lifecycle.begin_close();
-        if let Ok(mut map) = CANCEL.lock() {
-            map.remove(&self.id);
-        }
-        self.core.chat.shutdown();
-        self.core.resolvers.shutdown();
-        if self.lifecycle.in_flight() != 0 {
-            audit::unclean_drop();
-        }
+        // This runs when the last `Arc<Worker>` goes away: normally inside `ftw_close`, but on
+        // the thread of a slow call or poll when `ftw_close` gave up waiting for it. Nothing can
+        // be in flight any more (every operation holds an `Arc`), and every step is idempotent.
+        self.start_closing();
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(CLOSE_GRACE);
+            shut_down_runtime(runtime);
         }
         self.lifecycle.finish_close();
         audit::closed();
     }
+}
+
+/// Shuts a worker runtime down, waiting at most `CLOSE_GRACE` for its tasks. Tokio refuses to
+/// block inside an async context, and the last `Arc<Worker>` may be released from one, so there
+/// the shutdown is handed to a short-lived thread that is not joined.
+fn shut_down_runtime(runtime: tokio::runtime::Runtime) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        runtime.shutdown_timeout(CLOSE_GRACE);
+        return;
+    }
+    let slot = Arc::new(Mutex::new(Some(runtime)));
+    let handoff = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("fushi-twitch-rt-drop".into())
+        .spawn(move || {
+            let runtime = handoff.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(runtime) = runtime {
+                runtime.shutdown_timeout(CLOSE_GRACE);
+            }
+        });
+    if spawned.is_err() {
+        // No thread could be started: stop the runtime without waiting, which is allowed in an
+        // async context, rather than dropping it there (that would panic).
+        let runtime = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(runtime) = runtime {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// Registers a new worker and returns its opaque handle token (never zero, never reused while
+/// the worker is registered). The token is an integer without provenance: it cannot be
+/// dereferenced, only looked up.
+fn register_worker(worker: Worker) -> *mut Worker {
+    let worker = Arc::new(worker);
+    let mut workers = WORKERS.write().unwrap_or_else(|e| e.into_inner());
+    let token = loop {
+        let candidate = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        if candidate != 0 && !workers.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+    workers.insert(token, worker);
+    // Counted under the write lock, so no `remove_worker` (and thus no `audit::closed`) can
+    // observe the worker before it has been counted as open.
+    audit::opened();
+    std::ptr::without_provenance_mut::<Worker>(token)
+}
+
+/// Resolves a handle token to its worker, or `None` for null, closed and made-up handles. The
+/// returned `Arc` keeps the worker alive for as long as the caller holds it.
+fn lookup_worker(handle: *const Worker) -> Option<Arc<Worker>> {
+    if handle.is_null() {
+        return None;
+    }
+    let workers = WORKERS.read().unwrap_or_else(|e| e.into_inner());
+    workers.get(&handle.addr()).cloned()
+}
+
+/// Unregisters a handle token and hands its registry reference to the caller. `None` for null,
+/// already closed and made-up handles, so a repeated or concurrent close is a no-op.
+fn remove_worker(handle: *mut Worker) -> Option<Arc<Worker>> {
+    if handle.is_null() {
+        return None;
+    }
+    let mut workers = WORKERS.write().unwrap_or_else(|e| e.into_inner());
+    workers.remove(&handle.addr())
 }
 
 fn into_c(value: &Value) -> *mut c_char {
@@ -624,19 +705,14 @@ fn into_c(value: &Value) -> *mut c_char {
 /// Creates a worker and returns its handle, or null when the runtime or the core could not be
 /// built (no error channel exists before a worker does).
 ///
-/// The handle is owned by the caller until it is passed to [`ftw_close`] exactly once.
+/// The handle is an opaque token, not a pointer: it is never dereferenced, so a stale or
+/// invented handle is harmless. It stays valid until it is passed to [`ftw_close`].
 #[unsafe(no_mangle)]
 pub extern "C" fn ftw_open() -> *mut Worker {
-    let handle = catch_unwind(Worker::new)
+    catch_unwind(Worker::new)
         .ok()
         .and_then(Result::ok)
-        .map_or(std::ptr::null_mut(), |worker| {
-            Box::into_raw(Box::new(worker))
-        });
-    if !handle.is_null() {
-        audit::opened();
-    }
-    handle
+        .map_or(std::ptr::null_mut(), register_worker)
 }
 
 /// Advances the cancellation generation of worker `id`. Reads issued with an older generation
@@ -656,23 +732,25 @@ pub extern "C" fn ftw_cancel(id: u64, generation: u64) {
 /// allocation itself failed). Release it with [`ftw_free`].
 ///
 /// Recoverable inputs: a null `worker` or `input` answers `invalid_request`, a worker that is
-/// closing answers `closed`, oversized or non-JSON input answers `size` / `invalid_request`,
-/// and a panic inside a command answers `internal`.
+/// closing, already closed or never opened answers `closed`, oversized or non-JSON input answers
+/// `size` / `invalid_request`, and a panic inside a command answers `internal`.
 ///
 /// # Safety
-/// `worker` must come from [`ftw_open`] and `ftw_close` must not have been entered for it yet
-/// (a call that starts after `ftw_close` began is a use after free the library cannot detect).
-/// `input` must be a valid, NUL-terminated, readable C string that stays alive for the call.
-/// Several threads may call `ftw_call` on one worker; commands run one at a time per call.
+/// `worker` may be any value: it is only looked up in the handle registry, never dereferenced.
+/// `input` must be null (answered with `invalid_request`) or a valid, NUL-terminated, readable C
+/// string that stays alive for the call. Several threads may call `ftw_call` on one worker,
+/// including while another thread closes it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftw_call(worker: *const Worker, input: *const c_char) -> *mut c_char {
     let envelope = catch_unwind(AssertUnwindSafe(|| {
         if worker.is_null() || input.is_null() {
             return TwError::new(code::INVALID_REQUEST).to_json();
         }
-        // SAFETY: `worker` is non-null and, by the documented contract, came from `ftw_open`
-        // and has not been closed (so the allocation is live). Only a shared reference is made.
-        let worker = unsafe { &*worker };
+        // The `Arc` is held for the whole call, so a concurrent `ftw_close` cannot free the
+        // worker under it; `_admitted` is declared after it and therefore released first.
+        let Some(worker) = lookup_worker(worker) else {
+            return TwError::new(code::CLOSED).to_json();
+        };
         let Some(_admitted) = worker.enter_call() else {
             return TwError::new(code::CLOSED).to_json();
         };
@@ -686,23 +764,20 @@ pub unsafe extern "C" fn ftw_call(worker: *const Worker, input: *const c_char) -
 }
 
 /// Drains the event hub. Returns one heap-allocated JSON poll envelope, or **null** (not an
-/// error envelope) for a null or closing worker and after a contained panic; `ftw_free(null)`
-/// is a no-op, so the caller may release the result unconditionally. Release it with
-/// [`ftw_free`].
+/// error envelope) for a null, closing, closed or never opened worker and after a contained
+/// panic; `ftw_free(null)` is a no-op, so the caller may release the result unconditionally.
+/// Release it with [`ftw_free`].
 ///
 /// # Safety
-/// `worker` must come from [`ftw_open`] and `ftw_close` must not have been entered for it yet.
-/// Safe to call from a different thread than `ftw_call`; the caller stops polling before it
-/// closes the worker.
+/// `worker` may be any value: it is only looked up in the handle registry, never dereferenced.
+/// Safe to call from a different thread than `ftw_call`, also while another thread closes the
+/// worker.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftw_poll_events(worker: *const Worker, max_events: u32) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
-        if worker.is_null() {
+        let Some(worker) = lookup_worker(worker) else {
             return std::ptr::null_mut();
-        }
-        // SAFETY: `worker` is non-null and, by the documented contract, came from `ftw_open`
-        // and has not been closed. Only a shared reference is made.
-        let worker = unsafe { &*worker };
+        };
         let Some(_admitted) = worker.enter_poll() else {
             return std::ptr::null_mut();
         };
@@ -730,34 +805,39 @@ pub unsafe extern "C" fn ftw_free(value: *mut c_char) {
     }));
 }
 
-/// Closes a worker: new calls and polls are refused, cancellable reads are woken, background
-/// tasks stop, and the runtime is shut down within a bounded grace period.
+/// Closes a worker: its handle is unregistered, new calls and polls are refused, cancellable
+/// reads are woken, background tasks stop, and the runtime is shut down within a bounded grace
+/// period. Closing a null, already closed or never opened handle is a no-op, so a repeated or
+/// concurrent close is harmless.
+///
+/// Calls and polls that were already admitted are waited for, together with the references they
+/// hold, for at most `CLOSE_GRACE`. If one is still running afterwards this function returns
+/// anyway (`ffi-audit` builds count an unclean drop) and the worker finishes tearing down on the
+/// thread of the last operation to leave. Nothing is leaked and nothing is freed under a running
+/// operation.
 ///
 /// # Safety
-/// `worker` must be null (a no-op) or come from [`ftw_open`], and must be closed at most once.
-/// No call may *start* on it after this function was entered. Calls and polls that were already
-/// admitted are waited for (bounded by `CLOSE_GRACE`); if one is still running afterwards the
-/// worker is deliberately leaked instead of freed under it, which `ffi-audit` builds count as
-/// an unclean drop.
+/// `worker` may be any value: it is only looked up in the handle registry, never dereferenced.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftw_close(worker: *mut Worker) {
-    if worker.is_null() {
-        return;
-    }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `worker` is non-null and came from `ftw_open`; only a shared reference is
-        // made, so threads that are still inside the worker keep valid access while it drains.
-        let shared = unsafe { &*worker };
-        if !shared.quiesce(CLOSE_GRACE) {
-            // An operation is still running. Freeing the allocation now would be a use after
-            // free for that thread, so the worker is leaked and recorded instead.
-            audit::unclean_drop();
+        let Some(worker) = remove_worker(worker) else {
             return;
+        };
+        // One deadline for the whole close. After the removal above no new reference can be
+        // created, so the strong count only goes down.
+        let deadline = Instant::now() + CLOSE_GRACE;
+        worker.start_closing();
+        while worker.lifecycle.in_flight() != 0 || Arc::strong_count(&worker) != 1 {
+            if Instant::now() >= deadline {
+                audit::unclean_drop();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        // SAFETY: the worker is quiescent (nothing in flight, new work refused), and by
-        // contract the pointer is closed only once, so this is the unique owner.
-        let owned = unsafe { Box::from_raw(worker) };
-        drop(owned);
+        // Normally the last reference: the worker is torn down right here. Otherwise the slow
+        // operation's own reference tears it down when it returns.
+        drop(worker);
     }));
 }
 
@@ -769,11 +849,12 @@ mod tests {
 
     struct Handle(*mut Worker);
 
-    // SAFETY: the ABI allows `ftw_poll_events` and `ftw_cancel` from other threads than
-    // `ftw_call` against the same worker, and the tests close a handle only after every other
-    // thread has been joined, so sharing the raw pointer across threads is sound.
+    // SAFETY: a handle is an opaque registry token (an integer without provenance) that no entry
+    // point dereferences, and the ABI allows `ftw_call`, `ftw_poll_events` and `ftw_cancel` from
+    // any thread, so sharing it across threads is sound.
     unsafe impl Send for Handle {}
-    // SAFETY: see the `Send` impl above; all entry points take `&Worker` and synchronize inside.
+    // SAFETY: see the `Send` impl above; all entry points resolve the token through the registry
+    // and synchronize inside.
     unsafe impl Sync for Handle {}
 
     /// Reads a C string returned by the library into JSON and frees it.
@@ -825,17 +906,17 @@ mod tests {
             false
         }
 
-        fn worker(&self) -> &Worker {
-            // SAFETY: `self.0` is a live handle from `ftw_open` that is closed only in `Drop`,
-            // which cannot run while this shared borrow of the handle exists.
-            unsafe { &*self.0 }
+        /// The registered worker. The returned `Arc` is an extra reference: drop it before the
+        /// handle is closed if the close is expected to finish cleanly.
+        fn worker(&self) -> Arc<Worker> {
+            lookup_worker(self.0).expect("the handle is registered until it is dropped")
         }
     }
 
     impl Drop for Handle {
         fn drop(&mut self) {
-            // SAFETY: `self.0` came from `ftw_open` and `Drop` runs once, after every other
-            // user of the handle has finished.
+            // `ftw_close` is idempotent, so a test that already closed the handle may drop it.
+            // SAFETY: the handle is a registry token, never dereferenced.
             unsafe { ftw_close(self.0) };
         }
     }
@@ -885,6 +966,60 @@ mod tests {
         let poll = unsafe { ftw_poll_events(std::ptr::null(), 8) };
         assert!(poll.is_null());
         ftw_cancel(u64::MAX, 3);
+    }
+
+    #[test]
+    fn handles_are_non_zero_unique_tokens_that_die_with_their_worker() {
+        let first = Handle::open();
+        let second = Handle::open();
+        assert_ne!(first.0.addr(), 0);
+        assert_ne!(first.0.addr(), second.0.addr());
+        assert!(lookup_worker(first.0).is_some());
+        let stale = std::ptr::without_provenance_mut::<Worker>(first.0.addr());
+        // SAFETY: a handle is only looked up, never dereferenced; closing it twice is a no-op.
+        unsafe { ftw_close(stale) };
+        assert!(lookup_worker(stale).is_none(), "a closed handle is gone");
+        assert_eq!(first.call(json!({"op": "init"}))["error"], "closed");
+        assert!(first.poll_is_null());
+        // SAFETY: as above; the second close of the same token must do nothing.
+        unsafe { ftw_close(stale) };
+        assert_eq!(second.call(json!({"op": "init"}))["data"]["abi"], 1);
+    }
+
+    #[test]
+    fn made_up_handles_are_answered_with_data_and_never_dereferenced() {
+        let bogus = std::ptr::without_provenance_mut::<Worker>(0xdead_beef);
+        let input = CString::new(r#"{"op":"init"}"#).unwrap();
+        // SAFETY: the handle is only looked up; `input` is a NUL-terminated string.
+        let reply = take_json(unsafe { ftw_call(bogus, input.as_ptr()) });
+        assert_eq!(reply["error"], "closed");
+        // SAFETY: as above.
+        let polled = unsafe { ftw_poll_events(bogus, 8) };
+        assert!(polled.is_null());
+        // SAFETY: as above.
+        unsafe { ftw_close(bogus) };
+    }
+
+    #[test]
+    fn closing_while_a_call_still_holds_the_worker_defers_the_teardown_without_leaking() {
+        let worker = Handle::open();
+        let held = worker.worker();
+        assert_eq!(Arc::strong_count(&held), 2, "registry + this reference");
+        let begun = Instant::now();
+        // SAFETY: the handle is only looked up.
+        unsafe { ftw_close(worker.0) };
+        assert!(
+            begun.elapsed() >= CLOSE_GRACE,
+            "the close waited for the extra reference for the whole grace"
+        );
+        assert!(lookup_worker(worker.0).is_none());
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "the registry reference is gone"
+        );
+        assert_eq!(held.lifecycle.state(), lifecycle::CLOSING);
+        drop(held);
     }
 
     #[test]

@@ -1625,10 +1625,13 @@ mod tests {
         responses: Mutex<VecDeque<TwResult<FetchResponse>>>,
     }
 
+    /// One recorded request: its URL and headers.
+    type RecordedCall = (String, Vec<(String, String)>);
+
     /// Scripted transport: no sockets. Records every request it receives.
     struct FakeFetcher {
         script: Vec<Scripted>,
-        calls: Mutex<Vec<(String, Vec<(String, String)>)>>,
+        calls: Mutex<Vec<RecordedCall>>,
     }
 
     impl FakeFetcher {

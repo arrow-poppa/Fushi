@@ -6,8 +6,12 @@
 //! once the gate says nothing is in flight.
 //!
 //! ```text
-//! RUSTFLAGS="--cfg loom" cargo test --locked --test loom_lifecycle
+//! cd native/fushi_twitch/loom_check
+//! RUSTFLAGS="--cfg loom" cargo test --release --locked --test loom_lifecycle -- --nocapture
 //! ```
+//!
+//! This crate is isolated from `fushi_twitch` (own `[workspace]`, own `Cargo.lock`) so that loom
+//! never enters the production dependency graph.
 //!
 //! Loom explores interleavings of the atomic operations. It does not model tokio, sockets or
 //! the Dart VM; the properties are the ones the C ABI relies on:
@@ -29,7 +33,7 @@ mod sync {
 }
 
 #[allow(dead_code)]
-#[path = "../src/lifecycle.rs"]
+#[path = "../../src/lifecycle.rs"]
 mod lifecycle;
 
 use lifecycle::{CLOSED, CLOSING, Lifecycle, OPEN};

@@ -2,3 +2,4 @@
 /prebuilt/
 /fuzz/target/
 /fuzz/artifacts/
+/loom_check/target/

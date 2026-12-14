@@ -30,12 +30,10 @@ url = "2"
 # verify_release_artifact.py fails a library that contains any audit symbol or string.
 ffi-audit = []
 
+# `src/lifecycle.rs` switches its atomics on `cfg(loom)`; the model itself lives in the isolated
+# `loom_check/` crate so that loom never reaches this crate's dependency graph or lockfile.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
-
-# Model checking of the lifecycle gate: RUSTFLAGS="--cfg loom" cargo test --test loom_lifecycle
-[target.'cfg(loom)'.dev-dependencies]
-loom = "0.7.3"
 
 [profile.quick]
 inherits = "dev"

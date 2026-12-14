@@ -1,0 +1,4 @@
+# Linux TSan does not model the kernel happens-before edge across epoll_ctl
+# (`RegistrationSet::allocate`) and epoll_wait (`driver::dispatch_event` ->
+# `ScheduledIo::set_readiness`) in tokio 1.54.2. Never suppress `fushi_twitch` frames.
+race:tokio::runtime::io::driver::dispatch_event

@@ -792,10 +792,12 @@ impl ChatController {
         for _ in 0..count {
             let message = generator.next_message(now_ms());
             let key = message.id.clone();
-            match self
-                .hub
-                .push_chat_item(generation, &key, ChatItem::Message(message), mono_ms())
-            {
+            match self.hub.push_chat_item(
+                generation,
+                &key,
+                ChatItem::Message(Box::new(message)),
+                mono_ms(),
+            ) {
                 PushOutcome::Accepted => accepted += 1,
                 _ => rejected += 1,
             }

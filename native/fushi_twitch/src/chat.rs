@@ -387,7 +387,9 @@ pub struct ChatMessage {
     rename_all_fields = "camelCase"
 )]
 pub enum ChatItem {
-    Message(ChatMessage),
+    // Boxed: a chat message is far larger than every other variant. `Box<T>` serializes exactly
+    // like `T`, so the wire JSON is unchanged.
+    Message(Box<ChatMessage>),
     Deletion {
         message_id: String,
         user_id: Option<String>,
@@ -521,9 +523,8 @@ pub fn normalize_notification(
     received_at_ms: u64,
 ) -> Option<ChatItem> {
     match subscription_type {
-        "channel.chat.message" => {
-            normalize_chat_message(event, received_at_ms).map(ChatItem::Message)
-        }
+        "channel.chat.message" => normalize_chat_message(event, received_at_ms)
+            .map(|message| ChatItem::Message(Box::new(message))),
         "channel.chat.message_delete" => Some(ChatItem::Deletion {
             message_id: field(event, "message_id", 64)?,
             user_id: field(event, "target_user_id", 32),
@@ -635,7 +636,8 @@ pub enum PushOutcome {
 
 #[derive(Debug)]
 enum Retained {
-    Chat(ChatItem),
+    // Boxed: `ChatItem` is much larger than the standalone `Session` / `Health` values.
+    Chat(Box<ChatItem>),
     Session(Value),
     Health(Value),
 }
@@ -1003,7 +1005,7 @@ impl EventHub {
                     seq,
                     generation,
                     at_ms: now_ms,
-                    item: message,
+                    item: *message,
                 });
                 st.touch_depth();
             }
@@ -1011,7 +1013,7 @@ impl EventHub {
                 seq,
                 generation,
                 at_ms: now_ms,
-                item: Retained::Chat(other),
+                item: Retained::Chat(Box::new(other)),
             }),
         }
         PushOutcome::Accepted
@@ -1024,7 +1026,12 @@ impl EventHub {
         message: ChatMessage,
         now_ms: u64,
     ) -> PushOutcome {
-        self.push_chat_item(generation, key, ChatItem::Message(message), now_ms)
+        self.push_chat_item(
+            generation,
+            key,
+            ChatItem::Message(Box::new(message)),
+            now_ms,
+        )
     }
 
     pub fn note_reconnect(&self) {
@@ -1099,7 +1106,7 @@ impl EventHub {
                     let value = if from_messages {
                         st.messages
                             .pop_front()
-                            .map(|q| json!(ChatItem::Message(q.item)))
+                            .map(|q| json!(ChatItem::Message(Box::new(q.item))))
                     } else {
                         st.retained.pop_front().and_then(|q| match q.item {
                             Retained::Chat(item) => Some(json!(item)),
@@ -1231,7 +1238,7 @@ impl SyntheticGenerator {
         let user = self.next_u64() % 40;
         let mut text = CORPUS[pick].to_string();
         let mut fragments = split_links(&text);
-        if index % 7 == 0 {
+        if index.is_multiple_of(7) {
             text.push_str(" Kappa");
             fragments.push(ChatFragment::Text { text: " ".into() });
             fragments.push(ChatFragment::Emote {
@@ -1241,7 +1248,7 @@ impl SyntheticGenerator {
                 animated: false,
             });
         }
-        if index % 11 == 0 {
+        if index.is_multiple_of(11) {
             text.push_str(" @viewer3");
             fragments.push(ChatFragment::Mention {
                 user_id: Some("3".into()),
@@ -1250,7 +1257,7 @@ impl SyntheticGenerator {
                 text: " @viewer3".into(),
             });
         }
-        if index % 13 == 0 {
+        if index.is_multiple_of(13) {
             let link = " https://example.com/clip";
             text.push_str(link);
             fragments.extend(split_links(link));
@@ -1261,7 +1268,7 @@ impl SyntheticGenerator {
             channel_login: "synthetic".into(),
             user_id: format!("{}", 1000 + user),
             login: format!("viewer{user}"),
-            display_name: if user % 5 == 0 {
+            display_name: if user.is_multiple_of(5) {
                 format!("視聴者{user}")
             } else {
                 format!("viewer{user}")
@@ -1372,7 +1379,7 @@ pub fn run_virtual(
             pushed_at.push(now);
             hub.push_message(generation, &id, message, now);
             produced += 1;
-            if produced % 100 == 0 {
+            if produced.is_multiple_of(100) {
                 retained_produced += 1;
                 hub.push_chat_item(
                     generation,
@@ -1725,7 +1732,7 @@ mod tests {
             item,
             json!({"kind": "deletion", "messageId": "m", "userId": null, "login": null})
         );
-        let message = json!(ChatItem::Message(message("a")));
+        let message = json!(ChatItem::Message(Box::new(message("a"))));
         assert_eq!(message["kind"], "message");
         assert_eq!(message["id"], "a");
         assert!(message["fragments"].is_array());

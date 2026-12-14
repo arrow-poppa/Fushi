@@ -194,6 +194,12 @@ fn install_crypto_provider() {
     ONCE.call_once(|| {
         // Pin the provider so `wss://` never depends on feature unification. An already
         // installed provider is fine.
+        //
+        // `ring` is pinned on purpose: the default `aws-lc-rs` backend needs CMake and a C
+        // toolchain for every cross-compilation target and bloats the cdylib. The pinned rustls
+        // reports this call as deprecated (clippy `-D warnings` fails on it), so the lint is
+        // silenced here, and only here.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

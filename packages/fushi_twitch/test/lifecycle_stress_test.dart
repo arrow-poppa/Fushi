@@ -123,6 +123,67 @@ void main() {
       }
     });
 
+    test('closing the bridge underneath initialize never leaves an open handle '
+        'and reports closed only after confirmation and exit', () async {
+      final env = await _Env.start();
+      final before = _auditBuild ? _auditStats() : null;
+      for (final phase in const ['starting', 'open']) {
+        for (var i = 0; i < 3; i++) {
+          final client = env.client();
+          addTearDown(client.dispose);
+          final init = client.initialize().then<Object?>(
+            (_) => null,
+            onError: (Object error) => error,
+          );
+          // Close from outside the command queue while `initialize` is still
+          // inside `start`: before the worker said hello, or after it did and
+          // before `init` has been answered.
+          if (phase == 'starting') {
+            while (client.bridgeState == BridgeLifecycleState.idle) {
+              await Future<void>.microtask(() {});
+            }
+          } else {
+            await _until(
+              () =>
+                  client.bridgeState != BridgeLifecycleState.idle &&
+                  client.bridgeState != BridgeLifecycleState.starting,
+              reason: '$phase #$i bridge left starting',
+            );
+          }
+          final closed = await client.debugCloseBridgeForTest().timeout(
+            const Duration(seconds: 30),
+          );
+          // `teardownConfirmed` only turns on after BOTH the confirmation of
+          // `ftw_close` and the exit of the worker isolate.
+          expect(closed.closeTimedOut, isFalse, reason: '$phase #$i');
+          expect(closed.terminated, isTrue, reason: '$phase #$i');
+          expect(closed.teardownConfirmed, isTrue, reason: '$phase #$i');
+
+          final outcome = await init.timeout(const Duration(seconds: 30));
+          // Closing before the worker said hello always beats `initialize`; a
+          // close that lands later may in principle find it already done.
+          if (phase == 'starting' || outcome != null) {
+            expect(
+              outcome,
+              isA<TwitchException>().having((e) => e.code, 'code', 'closed'),
+              reason: '$phase #$i: initialize must lose to the close',
+            );
+          }
+          await client.dispose();
+          expect(client.teardownConfirmed, isTrue, reason: '$phase #$i');
+          expect(client.closeTimedOut, isFalse, reason: '$phase #$i');
+          expect(client.workerCrashed, isFalse, reason: '$phase #$i');
+          expect(client.crashReclaimed, isFalse, reason: 'nothing crashed');
+        }
+      }
+      if (before != null) {
+        final after = _auditStats();
+        expect(after['liveWorkers'], before['liveWorkers']);
+        expect(after['liveCstrings'], before['liveCstrings']);
+        expect(after['uncleanDrops'], before['uncleanDrops']);
+      }
+    });
+
     test('a command that ignores cancellation cannot hang dispose and the '
         'report stays honest', () async {
       final env = await _Env.start();
@@ -178,6 +239,7 @@ void main() {
       'a killed worker fails fast, stops polling and recovers on a new handle',
       () async {
         final env = await _Env.start();
+        final before = _auditBuild ? _auditStats() : null;
         final client = env.client();
         addTearDown(client.dispose);
         final tap = _Tap(client);
@@ -189,7 +251,8 @@ void main() {
           () => tap.sessions.any((e) => e.state == 'connected'),
           reason: 'connected',
         );
-        env.mock.sockets.single.add(jsonEncode(_chat('before', 'first life')));
+        final firstSocket = env.mock.sockets.single;
+        firstSocket.add(jsonEncode(_chat('before', 'first life')));
         await _until(() => tap.messages.isNotEmpty, reason: 'first message');
 
         final terminated = client.debugTerminateWorkerForTest();
@@ -204,8 +267,12 @@ void main() {
 
         expect(client.bridgeState, BridgeLifecycleState.crashed);
         expect(client.workerCrashed, isTrue);
+        // The crash is never masked: nobody confirmed a close and the worker did
+        // not exit cleanly. The dead worker's handle was reclaimed all the same
+        // (by token, from a throw-away isolate, once the exit was seen).
         expect(client.teardownConfirmed, isFalse);
         expect(await client.workerExitedCleanly, isFalse);
+        expect(client.crashReclaimed, isTrue);
         expect(client.workerId, 0);
         expect(client.chatSession, isNull);
         expect(
@@ -219,9 +286,15 @@ void main() {
         expect(closed.sessionId, session.sessionId);
         expect((await _fails(client.currentUser())).code, 'not_ready');
 
-        // The abandoned core still receives frames, but nothing polls it.
+        // The reclaimed core dropped its EventSub connection: the old mock
+        // socket really closes, and nothing is delivered from it any more.
+        await _until(
+          () =>
+              firstSocket.closeCode != null ||
+              firstSocket.readyState == WebSocket.closed,
+          reason: 'the old EventSub socket to be closed by the reclaimed core',
+        );
         final delivered = tap.batches.length;
-        env.mock.sockets.single.add(jsonEncode(_chat('ghost', 'dead letter')));
         await Future<void>.delayed(const Duration(milliseconds: 400));
         expect(tap.batches.length, delivered);
 
@@ -232,7 +305,12 @@ void main() {
         expect(client.workerId, isNot(firstWorker));
         expect(client.authenticated, isTrue, reason: 'restored from the vault');
         expect(client.workerCrashed, isTrue, reason: 'history is not erased');
-        expect(client.teardownConfirmed, isFalse, reason: 'one handle leaked');
+        expect(
+          client.teardownConfirmed,
+          isFalse,
+          reason: 'the crashed worker never confirmed its close',
+        );
+        expect(client.crashReclaimed, isTrue);
 
         final sockets = env.mock.sockets.length;
         await client.joinChat('otherchan');
@@ -258,13 +336,25 @@ void main() {
         expect(
           client.teardownConfirmed,
           isFalse,
-          reason: 'the crashed worker never closed its handle',
+          reason: 'the crashed worker never confirmed its close',
         );
+        expect(client.workerCrashed, isTrue);
+        expect(client.crashReclaimed, isTrue);
+        expect(await client.workerExitedCleanly, isTrue, reason: 'the new one');
+        if (before != null) {
+          // Crash, reclamation, recovery and dispose leave no native worker
+          // behind and no unclean drop.
+          final after = _auditStats();
+          expect(after['liveWorkers'], before['liveWorkers']);
+          expect(after['liveCstrings'], before['liveCstrings']);
+          expect(after['uncleanDrops'], before['uncleanDrops']);
+        }
       },
     );
 
     test('a crashed worker never blocks dispose', () async {
       final env = await _Env.start();
+      final before = _auditBuild ? _auditStats() : null;
       final client = env.client();
       addTearDown(client.dispose);
       await client.initialize();
@@ -276,8 +366,15 @@ void main() {
       expect(watch.elapsed, lessThan(const Duration(seconds: 3)));
       expect(client.bridgeState, BridgeLifecycleState.crashed);
       expect(client.closeTimedOut, isFalse);
+      expect(client.workerCrashed, isTrue);
       expect(client.teardownConfirmed, isFalse);
       expect(await client.workerExitedCleanly, isFalse);
+      expect(client.crashReclaimed, isTrue);
+      if (before != null) {
+        final after = _auditStats();
+        expect(after['liveWorkers'], before['liveWorkers']);
+        expect(after['uncleanDrops'], before['uncleanDrops']);
+      }
     });
   });
 
@@ -690,9 +787,12 @@ final class _Mock {
           if (gate != null) {
             stalled++;
             await gate.future;
-            return _reply(response, 503, {'status': 503, 'message': 'later'});
+            return await _reply(response, 503, {
+              'status': 503,
+              'message': 'later',
+            });
           }
-          return _reply(response, 200, {
+          return await _reply(response, 200, {
             'device_code': 'device-code-$_tail',
             'user_code': 'ABCDEFGH',
             'verification_uri':
@@ -703,18 +803,18 @@ final class _Mock {
         case 'POST /oauth2/token':
           final grant = Uri.splitQueryString(body)['grant_type'];
           if (grant == 'refresh_token' || grant == 'authorization_code') {
-            return _reply(response, 200, _tokens());
+            return await _reply(response, 200, _tokens());
           }
           _devicePolls++;
           if (_devicePolls <= 1) {
-            return _reply(response, 400, {
+            return await _reply(response, 400, {
               'status': 400,
               'message': 'authorization_pending',
             });
           }
-          return _reply(response, 200, _tokens());
+          return await _reply(response, 200, _tokens());
         case 'GET /oauth2/validate':
-          return _reply(response, 200, {
+          return await _reply(response, 200, {
             'client_id': 'testclient',
             'login': 'viewer',
             'user_id': '42',
@@ -726,10 +826,10 @@ final class _Mock {
             'expires_in': 3600,
           });
         case 'POST /oauth2/revoke':
-          return _reply(response, 200, null);
+          return await _reply(response, 200, null);
         case 'GET /helix/users':
           final logins = request.uri.queryParametersAll['login'];
-          return _reply(response, 200, {
+          return await _reply(response, 200, {
             'data': [
               if (logins == null)
                 _user('42', 'viewer', 'Viewer')
@@ -745,13 +845,16 @@ final class _Mock {
           subscriptionSessions.add(
             ((created['transport'] as Map?)?['session_id'] as String?) ?? '',
           );
-          return _reply(response, 202, {
+          return await _reply(response, 202, {
             'data': [
               {'id': 'sub-$type', 'type': type, 'status': 'enabled'},
             ],
           });
         default:
-          return _reply(response, 404, {'status': 404, 'message': 'no route'});
+          return await _reply(response, 404, {
+            'status': 404,
+            'message': 'no route',
+          });
       }
     } catch (_) {
       try {

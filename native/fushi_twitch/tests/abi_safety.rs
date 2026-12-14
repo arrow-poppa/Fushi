@@ -67,16 +67,23 @@ impl Rng {
     }
 }
 
-/// Owns one worker handle. Closing happens only in `Drop`, after the test has joined every
-/// thread that borrowed it.
+/// Owns one worker handle. A handle is an opaque registry token, never an address, so closing
+/// it twice, closing it while other threads are inside, or building one from an arbitrary
+/// integer are all defined: `Drop` closes it once more, which is a no-op when a test already did.
 struct Handle(*mut Worker);
 
-// SAFETY: the ABI allows `ftw_poll_events` and `ftw_cancel` from other threads than `ftw_call`,
-// and the tests close a handle only after every other thread has been joined.
+// SAFETY: a handle is an integer token without provenance that no entry point dereferences, and
+// the ABI allows every function to be called from any thread at any time.
 unsafe impl Send for Handle {}
-// SAFETY: see the `Send` impl; every entry point takes a shared reference and synchronizes
-// inside the library.
+// SAFETY: see the `Send` impl; every entry point resolves the token through the library's
+// registry and synchronizes inside.
 unsafe impl Sync for Handle {}
+
+/// A token nobody ever issued: no provenance, address `0xdead_beef`. Under Miri's strict
+/// provenance a dereference of it would be reported.
+fn made_up_handle() -> *mut Worker {
+    std::ptr::without_provenance_mut::<Worker>(0xdead_beef)
+}
 
 fn take_json(output: *mut c_char) -> Value {
     assert!(!output.is_null(), "the library answered null");
@@ -102,16 +109,30 @@ impl Handle {
 
     fn call_bytes(&self, bytes: Vec<u8>) -> Value {
         let input = CString::new(bytes).expect("no interior NUL");
-        // SAFETY: `self.0` is a live handle closed only in `Drop`; `input` is NUL-terminated
+        // SAFETY: the handle is only looked up, never dereferenced; `input` is NUL-terminated
         // and outlives the call.
         let output = unsafe { ftw_call(self.0, input.as_ptr()) };
         take_json(output)
     }
 
     fn poll(&self, max: u32) -> Value {
-        // SAFETY: `self.0` is a live handle closed only in `Drop`.
+        self.poll_opt(max).expect("the poll answered null")
+    }
+
+    /// A poll that may answer null: a closed, closing or unknown worker.
+    fn poll_opt(&self, max: u32) -> Option<Value> {
+        // SAFETY: the handle is only looked up, never dereferenced.
         let output = unsafe { ftw_poll_events(self.0, max) };
-        take_json(output)
+        if output.is_null() {
+            return None;
+        }
+        Some(take_json(output))
+    }
+
+    /// Closes the worker now; the later `Drop` close is a no-op.
+    fn close(&self) {
+        // SAFETY: the handle is only looked up, never dereferenced; closing is idempotent.
+        unsafe { ftw_close(self.0) };
     }
 
     fn id(&self) -> u64 {
@@ -123,9 +144,7 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        // SAFETY: `self.0` came from `ftw_open` and `Drop` runs once, after every other user
-        // of the handle has finished.
-        unsafe { ftw_close(self.0) };
+        self.close();
     }
 }
 
@@ -224,6 +243,146 @@ fn null_arguments_return_data_and_the_asymmetry_is_documented_behaviour() {
         ftw_cancel(u64::MAX, 7);
         ftw_cancel(0, 0);
         assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+    });
+}
+
+#[test]
+fn closed_repeated_and_made_up_handles_are_answered_with_data_and_leave_nothing_behind() {
+    audited("stale handles", || {
+        let worker = Handle::open();
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        worker.close();
+        // A closed handle: calls answer `closed`, polls answer null, closing again is a no-op,
+        // also when several threads do it at once.
+        assert_eq!(worker.call(json!({"op": "init"}))["error"], "closed");
+        assert!(worker.poll_opt(8).is_none());
+        worker.close();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| worker.close());
+            }
+        });
+        assert_eq!(worker.call(json!({"op": "init"}))["error"], "closed");
+        // A token that was never issued is treated the same way.
+        let bogus = Handle(made_up_handle());
+        assert_eq!(bogus.call(json!({"op": "init"}))["error"], "closed");
+        assert!(bogus.poll_opt(8).is_none());
+        bogus.close();
+        // Live workers are untouched by all of the above.
+        let other = Handle::open();
+        assert_eq!(other.call(json!({"op": "init"}))["data"]["abi"], 1);
+    });
+}
+
+#[test]
+fn a_handle_is_a_plain_token_that_can_be_rebuilt_from_its_integer_value() {
+    // The Dart crash reaper relies on this: it closes a worker that a dead isolate left behind
+    // using only the integer it recorded.
+    audited("rebuilt token", || {
+        let worker = Handle::open();
+        let rebuilt = Handle(std::ptr::without_provenance_mut::<Worker>(worker.0.addr()));
+        assert_eq!(rebuilt.call(json!({"op": "init"}))["data"]["abi"], 1);
+        rebuilt.close();
+        assert_eq!(worker.call(json!({"op": "init"}))["error"], "closed");
+        assert!(worker.poll_opt(8).is_none());
+        // The second close, from the original owner, is harmless.
+        worker.close();
+    });
+}
+
+#[test]
+fn closing_while_calls_and_polls_are_still_running_is_safe_and_leaks_nothing() {
+    audited("close vs active operations", || {
+        let worker = Handle::open();
+        let calls = AtomicU64::new(0);
+        let polls = AtomicU64::new(0);
+        let refused = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let started = Instant::now();
+                    loop {
+                        assert!(started.elapsed() < Duration::from_secs(30), "never refused");
+                        let reply = worker.call(json!({"op": "filter_stats"}));
+                        if reply["error"] == "closed" {
+                            refused.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        assert!(reply["data"].is_object(), "{reply}");
+                        calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                scope.spawn(|| {
+                    let started = Instant::now();
+                    loop {
+                        assert!(started.elapsed() < Duration::from_secs(30), "never refused");
+                        match worker.poll_opt(16) {
+                            Some(out) => {
+                                assert!(out["events"].is_array(), "{out}");
+                                polls.fetch_add(1, Ordering::SeqCst);
+                            }
+                            None => {
+                                refused.fetch_add(1, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            // Close only once calls and polls are demonstrably running, and do not stop them
+            // first: this is the race the handle registry exists for.
+            let waited = Instant::now();
+            while calls.load(Ordering::SeqCst) == 0 || polls.load(Ordering::SeqCst) == 0 {
+                assert!(waited.elapsed() < Duration::from_secs(30), "no activity");
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            worker.close();
+        });
+        assert_eq!(
+            refused.load(Ordering::SeqCst),
+            6,
+            "every thread saw the close"
+        );
+        assert_eq!(worker.call(json!({"op": "init"}))["error"], "closed");
+    });
+}
+
+#[test]
+fn closing_with_a_cancellable_read_in_flight_wakes_it_and_tears_down_cleanly() {
+    audited("close vs in-flight read", || {
+        // The listener accepts connections into its backlog and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://127.0.0.1:{}/slow.m3u8",
+            listener.local_addr().unwrap().port()
+        );
+        let worker = Handle::open();
+        let configured = worker
+            .call(json!({"op": "configure", "clientId": "abc123", "allowLocalOverrides": true}));
+        assert!(configured["data"].is_object(), "{configured}");
+        let started = AtomicBool::new(false);
+        let begun = Instant::now();
+        let outcome = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                started.store(true, Ordering::SeqCst);
+                worker.call(json!({"op": "hls_fetch", "url": url, "generation": 0}))
+            });
+            while !started.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            // The read is still running: the close wakes it and waits for it to leave.
+            worker.close();
+            reader.join().unwrap()
+        });
+        assert!(
+            ["cancelled", "closed", "timeout", "network"]
+                .contains(&outcome["error"].as_str().unwrap_or("")),
+            "{outcome}"
+        );
+        assert!(begun.elapsed() < Duration::from_secs(15));
+        drop(listener);
     });
 }
 
@@ -668,8 +827,17 @@ fn subprocess_misuse_child() {
     // SAFETY: freeing null is a documented no-op.
     unsafe { ftw_free(std::ptr::null_mut()) };
     // SAFETY: a null worker is the documented recoverable misuse and is never read.
-    assert!(unsafe { ftw_poll_events(std::ptr::null(), 1) }.is_null());
+    let polled = unsafe { ftw_poll_events(std::ptr::null(), 1) };
+    assert!(polled.is_null());
     ftw_cancel(u64::MAX, u64::MAX);
+    // A made-up token and a closed one are answered with data.
+    let bogus = Handle(made_up_handle());
+    assert_eq!(bogus.call(json!({"op": "init"}))["error"], "closed");
+    assert!(bogus.poll_opt(1).is_none());
+    bogus.close();
+    let gone = Handle::open();
+    gone.close();
+    assert_eq!(gone.call(json!({"op": "init"}))["error"], "closed");
     drop(worker);
     println!("CHILD_OK");
 }

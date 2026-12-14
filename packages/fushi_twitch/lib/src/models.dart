@@ -1031,7 +1031,9 @@ final class ChatSessionMetrics {
       delivered = _i(data['delivered']),
       reconnects = _i(data['reconnects']),
       keepaliveTimeouts = _i(data['keepaliveTimeouts']),
-      malformed = _i(data['malformed']);
+      malformed = _i(data['malformed']),
+      resyncEpochs = _i(data['resyncEpochs']),
+      resyncRequired = _b(data['resyncRequired']);
   final int queueDepth,
       maxQueueDepth,
       droppedMessages,
@@ -1044,6 +1046,42 @@ final class ChatSessionMetrics {
       reconnects,
       keepaliveTimeouts,
       malformed;
+
+  /// Overflow bursts since the metrics were last reset (a new session resets
+  /// them); each one produced one [ChatResyncEvent].
+  final int resyncEpochs;
+
+  /// True while a [ChatResyncEvent] is latched in the core and has not been
+  /// delivered yet.
+  final bool resyncRequired;
+}
+
+/// Out-of-band signal that the core had to shed retained events (deletions,
+/// clears, notices) because its retained queue overflowed. EventSub does not
+/// replay, so the lost moderation state cannot be recovered from the stream:
+/// the app must re-synchronize from authoritative sources (see
+/// `docs/twitch-ffi-safety.md`). It is delivered at most once per overflow
+/// burst, ahead of every other event, and is never dropped itself.
+final class ChatResyncEvent {
+  ChatResyncEvent.fromJson(Map<String, dynamic> data)
+    : sessionId = _s(data['sessionId']),
+      generation = _i(data['generation']),
+      epoch = _i(data['epoch']),
+      reason = _s(data['reason']),
+      droppedRetained = _i(data['droppedRetained']),
+      replaySupported = _b(data['replaySupported']);
+
+  final String sessionId, reason;
+  final int generation;
+
+  /// Monotonic for the lifetime of the native worker: the n-th overflow burst.
+  final int epoch;
+
+  /// Retained events lost since the previous resync event.
+  final int droppedRetained;
+
+  /// Always `false` today: the dropped events cannot be replayed.
+  final bool replaySupported;
 }
 
 final class EndpointHealthEvent {

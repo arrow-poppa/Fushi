@@ -1,0 +1,386 @@
+name: Twitch validation
+
+# Safety validation for the native Twitch client (Milestone 1.5a). Complements native-twitch.yml:
+#
+#   essential (every push / PR touching the Twitch crate or package, plus manual and scheduled runs)
+#     clippy-audit  clippy -D warnings, default features and --features ffi-audit
+#     abi-audit     lifecycle + ABI harness with the leak counters switched on
+#     loom          exhaustive interleaving check of the lifecycle gate
+#     miri          undefined-behaviour check of the I/O-free ABI subset
+#
+#   heavy (scheduled, or workflow_dispatch with the matching input)
+#     sanitizers    AddressSanitizer + LeakSanitizer and ThreadSanitizer
+#     stress-10k    10,000 C-ABI lifecycle iterations and 1,000 isolate + runtime cycles from Dart
+#     fuzz          the four cargo-fuzz targets, 45 s each
+#     twitch-cli-eventsub  smoke test against the official twitch-cli EventSub WebSocket mock
+#
+# `ffi-audit` is a test-only feature. It is never a default feature and is only ever built here, in
+# its own target directories; verify_release_artifact.py rejects any shipped library that contains it.
+# Nothing in this workflow uses a secret or a real Twitch credential: every endpoint is a loopback
+# mock and the pseudo-random choices are driven by FUSHI_TWITCH_SEED.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sanitizers:
+        description: 'Run the AddressSanitizer/LeakSanitizer and ThreadSanitizer jobs'
+        type: boolean
+        default: false
+      stress:
+        description: 'Run the 10,000-iteration C-ABI stress and the 1,000-cycle Dart stress'
+        type: boolean
+        default: false
+      fuzz:
+        description: 'Run the four cargo-fuzz targets'
+        type: boolean
+        default: false
+      twitch_cli:
+        description: 'Run the twitch-cli EventSub WebSocket smoke test'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 3 * * 1'
+  push:
+    branches: [feat/twitch-native-client]
+    paths:
+      - 'native/fushi_twitch/**'
+      - 'packages/fushi_twitch/**'
+      - '.github/workflows/twitch-validation.yml'
+  pull_request:
+    paths:
+      - 'native/fushi_twitch/**'
+      - 'packages/fushi_twitch/**'
+      - '.github/workflows/twitch-validation.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: twitch-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Logged by every harness at start; change it to replay a failure with another sequence.
+  FUSHI_TWITCH_SEED: '0x5EEDCAFE20260115'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  clippy-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-validation-clippy
+      - name: Clippy, default features
+        working-directory: native/fushi_twitch
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Clippy, --features ffi-audit
+        working-directory: native/fushi_twitch
+        run: cargo clippy --all-targets --locked --features ffi-audit -- -D warnings
+
+  abi-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-validation-abi-audit
+      - name: Lifecycle and ABI harness with the audit counters
+        working-directory: native/fushi_twitch
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          cargo test --profile quick --locked --features ffi-audit --lib --test abi_safety -- --nocapture 2>&1 \
+            | tee "$GITHUB_WORKSPACE/logs/abi-audit.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: abi-audit-log
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  loom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # A separate target directory: `--cfg loom` rebuilds every dependency.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/native/fushi_twitch/target/loom
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-validation-loom
+      - name: Loom model check of the lifecycle gate
+        working-directory: native/fushi_twitch
+        env:
+          RUSTFLAGS: --cfg loom
+        run: cargo test --profile quick --locked --test loom_lifecycle -- --nocapture
+
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 'nightly-2026-12-14'
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-validation-miri
+      # Miri does not emulate epoll or sockets and cannot load the cdylib the way Dart does, so
+      # tests/miri_abi.rs covers the I/O-free subset only (see docs/twitch-ffi-safety.md).
+      - name: Miri, I/O-free ABI subset
+        working-directory: native/fushi_twitch
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          cargo miri test --locked --test miri_abi 2>&1 | tee "$GITHUB_WORKSPACE/logs/miri.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: miri-log
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  sanitizers:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.sanitizers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-lsan
+            sanitizer: address
+          - name: tsan
+            sanitizer: thread
+    env:
+      RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }} -Cforce-frame-pointers=yes
+      ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1:abort_on_error=0
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 'nightly-2026-12-14'
+          components: rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-validation-${{ matrix.name }}
+      # An explicit --target keeps RUSTFLAGS off build scripts and proc macros, and -Zbuild-std
+      # instruments the standard library too (an uninstrumented std makes ThreadSanitizer report
+      # false races on its own synchronization). Cargo resolves the standard library from its own
+      # lockfile, so --locked is not passed to the build-std invocations.
+      - name: Sanitized lifecycle and ABI harness
+        working-directory: native/fushi_twitch
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --features ffi-audit \
+            --lib --test abi_safety -- --nocapture 2>&1 | tee "$GITHUB_WORKSPACE/logs/${{ matrix.name }}.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: sanitizer-${{ matrix.name }}-log
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  stress-10k:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.stress)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-validation-stress
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - name: C ABI stress, 10,000 lifecycle iterations with the audit counters
+        working-directory: native/fushi_twitch
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          echo "FUSHI_TWITCH_SEED=$FUSHI_TWITCH_SEED" | tee "$GITHUB_WORKSPACE/logs/seed.txt"
+          cargo test --release --locked --features ffi-audit --test abi_safety \
+            stress_10k_lifecycle_iterations -- --ignored --nocapture 2>&1 \
+            | tee "$GITHUB_WORKSPACE/logs/stress-abi.log"
+      - name: Build the audit library and the plain release library (separate target directories)
+        working-directory: native/fushi_twitch
+        run: |
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-audit" cargo build --release --locked --features ffi-audit
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-plain" cargo build --release --locked
+      - name: The release gate accepts the plain library and rejects the audit one
+        working-directory: native/fushi_twitch
+        run: |
+          python3 verify_release_artifact.py --execute "$GITHUB_WORKSPACE/target-plain/release/libfushi_twitch.so"
+          if python3 verify_release_artifact.py "$GITHUB_WORKSPACE/target-audit/release/libfushi_twitch.so"; then
+            echo "::error::the release gate accepted a library built with ffi-audit"
+            exit 1
+          fi
+      - name: Dart lifecycle tests against the plain library (audit commands must be absent)
+        working-directory: packages/fushi_twitch
+        env:
+          FUSHI_TWITCH_LIBRARY: ${{ github.workspace }}/target-plain/release/libfushi_twitch.so
+        run: |
+          flutter pub get --enforce-lockfile
+          dart test -r expanded test/lifecycle_stress_test.dart 2>&1 | tee "$GITHUB_WORKSPACE/logs/dart-plain.log"
+      - name: Dart lifecycle stress, 1,000 isolate and runtime cycles against the audit library
+        working-directory: packages/fushi_twitch
+        env:
+          FUSHI_TWITCH_LIBRARY: ${{ github.workspace }}/target-audit/release/libfushi_twitch.so
+          FUSHI_TWITCH_AUDIT_BUILD: '1'
+          FUSHI_TWITCH_STRESS_ITERS: '1000'
+        run: |
+          dart test -r expanded test/lifecycle_stress_test.dart 2>&1 | tee "$GITHUB_WORKSPACE/logs/dart-audit-1000.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: stress-logs
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  fuzz:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.fuzz)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 'nightly-2026-12-14'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch/fuzz -> target
+          key: twitch-validation-fuzz
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Fuzz every target for 45 seconds
+        working-directory: native/fushi_twitch
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          for target in fuzz_call_json fuzz_eventsub_frame fuzz_hls_playlist fuzz_resolver_input; do
+            echo "::group::$target"
+            cargo fuzz run "$target" -- -max_total_time=45 -rss_limit_mb=2048 -print_final_stats=1 2>&1 \
+              | tee "$GITHUB_WORKSPACE/logs/$target.log"
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fuzz-results
+          path: |
+            logs/
+            native/fushi_twitch/fuzz/artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+  twitch-cli-eventsub:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.twitch_cli)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-validation-cli
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      # The binary comes from the official release and is checked against the checksum file that
+      # ships with it. The mock needs no Twitch application: no client id, secret or token is used.
+      - name: Install twitch-cli v1.1.24
+        run: |
+          mkdir -p "$RUNNER_TEMP/twitch-cli"
+          cd "$RUNNER_TEMP/twitch-cli"
+          base=https://github.com/twitchdev/twitch-cli/releases/download/v1.1.24
+          curl --fail --silent --show-error --location --remote-name "$base/twitch-cli_1.1.24_Linux_x86_64.tar.gz"
+          curl --fail --silent --show-error --location --remote-name "$base/checksums.txt"
+          sha256sum --check --ignore-missing checksums.txt
+          tar -xzf twitch-cli_1.1.24_Linux_x86_64.tar.gz
+          binary=$(find . -type f -name twitch | head -n 1)
+          [ -n "$binary" ] || { echo "::error::no twitch binary in the archive"; exit 1; }
+          chmod +x "$binary"
+          echo "$(cd "$(dirname "$binary")" && pwd)" >> "$GITHUB_PATH"
+      - name: Build the release library
+        working-directory: native/fushi_twitch
+        run: cargo build --release --locked
+      - name: EventSub WebSocket smoke test against twitch-cli
+        working-directory: packages/fushi_twitch
+        env:
+          FUSHI_TWITCH_LIBRARY: ${{ github.workspace }}/native/fushi_twitch/target/release/libfushi_twitch.so
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          twitch version
+          # Default port 8080, endpoint /ws.
+          twitch event websocket start-server > "$GITHUB_WORKSPACE/logs/twitch-cli.log" 2>&1 &
+          cli_pid=$!
+          trap 'kill "$cli_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            if (echo > /dev/tcp/127.0.0.1/8080) 2>/dev/null; then break; fi
+            sleep 0.5
+          done
+          export FUSHI_TWITCH_CLI_WS_URL=ws://127.0.0.1:8080/ws
+          flutter pub get --enforce-lockfile
+          dart test -r expanded test/lifecycle_stress_test.dart --name 'twitch-cli EventSub mock' 2>&1 \
+            | tee "$GITHUB_WORKSPACE/logs/dart-twitch-cli.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: twitch-cli-logs
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 14

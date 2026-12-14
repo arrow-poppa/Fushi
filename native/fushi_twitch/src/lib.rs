@@ -15,6 +15,31 @@
 //! credentials were created, rotated or cleared during the call the envelope also carries
 //! `"auth": <record>` or `"auth": null`; the Dart side persists it in its vault. Tokens and the
 //! PKCE verifier never leave Rust any other way.
+//!
+//! # Safety contract
+//!
+//! Recoverable misuse is answered with data, never with undefined behaviour:
+//!
+//! * `ftw_call(null, _)` and `ftw_call(_, null)` return a heap-allocated error envelope
+//!   (`invalid_request`) that the caller must release with `ftw_free`.
+//! * `ftw_poll_events(null, _)` returns `null` directly; `ftw_free(null)` is a no-op. The
+//!   asymmetry is deliberate: a poll has no error channel, `null` means "stop polling".
+//! * `ftw_call` on a worker that is closing answers `{"error": "closed"}`; `ftw_poll_events`
+//!   answers `null`. Requests above 8 MiB answer `size`, bytes that are not JSON answer
+//!   `invalid_request`.
+//!
+//! Violating a pointer precondition is undefined behaviour and cannot be detected: a `worker`
+//! that was not returned by `ftw_open` or that was already closed, an `input` that is not
+//! NUL-terminated, a string passed to `ftw_free` twice or not allocated by this library, and any
+//! call that *starts* after `ftw_close` was entered. Calls that were already admitted when
+//! `ftw_close` began are tolerated: they are cancelled where possible and waited for (bounded by
+//! `CLOSE_GRACE`); if one is still running afterwards the worker is intentionally leaked rather
+//! than freed under it. See `docs/twitch-ffi-safety.md` for the full table and the `unsafe`
+//! audit inventory.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+#![deny(clippy::multiple_unsafe_ops_per_block)]
 
 // Required by fushi/test/build/native_crate_worktree_fingerprint_guard_test.dart: it makes
 // cargo rebuild the crate when the worktree root baked in by .cargo/config.toml changes.
@@ -28,6 +53,7 @@ pub mod eventsub;
 pub mod filter;
 pub mod helix;
 pub mod hls;
+pub mod lifecycle;
 pub mod net;
 pub mod resolver;
 pub mod util;
@@ -40,6 +66,7 @@ use eventsub::ChatController;
 use filter::RequestFilter;
 use helix::Helix;
 use hls::parse_playlist;
+use lifecycle::{InFlightGuard, Lifecycle};
 use net::{Fetcher, ReqwestFetcher, parse_url};
 use resolver::{ACCEPT_HEADER, ResolveRequest, ResolverHub, fetch_text};
 use serde_json::{Value, json};
@@ -48,9 +75,92 @@ use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use util::{get_bool, get_str, get_str_list, get_u64, mono_ms};
+
+/// The atomics the lifecycle gate is built on. `tests/loom_lifecycle.rs` compiles
+/// `lifecycle.rs` against loom's atomics through the same module name.
+mod sync {
+    pub use std::sync::atomic::{AtomicUsize, Ordering};
+}
+
+/// Instrumentation for leak and lifecycle audits. Exists only in unit tests and in builds with
+/// the non-default `ffi-audit` feature; production builds get empty inline functions, so no
+/// audit symbol, string or counter reaches a release artifact.
+#[cfg(any(test, feature = "ffi-audit"))]
+pub(crate) mod audit {
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    static TOTAL_OPENS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_CLOSES: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_FREES: AtomicU64 = AtomicU64::new(0);
+    static MAX_IN_FLIGHT_CALLS: AtomicU64 = AtomicU64::new(0);
+    static MAX_IN_FLIGHT_POLLS: AtomicU64 = AtomicU64::new(0);
+    static UNCLEAN_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn opened() {
+        TOTAL_OPENS.fetch_add(1, SeqCst);
+    }
+
+    pub fn closed() {
+        TOTAL_CLOSES.fetch_add(1, SeqCst);
+    }
+
+    pub fn allocated() {
+        TOTAL_ALLOCS.fetch_add(1, SeqCst);
+    }
+
+    pub fn freed() {
+        TOTAL_FREES.fetch_add(1, SeqCst);
+    }
+
+    pub fn in_flight(calls: usize, polls: usize) {
+        MAX_IN_FLIGHT_CALLS.fetch_max(calls as u64, SeqCst);
+        MAX_IN_FLIGHT_POLLS.fetch_max(polls as u64, SeqCst);
+    }
+
+    pub fn unclean_drop() {
+        UNCLEAN_DROPS.fetch_add(1, SeqCst);
+    }
+
+    /// Process-wide counters (camelCase on the wire, like every other envelope).
+    pub fn stats() -> Value {
+        let opens = TOTAL_OPENS.load(SeqCst);
+        let closes = TOTAL_CLOSES.load(SeqCst);
+        let allocs = TOTAL_ALLOCS.load(SeqCst);
+        let frees = TOTAL_FREES.load(SeqCst);
+        json!({
+            "liveWorkers": opens.saturating_sub(closes),
+            "liveCstrings": allocs.saturating_sub(frees),
+            "totalOpens": opens,
+            "totalCloses": closes,
+            "totalAllocs": allocs,
+            "totalFrees": frees,
+            "maxInFlightCalls": MAX_IN_FLIGHT_CALLS.load(SeqCst),
+            "maxInFlightPolls": MAX_IN_FLIGHT_POLLS.load(SeqCst),
+            "uncleanDrops": UNCLEAN_DROPS.load(SeqCst),
+        })
+    }
+}
+
+#[cfg(not(any(test, feature = "ffi-audit")))]
+pub(crate) mod audit {
+    #[inline(always)]
+    pub fn opened() {}
+    #[inline(always)]
+    pub fn closed() {}
+    #[inline(always)]
+    pub fn allocated() {}
+    #[inline(always)]
+    pub fn freed() {}
+    #[inline(always)]
+    pub fn in_flight(_calls: usize, _polls: usize) {}
+    #[inline(always)]
+    pub fn unclean_drop() {}
+}
 
 pub const ABI_VERSION: u64 = 1;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -145,6 +255,46 @@ impl Core {
         }))
     }
 
+    /// Audit hook: fills the real event hub through the same entry points a chat session
+    /// uses, so the C ABI harness can saturate the queues without a network. Begins a
+    /// synthetic session when none is active; `end: true` ends it afterwards.
+    #[cfg(any(test, feature = "ffi-audit"))]
+    fn audit_flood(&self, req: &Value) -> TwResult<Value> {
+        let messages = get_u64(req, "messages").unwrap_or(0).min(100_000);
+        let retained = get_u64(req, "retained").unwrap_or(0).min(100_000);
+        let end = get_bool(req, "end").unwrap_or(false);
+        // Keys must stay unique within a session or the dedup ring would swallow a repeat.
+        let offset = get_u64(req, "offset").unwrap_or(0);
+        let generation = match self.hub.active_generation() {
+            0 => self.hub.begin_session("audit"),
+            active => active,
+        };
+        let now = mono_ms();
+        let mut generator = chat::SyntheticGenerator::new(generation);
+        for n in offset..offset + messages {
+            let message = generator.next_message(now);
+            self.hub.push_message(
+                generation,
+                &format!("audit-m{generation}-{n}"),
+                message,
+                now,
+            );
+        }
+        for n in offset..offset + retained {
+            let item = chat::ChatItem::Deletion {
+                message_id: format!("audit-x{n}"),
+                user_id: None,
+                login: None,
+            };
+            self.hub
+                .push_chat_item(generation, &format!("audit-d{generation}-{n}"), item, now);
+        }
+        if end {
+            self.hub.end_session(generation, Some("audit"), now);
+        }
+        Ok(json!({"generation": generation, "sessionId": chat::session_id(generation)}))
+    }
+
     async fn dispatch(&self, ctx: &Ctx, op: &str, req: &Value) -> TwResult<Value> {
         if let Some(result) = self.helix.dispatch(ctx, op, req).await {
             return result;
@@ -190,6 +340,14 @@ impl Core {
             // Test hook: proves the C ABI contains a panic raised while a command runs.
             #[cfg(test)]
             "__test_panic" => panic!("simulated command failure"),
+            // Audit hooks: present only in unit tests and `--features ffi-audit` builds. A
+            // release library answers both with `command` (checked by verify_release_artifact.py).
+            #[cfg(any(test, feature = "ffi-audit"))]
+            "__audit_stats" => Ok(audit::stats()),
+            #[cfg(any(test, feature = "ffi-audit"))]
+            "__audit_panic" => panic!("simulated audit failure"),
+            #[cfg(any(test, feature = "ffi-audit"))]
+            "__audit_flood" => self.audit_flood(req),
             // ---- playlists
             "hls_parse" => {
                 let text = get_str(req, "text").ok_or_else(|| {
@@ -286,6 +444,7 @@ impl Core {
 
 pub struct Worker {
     id: u64,
+    lifecycle: Lifecycle,
     runtime: Option<tokio::runtime::Runtime>,
     core: Core,
     cancel: watch::Receiver<u64>,
@@ -314,10 +473,53 @@ impl Worker {
             .insert(id, sender);
         Ok(Self {
             id,
+            lifecycle: Lifecycle::new(),
             runtime: Some(runtime),
             core,
             cancel,
         })
+    }
+
+    /// Admits one `ftw_call`; `None` once the worker is closing or closed.
+    fn enter_call(&self) -> Option<InFlightGuard<'_>> {
+        let guard = self.lifecycle.enter_call()?;
+        audit::in_flight(
+            self.lifecycle.in_flight_calls(),
+            self.lifecycle.in_flight_polls(),
+        );
+        Some(guard)
+    }
+
+    /// Admits one `ftw_poll_events`; `None` once the worker is closing or closed.
+    fn enter_poll(&self) -> Option<InFlightGuard<'_>> {
+        let guard = self.lifecycle.enter_poll()?;
+        audit::in_flight(
+            self.lifecycle.in_flight_calls(),
+            self.lifecycle.in_flight_polls(),
+        );
+        Some(guard)
+    }
+
+    /// First half of `ftw_close`: `Open -> Closing`, wake every cancellable read, stop the
+    /// background tasks, then wait up to `grace` for admitted operations to leave. Returns
+    /// `true` when nothing is in flight any more, i.e. when freeing the worker is safe.
+    /// Idempotent, and it takes `&self` so it can run while other threads are still inside.
+    fn quiesce(&self, grace: Duration) -> bool {
+        self.lifecycle.begin_close();
+        // Dropping the sender wakes `cancel.changed()` in every in-flight cancellable read.
+        if let Ok(mut map) = CANCEL.lock() {
+            map.remove(&self.id);
+        }
+        self.core.chat.shutdown();
+        self.core.resolvers.shutdown();
+        let deadline = Instant::now() + grace;
+        while self.lifecycle.in_flight() != 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     fn execute(&self, bytes: &[u8]) -> (String, TwResult<Value>) {
@@ -391,32 +593,54 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        // `ftw_close` has normally quiesced the worker already; every step is idempotent, so a
+        // worker dropped any other way (a failed open, a unit test) is torn down the same way.
+        self.lifecycle.begin_close();
         if let Ok(mut map) = CANCEL.lock() {
             map.remove(&self.id);
         }
         self.core.chat.shutdown();
         self.core.resolvers.shutdown();
+        if self.lifecycle.in_flight() != 0 {
+            audit::unclean_drop();
+        }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(CLOSE_GRACE);
         }
+        self.lifecycle.finish_close();
+        audit::closed();
     }
 }
 
 fn into_c(value: &Value) -> *mut c_char {
     // serde_json escapes NUL, so the conversion cannot fail for its output.
-    CString::new(value.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+    let raw = CString::new(value.to_string()).map_or(std::ptr::null_mut(), CString::into_raw);
+    if !raw.is_null() {
+        audit::allocated();
+    }
+    raw
 }
 
+/// Creates a worker and returns its handle, or null when the runtime or the core could not be
+/// built (no error channel exists before a worker does).
+///
+/// The handle is owned by the caller until it is passed to [`ftw_close`] exactly once.
 #[unsafe(no_mangle)]
 pub extern "C" fn ftw_open() -> *mut Worker {
-    catch_unwind(Worker::new)
+    let handle = catch_unwind(Worker::new)
         .ok()
         .and_then(Result::ok)
         .map_or(std::ptr::null_mut(), |worker| {
             Box::into_raw(Box::new(worker))
-        })
+        });
+    if !handle.is_null() {
+        audit::opened();
+    }
+    handle
 }
 
+/// Advances the cancellation generation of worker `id`. Reads issued with an older generation
+/// are abandoned. Safe from any thread, with any `id`: an unknown or closed id is a no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn ftw_cancel(id: u64, generation: u64) {
     let _ = catch_unwind(|| {
@@ -428,57 +652,113 @@ pub extern "C" fn ftw_cancel(id: u64, generation: u64) {
     });
 }
 
+/// Runs one JSON command and returns one heap-allocated JSON envelope (never null unless the
+/// allocation itself failed). Release it with [`ftw_free`].
+///
+/// Recoverable inputs: a null `worker` or `input` answers `invalid_request`, a worker that is
+/// closing answers `closed`, oversized or non-JSON input answers `size` / `invalid_request`,
+/// and a panic inside a command answers `internal`.
+///
 /// # Safety
-/// `worker` comes from `ftw_open` and is not closed concurrently; `input` is a valid
-/// NUL-terminated string.
+/// `worker` must come from [`ftw_open`] and `ftw_close` must not have been entered for it yet
+/// (a call that starts after `ftw_close` began is a use after free the library cannot detect).
+/// `input` must be a valid, NUL-terminated, readable C string that stays alive for the call.
+/// Several threads may call `ftw_call` on one worker; commands run one at a time per call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftw_call(worker: *const Worker, input: *const c_char) -> *mut c_char {
     let envelope = catch_unwind(AssertUnwindSafe(|| {
         if worker.is_null() || input.is_null() {
             return TwError::new(code::INVALID_REQUEST).to_json();
         }
+        // SAFETY: `worker` is non-null and, by the documented contract, came from `ftw_open`
+        // and has not been closed (so the allocation is live). Only a shared reference is made.
         let worker = unsafe { &*worker };
-        let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
-        worker.run(bytes)
+        let Some(_admitted) = worker.enter_call() else {
+            return TwError::new(code::CLOSED).to_json();
+        };
+        // SAFETY: `input` is non-null and, by contract, NUL-terminated and readable up to its
+        // terminator for the duration of the call; the bytes are only read, never stored.
+        let input = unsafe { CStr::from_ptr(input) };
+        worker.run(input.to_bytes())
     }))
     .unwrap_or_else(|_| TwError::new(code::INTERNAL).to_json());
     into_c(&envelope)
 }
 
+/// Drains the event hub. Returns one heap-allocated JSON poll envelope, or **null** (not an
+/// error envelope) for a null or closing worker and after a contained panic; `ftw_free(null)`
+/// is a no-op, so the caller may release the result unconditionally. Release it with
+/// [`ftw_free`].
+///
 /// # Safety
-/// `worker` comes from `ftw_open`. The caller stops polling before `ftw_close`.
+/// `worker` must come from [`ftw_open`] and `ftw_close` must not have been entered for it yet.
+/// Safe to call from a different thread than `ftw_call`; the caller stops polling before it
+/// closes the worker.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftw_poll_events(worker: *const Worker, max_events: u32) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         if worker.is_null() {
             return std::ptr::null_mut();
         }
+        // SAFETY: `worker` is non-null and, by the documented contract, came from `ftw_open`
+        // and has not been closed. Only a shared reference is made.
         let worker = unsafe { &*worker };
+        let Some(_admitted) = worker.enter_poll() else {
+            return std::ptr::null_mut();
+        };
         into_c(&worker.poll(max_events))
     }))
     .unwrap_or(std::ptr::null_mut())
 }
 
+/// Releases a string returned by [`ftw_call`] or [`ftw_poll_events`]. Null is a no-op.
+///
 /// # Safety
-/// `value` is null or a pointer returned by `ftw_call` / `ftw_poll_events`, freed once.
+/// `value` must be null or a pointer returned by this library that has not been freed yet.
+/// Freeing a foreign pointer or the same pointer twice is undefined behaviour.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftw_free(value: *mut c_char) {
     if value.is_null() {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-        drop(CString::from_raw(value))
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `value` is non-null and, by contract, was produced by `CString::into_raw`
+        // in `into_c` and is freed exactly once, so ownership can be taken back here.
+        let owned = unsafe { CString::from_raw(value) };
+        drop(owned);
+        audit::freed();
     }));
 }
 
+/// Closes a worker: new calls and polls are refused, cancellable reads are woken, background
+/// tasks stop, and the runtime is shut down within a bounded grace period.
+///
 /// # Safety
-/// `worker` comes from `ftw_open`, has no call or poll in flight and is not used afterwards.
+/// `worker` must be null (a no-op) or come from [`ftw_open`], and must be closed at most once.
+/// No call may *start* on it after this function was entered. Calls and polls that were already
+/// admitted are waited for (bounded by `CLOSE_GRACE`); if one is still running afterwards the
+/// worker is deliberately leaked instead of freed under it, which `ffi-audit` builds count as
+/// an unclean drop.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftw_close(worker: *mut Worker) {
     if worker.is_null() {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| unsafe { drop(Box::from_raw(worker)) }));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `worker` is non-null and came from `ftw_open`; only a shared reference is
+        // made, so threads that are still inside the worker keep valid access while it drains.
+        let shared = unsafe { &*worker };
+        if !shared.quiesce(CLOSE_GRACE) {
+            // An operation is still running. Freeing the allocation now would be a use after
+            // free for that thread, so the worker is leaked and recorded instead.
+            audit::unclean_drop();
+            return;
+        }
+        // SAFETY: the worker is quiescent (nothing in flight, new work refused), and by
+        // contract the pointer is closed only once, so this is the unique owner.
+        let owned = unsafe { Box::from_raw(worker) };
+        drop(owned);
+    }));
 }
 
 #[cfg(test)]
@@ -489,10 +769,24 @@ mod tests {
 
     struct Handle(*mut Worker);
 
-    // The ABI allows `ftw_poll_events` and `ftw_cancel` from other threads than `ftw_call`
-    // against the same worker; only `ftw_close` needs every other call to have returned.
+    // SAFETY: the ABI allows `ftw_poll_events` and `ftw_cancel` from other threads than
+    // `ftw_call` against the same worker, and the tests close a handle only after every other
+    // thread has been joined, so sharing the raw pointer across threads is sound.
     unsafe impl Send for Handle {}
+    // SAFETY: see the `Send` impl above; all entry points take `&Worker` and synchronize inside.
     unsafe impl Sync for Handle {}
+
+    /// Reads a C string returned by the library into JSON and frees it.
+    fn take_json(output: *mut c_char) -> Value {
+        assert!(!output.is_null());
+        // SAFETY: `output` is non-null and was just returned by the library, so it is a live,
+        // NUL-terminated string that nobody has freed yet.
+        let text = unsafe { CStr::from_ptr(output) };
+        let parsed = serde_json::from_str(text.to_str().unwrap()).unwrap();
+        // SAFETY: `output` came from the library, `text` is no longer used, freed exactly once.
+        unsafe { ftw_free(output) };
+        parsed
+    }
 
     impl Handle {
         fn open() -> Self {
@@ -503,12 +797,10 @@ mod tests {
 
         fn raw(&self, text: &str) -> Value {
             let input = CString::new(text).unwrap();
+            // SAFETY: `self.0` is a live handle from `ftw_open` that is closed only in `Drop`,
+            // and `input` is a NUL-terminated string that outlives the call.
             let output = unsafe { ftw_call(self.0, input.as_ptr()) };
-            assert!(!output.is_null());
-            let parsed =
-                serde_json::from_str(unsafe { CStr::from_ptr(output) }.to_str().unwrap()).unwrap();
-            unsafe { ftw_free(output) };
-            parsed
+            take_json(output)
         }
 
         fn call(&self, request: Value) -> Value {
@@ -516,17 +808,34 @@ mod tests {
         }
 
         fn poll(&self, max: u32) -> Value {
+            // SAFETY: `self.0` is a live handle from `ftw_open` that is closed only in `Drop`.
             let output = unsafe { ftw_poll_events(self.0, max) };
-            assert!(!output.is_null());
-            let parsed =
-                serde_json::from_str(unsafe { CStr::from_ptr(output) }.to_str().unwrap()).unwrap();
+            take_json(output)
+        }
+
+        /// A poll that must answer `null` (a closing worker).
+        fn poll_is_null(&self) -> bool {
+            // SAFETY: `self.0` is a live handle from `ftw_open` that is closed only in `Drop`.
+            let output = unsafe { ftw_poll_events(self.0, 8) };
+            if output.is_null() {
+                return true;
+            }
+            // SAFETY: `output` is a non-null string just returned by the library, freed once.
             unsafe { ftw_free(output) };
-            parsed
+            false
+        }
+
+        fn worker(&self) -> &Worker {
+            // SAFETY: `self.0` is a live handle from `ftw_open` that is closed only in `Drop`,
+            // which cannot run while this shared borrow of the handle exists.
+            unsafe { &*self.0 }
         }
     }
 
     impl Drop for Handle {
         fn drop(&mut self) {
+            // SAFETY: `self.0` came from `ftw_open` and `Drop` runs once, after every other
+            // user of the handle has finished.
             unsafe { ftw_close(self.0) };
         }
     }
@@ -564,17 +873,84 @@ mod tests {
 
     #[test]
     fn null_pointers_and_double_free_guards_do_not_crash() {
-        unsafe {
-            ftw_free(std::ptr::null_mut());
-            ftw_close(std::ptr::null_mut());
-            let reply = ftw_call(std::ptr::null(), std::ptr::null());
-            assert!(!reply.is_null());
-            let text = CStr::from_ptr(reply).to_str().unwrap().to_string();
-            ftw_free(reply);
-            assert!(text.contains("invalid_request"));
-            assert!(ftw_poll_events(std::ptr::null(), 8).is_null());
-        }
+        // SAFETY: freeing and closing a null pointer are documented no-ops.
+        unsafe { ftw_free(std::ptr::null_mut()) };
+        // SAFETY: as above.
+        unsafe { ftw_close(std::ptr::null_mut()) };
+        // SAFETY: null arguments are the documented recoverable misuse and are never read.
+        let reply = unsafe { ftw_call(std::ptr::null(), std::ptr::null()) };
+        let reply = take_json(reply);
+        assert_eq!(reply["error"], "invalid_request");
+        // SAFETY: a null worker is the documented recoverable misuse and is never read.
+        let poll = unsafe { ftw_poll_events(std::ptr::null(), 8) };
+        assert!(poll.is_null());
         ftw_cancel(u64::MAX, 3);
+    }
+
+    #[test]
+    fn a_null_input_on_a_live_worker_is_a_recoverable_error() {
+        let worker = Handle::open();
+        // SAFETY: the handle is live; a null `input` is the documented recoverable misuse.
+        let reply = unsafe { ftw_call(worker.0, std::ptr::null()) };
+        assert_eq!(take_json(reply)["error"], "invalid_request");
+    }
+
+    #[test]
+    fn a_closing_worker_refuses_calls_and_polls_but_stays_memory_safe_until_freed() {
+        let worker = Handle::open();
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(worker.worker().lifecycle.state(), lifecycle::OPEN);
+        assert!(worker.worker().quiesce(Duration::from_millis(200)));
+        assert_eq!(worker.worker().lifecycle.state(), lifecycle::CLOSING);
+        assert_eq!(worker.call(json!({"op": "init"}))["error"], "closed");
+        assert_eq!(
+            worker.call(json!({"op": "filter_stats"}))["error"],
+            "closed"
+        );
+        assert!(worker.poll_is_null());
+        assert!(
+            worker.worker().quiesce(Duration::from_millis(50)),
+            "quiescing again is a harmless no-op"
+        );
+        assert_eq!(worker.worker().lifecycle.in_flight(), 0);
+    }
+
+    #[test]
+    fn closing_while_a_cancellable_read_is_in_flight_wakes_it_and_closes_cleanly() {
+        // A server that accepts and never answers keeps `hls_fetch` running until it is
+        // cancelled.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/slow.m3u8",
+            listener.local_addr().unwrap().port()
+        );
+        let worker = Handle::open();
+        let configured = worker
+            .call(json!({"op": "configure", "clientId": "abc123", "allowLocalOverrides": true}));
+        assert!(configured["data"].is_object(), "{configured}");
+        let started = AtomicU64::new(0);
+        let outcome = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                started.store(1, Ordering::SeqCst);
+                worker.call(json!({"op": "hls_fetch", "url": url, "generation": 0}))
+            });
+            while started.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // Give the read time to be admitted and to open its connection; the listener
+            // keeps it in the accept backlog without ever answering.
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                worker.worker().quiesce(Duration::from_secs(10)),
+                "the read is woken by the close and leaves in time"
+            );
+            reader.join().unwrap()
+        });
+        assert!(
+            ["cancelled", "closed", "network"].contains(&outcome["error"].as_str().unwrap_or("")),
+            "{outcome}"
+        );
+        assert_eq!(worker.worker().lifecycle.in_flight(), 0);
     }
 
     #[test]
@@ -851,7 +1227,6 @@ mod tests {
     #[test]
     fn concurrent_poll_cancel_and_call_shut_down_cleanly() {
         use std::sync::atomic::AtomicBool;
-        use std::time::Instant;
 
         // A server that accepts connections and never answers keeps `hls_fetch` in flight
         // until the generation moves on.

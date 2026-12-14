@@ -27,8 +27,9 @@ final class TwitchClient {
     this.eventsubUrl,
     this.directPlaybackEnabled = false,
     this.options = const {},
+    this.closeGrace = const Duration(seconds: 5),
   }) : _vault = vault,
-       _bridge = _Bridge(libraryPath);
+       _libraryPath = libraryPath;
 
   /// Scopes needed for chat read/write and the followed-streams list.
   static const defaultScopes = [
@@ -50,12 +51,33 @@ final class TwitchClient {
   /// Extra native settings (`connectTimeoutMs`, `maxRetries`, `queueCapacity`,
   /// `batchWindowMs`, ...), validated by the core.
   final Map<String, Object?> options;
-  _Bridge _bridge;
+
+  /// How long [dispose] waits, separately, for the last running command and
+  /// for the native worker to confirm that `ftw_close` returned. A worker that
+  /// stays busy past it is reported through [closeTimedOut] and [bridgeState]
+  /// (`closing`): the handle is then released as soon as the worker gets to
+  /// close it, never from another isolate.
+  final Duration closeGrace;
+
+  final String? _libraryPath;
+
+  /// One bridge serves one native handle. After a failed start or a crash the
+  /// next [initialize] begins with a new bridge (new worker, new handle).
+  late _Bridge _bridge = _newBridge();
+  _Bridge _newBridge() =>
+      _Bridge(_libraryPath, closeGrace: closeGrace, onCrash: _onBridgeCrashed);
+
+  // Retired bridges only keep the diagnostics honest: a handle whose teardown
+  // never got confirmed stays visible in [teardownConfirmed].
+  final _retired = <_Bridge>[];
+  bool _retiredTimedOut = false, _retiredCrashed = false;
+  int _retiredCrashes = 0;
 
   final _events = StreamController<TwitchEvent>.broadcast();
   final _batches = StreamController<ChatBatchEvent>.broadcast();
   final _sessions = StreamController<ChatSessionEvent>.broadcast();
   final _health = StreamController<EndpointHealthEvent>.broadcast();
+  final _resyncs = StreamController<ChatResyncEvent>.broadcast();
   Stream<TwitchEvent> get events => _events.stream;
   Stream<TwitchEvent> watch(String operation) =>
       events.where((e) => e.operation == operation);
@@ -63,6 +85,12 @@ final class TwitchClient {
   /// Chat batches for the active session, in arrival order.
   Stream<ChatBatchEvent> get chatBatches => _batches.stream;
   Stream<ChatSessionEvent> get chatSessions => _sessions.stream;
+
+  /// Out-of-band "retained events were lost" signals for the active session.
+  /// EventSub does not replay: drop optimistic moderation state for the
+  /// channel, refresh channel and stream metadata from Helix and show a
+  /// non-destructive gap marker. See `docs/twitch-ffi-safety.md`.
+  Stream<ChatResyncEvent> get chatResyncs => _resyncs.stream;
 
   /// Periodic endpoint health results while the Twitch provider is active.
   Stream<EndpointHealthEvent> get endpointHealth => _health.stream;
@@ -81,6 +109,94 @@ final class TwitchClient {
   /// that is no longer the active one.
   int get staleEventsDropped => _staleDropped;
   int _staleDropped = 0;
+
+  // ------------------------------------------------------------- diagnostics
+
+  /// Lifecycle of the bridge to the current native handle.
+  BridgeLifecycleState get bridgeState => _bridge.state;
+
+  /// True once a close gave up waiting for the worker. Sticky, and never a
+  /// claim that the handle was released.
+  bool get closeTimedOut =>
+      _retiredTimedOut ||
+      _bridge.closeTimedOut ||
+      _retired.any((bridge) => bridge.closeTimedOut);
+
+  /// True once a worker isolate died without closing its handle. Sticky for
+  /// the lifetime of this client, also after a clean recovery.
+  bool get workerCrashed =>
+      _retiredCrashed ||
+      _bridge.workerCrashed ||
+      _retired.any((bridge) => bridge.workerCrashed);
+
+  /// True only when every native handle this client opened was confirmed
+  /// closed by its worker (`ftw_close` returned), and none was leaked by a
+  /// crash. A timeout or a crash never turns this on.
+  bool get teardownConfirmed =>
+      _retiredCrashes == 0 &&
+      _retired.every((bridge) => bridge.teardownConfirmed) &&
+      _bridge.teardownConfirmed;
+
+  /// Completes when the current worker isolate is gone.
+  Future<void> get whenWorkerTerminated => _bridge.whenWorkerTerminated;
+
+  /// Completes with `true` when the current worker confirmed `ftw_close`
+  /// before it exited, `false` when it died or exited without that proof.
+  Future<bool> get workerExitedCleanly => _bridge.workerExitedCleanly;
+
+  /// Id of the open native worker, `0` while there is none. A recovery after a
+  /// crash always gets a new one.
+  int get workerId => _bridge._id;
+
+  /// Test-only: forcefully terminates the worker isolate without calling
+  /// close(). The native handle stays allocated, as in a real crash.
+  Future<void> debugTerminateWorkerForTest() =>
+      _bridge.debugTerminateWorkerForTest();
+
+  void _emit(TwitchEvent event) {
+    if (!_events.isClosed) _events.add(event);
+  }
+
+  void _retire(_Bridge old) {
+    if (old.state == BridgeLifecycleState.idle) return;
+    _retiredTimedOut = _retiredTimedOut || old.closeTimedOut;
+    if (old.workerCrashed) {
+      _retiredCrashed = true;
+      _retiredCrashes++;
+    } else if (!old.teardownConfirmed) {
+      _retired.add(old);
+    }
+  }
+
+  void _replaceBridge() {
+    _retire(_bridge);
+    _bridge = _newBridge();
+  }
+
+  /// The worker died under an open bridge. Everything that depended on the
+  /// native handle is dropped; the public streams stay open so listeners can
+  /// follow a recovery through [initialize].
+  void _onBridgeCrashed(_Bridge bridge) {
+    if (!identical(bridge, _bridge)) return;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    final session = _chatSession;
+    _ready = false;
+    _restored = false;
+    _chatSession = null;
+    _emit(const TwitchEvent('worker', loading: false, error: 'worker_crashed'));
+    if (session != null && !_sessions.isClosed) {
+      _sessions.add(
+        ChatSessionEvent.local(
+          sessionId: session.sessionId,
+          generation: session.generation,
+          channel: session.channel,
+          state: 'closed',
+          detail: 'worker_crashed',
+        ),
+      );
+    }
+  }
 
   bool _ready = false, _closing = false, _restored = false;
   Future<void> _tail = Future.value();
@@ -108,7 +224,7 @@ final class TwitchClient {
     final result = Completer<T>();
     _tail = _tail.then((_) async {
       String? error;
-      _events.add(TwitchEvent(op, loading: true));
+      _emit(TwitchEvent(op, loading: true));
       try {
         if (!_ready && op != 'initialize') {
           throw const TwitchException('not_ready');
@@ -129,7 +245,7 @@ final class TwitchClient {
         );
       } finally {
         _queued--;
-        _events.add(TwitchEvent(op, loading: false, error: error));
+        _emit(TwitchEvent(op, loading: false, error: error));
       }
     });
     return result.future;
@@ -198,9 +314,7 @@ final class TwitchClient {
     try {
       await _vault.write(value == null ? null : jsonEncode(value));
     } catch (_) {
-      _events.add(
-        const TwitchEvent('storage', loading: false, error: 'storage'),
-      );
+      _emit(const TwitchEvent('storage', loading: false, error: 'storage'));
       throw const TwitchException('storage');
     }
     if (identical(value, _pendingAuth)) {
@@ -230,6 +344,11 @@ final class TwitchClient {
   /// Safe to call again after a failure.
   Future<void> initialize() => _schedule('initialize', () async {
     if (_ready) return;
+    // After a crash (or any earlier use) this is a new worker and a new handle.
+    if (_bridge.state != BridgeLifecycleState.idle) {
+      await _bridge.close();
+      _replaceBridge();
+    }
     try {
       await _bridge.start();
       await _call('configure', {
@@ -262,7 +381,7 @@ final class TwitchClient {
       _restored = true;
     } catch (_) {
       await _bridge.close();
-      _bridge = _Bridge(_bridge.path);
+      _replaceBridge();
       rethrow;
     }
   });
@@ -270,18 +389,32 @@ final class TwitchClient {
   /// Interrupts the running read and marks every queued read as stale.
   void cancel() => _bridge.cancel();
 
+  /// Idempotent and bounded: concurrent and repeated calls share one teardown,
+  /// and it returns within about twice [closeGrace] even when a native command
+  /// is stuck. Check [closeTimedOut] and [teardownConfirmed] for what actually
+  /// happened to the native handle.
   Future<void> dispose() => _disposed ??= _close();
   Future<void> _close() async {
     _closing = true;
     cancel();
     _pollTimer?.cancel();
     _pollTimer = null;
-    await _tail;
-    if (_restored && _bridge.started) {
+    // A command that ignores cancellation keeps the worker busy: stop waiting
+    // for it after the grace instead of hanging the caller.
+    var drained = true;
+    await _tail.timeout(
+      closeGrace,
+      onTimeout: () {
+        drained = false;
+      },
+    );
+    if (drained && _restored && _bridge.started) {
       // The core may have rotated credentials after its last reply (a refresh
       // that finished in the background): ask for the final state.
       try {
-        final envelope = await _bridge.invoke({'op': 'auth_snapshot'});
+        final envelope = await _bridge
+            .invoke({'op': 'auth_snapshot'})
+            .timeout(closeGrace);
         if (envelope.containsKey('auth')) await _persist(envelope['auth']);
       } catch (_) {}
     }
@@ -291,12 +424,18 @@ final class TwitchClient {
       } catch (_) {}
     }
     await _bridge.close();
+    if (_bridge.closeTimedOut) {
+      _emit(
+        const TwitchEvent('worker', loading: false, error: 'close_timeout'),
+      );
+    }
     await _authTail;
     _chatSession = null;
     await _events.close();
     await _batches.close();
     await _sessions.close();
     await _health.close();
+    await _resyncs.close();
   }
 
   // -------------------------------------------------------------------- auth
@@ -784,6 +923,12 @@ final class TwitchClient {
             _sessions.add(update);
             // The core ended the session on its own (fatal error, left).
             if (update.state == 'closed') _chatSession = null;
+          } else {
+            _staleDropped++;
+          }
+        case 'resyncRequired':
+          if (active != null && _s(event['sessionId']) == active) {
+            _resyncs.add(ChatResyncEvent.fromJson(event));
           } else {
             _staleDropped++;
           }

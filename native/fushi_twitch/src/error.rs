@@ -44,6 +44,8 @@ pub mod code {
     pub const PLAYLIST_INVALID: &str = "playlist_invalid";
     pub const BLOCKED: &str = "blocked_by_filter";
     pub const NOT_JOINED: &str = "not_joined";
+    /// The worker is closing or closed and refuses new commands.
+    pub const CLOSED: &str = "closed";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

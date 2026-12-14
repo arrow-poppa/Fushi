@@ -1,0 +1,1 @@
+{"metadata":{"message_id":"n-1","message_type":"notification","subscription_type":"channel.chat.message"},"payload":{"subscription":{"type":"channel.chat.message"},"event":{"message_id":"m1","chatter_user_login":"viewer","message":{"text":"hello","fragments":[{"type":"text","text":"hello"}]}}}}

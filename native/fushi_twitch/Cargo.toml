@@ -23,6 +23,20 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 url = "2"
 
+[features]
+# Test-only instrumentation: leak counters plus the `__audit_stats` / `__audit_panic` commands.
+# Never a default feature and never enabled for an artifact that ships; build_linux_so.sh,
+# build_android_so.sh and `cargo build --release` do not turn it on, and
+# verify_release_artifact.py fails a library that contains any audit symbol or string.
+ffi-audit = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+# Model checking of the lifecycle gate: RUSTFLAGS="--cfg loom" cargo test --test loom_lifecycle
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7.3"
+
 [profile.quick]
 inherits = "dev"
 debug = 0

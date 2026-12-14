@@ -17,7 +17,7 @@ concurrency:
 jobs:
   native:
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +40,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: '1.98.1'
-          components: rustfmt
+          components: rustfmt, clippy
           targets: ${{ matrix.platform == 'android' && 'aarch64-linux-android' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -58,17 +58,30 @@ jobs:
           so=prebuilt/android/arm64-v8a/libfushi_twitch.so
           readelf -h "$so" | grep AArch64
           bash verify_abi.sh "$so"
+          # Static only: exactly the 6 ftw_* exports and no audit string. Executing the library
+          # needs an arm64 Android device, which this workflow does not have (physical hardware
+          # validation is still pending, see docs/twitch-ffi-safety.md).
+          python3 verify_release_artifact.py "$so"
       - name: Check Rust formatting
         if: matrix.platform == 'linux'
         working-directory: native/fushi_twitch
         run: cargo fmt --check
+      # The first clippy gate for this crate. `ffi-audit` is checked in twitch-validation.yml; it is
+      # never enabled for an artifact that ships.
+      - name: Lint Rust (default features, warnings are errors)
+        if: matrix.platform == 'linux'
+        working-directory: native/fushi_twitch
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test Rust and build Linux shared library
         if: matrix.platform == 'linux'
         working-directory: native/fushi_twitch
         run: |
           cargo test --profile quick --locked --lib
+          cargo test --profile quick --locked --test abi_safety
+          cargo test --profile quick --locked --test miri_abi
           bash build_linux_so.sh
           bash verify_abi.sh prebuilt/linux-x64/libfushi_twitch.so
+          python3 verify_release_artifact.py --execute prebuilt/linux-x64/libfushi_twitch.so
       # Explicit bash on every desktop runner: GitHub's bash runs with `-eo pipefail`, so a failing
       # `cargo test` always fails the job. The Windows default (PowerShell) only checks the last
       # command's status and silently swallowed the earlier `cargo test` exit code 101.
@@ -78,22 +91,14 @@ jobs:
         working-directory: native/fushi_twitch
         run: |
           cargo test --profile quick --locked --lib
+          cargo test --profile quick --locked --test abi_safety
           cargo build --release --locked
-      - name: Verify the macOS C ABI exports
+      - name: Verify and execute the macOS release library
         if: matrix.platform == 'macos'
         shell: bash
         working-directory: native/fushi_twitch
-        run: |
-          exports=$(nm -gU target/release/libfushi_twitch.dylib)
-          for symbol in ftw_open ftw_call ftw_poll_events ftw_cancel ftw_free ftw_close; do
-            if ! grep -Eq "[[:space:]]T[[:space:]]+_${symbol}$" <<<"$exports"; then
-              echo "::error::libfushi_twitch.dylib does not export _${symbol}"
-              echo "$exports"
-              exit 1
-            fi
-          done
-          echo "all 6 ftw_* symbols are exported"
-      - name: Verify the Windows C ABI exports
+        run: python3 verify_release_artifact.py --execute target/release/libfushi_twitch.dylib
+      - name: Verify and execute the Windows release library
         if: matrix.platform == 'windows'
         shell: bash
         working-directory: native/fushi_twitch
@@ -107,7 +112,7 @@ jobs:
             fi
           done
           [ -n "${py:-}" ] || { echo "::error::no working python interpreter on the runner"; exit 1; }
-          "$py" verify_pe_exports.py target/release/fushi_twitch.dll
+          "$py" verify_release_artifact.py --execute target/release/fushi_twitch.dll
       - name: Ensure the Flutter action can extract its Windows SDK
         if: matrix.platform == 'windows'
         shell: pwsh

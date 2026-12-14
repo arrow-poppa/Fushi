@@ -620,6 +620,10 @@ pub struct HubMetrics {
     pub reconnects: u64,
     pub keepalive_timeouts: u64,
     pub malformed: u64,
+    /// Overflow bursts since the session began (each one produced one `resyncRequired`).
+    pub resync_epochs: u64,
+    /// True while a `resyncRequired` is latched and has not been delivered yet.
+    pub resync_required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -659,6 +663,19 @@ struct HubState {
     metrics: HubMetrics,
     idle_polls: u32,
     provider_active: bool,
+    /// Out-of-band latch: a retained entry was shed and Dart has not been told yet. It lives
+    /// outside `retained`, so no later overflow can evict it.
+    resync_pending: bool,
+    /// Monotonic for the lifetime of the hub; one step per unacknowledged overflow burst.
+    resync_epoch: u64,
+    /// Retained entries lost since the last delivered `resyncRequired`.
+    resync_dropped_retained: u64,
+    /// Generation of the session the overflow hit (the active one when the victim was a
+    /// session-less health entry, `0` before any session exists).
+    resync_generation: u64,
+    /// The `closed` transition of the session that just ended. Latched out of band so that it
+    /// can never be evicted by retained overflow; delivered after that session's queued items.
+    terminal_session: Option<Value>,
 }
 
 impl HubState {
@@ -678,23 +695,70 @@ impl HubState {
         }
     }
 
-    /// Frees one retained slot and counts it: the oldest non-session entry goes first, so
-    /// session transitions outlive deletions, clears and notices. Only when every entry is a
-    /// session event is the oldest of those dropped.
+    /// Frees one retained slot, counts it and latches a resync: the oldest non-session entry
+    /// goes first, so session transitions outlive deletions, clears and notices. Only when
+    /// every entry is a session event is the oldest of those dropped.
     fn shed_retained(&mut self) {
         let victim = self
             .retained
             .iter()
             .position(|q| !matches!(q.item, Retained::Session(_)));
-        match victim {
-            Some(index) => {
-                self.retained.remove(index);
-            }
-            None => {
-                self.retained.pop_front();
+        let removed = match victim {
+            Some(index) => self.retained.remove(index),
+            None => self.retained.pop_front(),
+        };
+        self.metrics.dropped_retained += 1;
+        let generation = match removed {
+            Some(entry) if entry.generation != 0 => entry.generation,
+            _ => self.active_generation,
+        };
+        self.arm_resync(generation);
+    }
+
+    /// Records that retained state was lost. The first loss of a burst opens a new epoch; any
+    /// further loss before delivery only adds to the count.
+    fn arm_resync(&mut self, generation: u64) {
+        if !self.resync_pending {
+            self.resync_epoch += 1;
+            self.metrics.resync_epochs += 1;
+            self.resync_pending = true;
+            self.resync_generation = generation;
+        } else if generation != 0 {
+            self.resync_generation = generation;
+        }
+        self.resync_dropped_retained += 1;
+        self.metrics.resync_required = true;
+    }
+
+    /// Builds the latched `resyncRequired` event and clears the latch. The caller holds the
+    /// hub lock, so delivery and reset are one atomic step.
+    fn take_resync(&mut self) -> Value {
+        let value = json!({
+            "type": "resyncRequired",
+            "sessionId": session_id(self.resync_generation),
+            "generation": self.resync_generation,
+            "epoch": self.resync_epoch,
+            "reason": "retained_overflow",
+            "droppedRetained": self.resync_dropped_retained,
+            "replaySupported": false,
+        });
+        self.resync_pending = false;
+        self.resync_dropped_retained = 0;
+        self.metrics.resync_required = false;
+        value
+    }
+
+    /// True once every queued item of the terminal session has been delivered, i.e. when its
+    /// `closed` event may follow without overtaking anything.
+    fn terminal_ready(&self) -> bool {
+        match &self.terminal_session {
+            None => false,
+            Some(value) => {
+                let generation = value.get("generation").and_then(Value::as_u64).unwrap_or(0);
+                !self.messages.iter().any(|q| q.generation == generation)
+                    && !self.retained.iter().any(|q| q.generation == generation)
             }
         }
-        self.metrics.dropped_retained += 1;
     }
 
     fn push_retained(&mut self, entry: Queued<Retained>) {
@@ -720,8 +784,12 @@ impl HubState {
     }
 
     /// True when a poll at `now_ms` would deliver something: the oldest queued item has
-    /// waited a full window, or a session / health event is waiting.
+    /// waited a full window, a session / health event is waiting, or a resync / terminal
+    /// `closed` is latched.
     fn is_ready(&self, now_ms: u64) -> bool {
+        if self.resync_pending || self.terminal_session.is_some() {
+            return true;
+        }
         let standalone = self
             .retained
             .iter()
@@ -786,6 +854,11 @@ impl EventHub {
                 metrics: HubMetrics::default(),
                 idle_polls: 0,
                 provider_active: false,
+                resync_pending: false,
+                resync_epoch: 0,
+                resync_dropped_retained: 0,
+                resync_generation: 0,
+                terminal_session: None,
             }),
         }
     }
@@ -824,26 +897,28 @@ impl EventHub {
         st.dedup.clear();
         st.metrics = HubMetrics::default();
         st.idle_polls = 0;
+        // Everything latched for the superseded session is moot now. `resync_epoch` keeps
+        // counting so an epoch number is never reused.
+        st.resync_pending = false;
+        st.resync_dropped_retained = 0;
+        st.resync_generation = 0;
+        st.terminal_session = None;
         st.active_generation = generation;
         st.channel = clean_text(channel, 64);
         generation
     }
 
-    /// Queues a final `closed` session event and rejects any later push for `generation`.
-    pub fn end_session(&self, generation: u64, reason: Option<&str>, now_ms: u64) {
+    /// Latches the final `closed` session event and rejects any later push for `generation`.
+    /// The event is held outside the retained queue, so no overflow can drop it; `poll`
+    /// delivers it after the session's remaining queued items.
+    pub fn end_session(&self, generation: u64, reason: Option<&str>, _now_ms: u64) {
         let mut guard = lock(&self.state);
         let st = &mut *guard;
         if generation == 0 || generation != st.active_generation {
             return;
         }
         let value = st.session_value(generation, "closed", reason);
-        let seq = st.seq();
-        st.push_retained(Queued {
-            seq,
-            generation,
-            at_ms: now_ms,
-            item: Retained::Session(value),
-        });
+        st.terminal_session = Some(value);
         st.active_generation = 0;
     }
 
@@ -985,7 +1060,13 @@ impl EventHub {
         let max_events = max_events.clamp(1, 64);
         let window = st.window_ms;
         let mut events: Vec<Value> = Vec::new();
-        if st.is_ready(now_ms) {
+        // Decided before the latch is consumed: a latched resync or `closed` flushes at once.
+        let ready = st.is_ready(now_ms);
+        // The latched resync goes first: whatever follows in this poll is post-gap state.
+        if st.resync_pending {
+            events.push(st.take_resync());
+        }
+        if ready {
             let mut batch: Vec<Value> = Vec::new();
             let mut batch_generation = 0u64;
             let mut delivered = 0u64;
@@ -1054,8 +1135,16 @@ impl EventHub {
             st.metrics.delivered += delivered;
             st.metrics.batches_emitted += batches;
         }
+        // The terminal `closed` follows the last queued item of its session; if this poll is
+        // full or items remain, it stays latched for the next one.
+        if events.len() < max_events && st.terminal_ready() {
+            if let Some(value) = st.terminal_session.take() {
+                events.push(value);
+            }
+        }
         let remaining = st.depth();
-        let next_poll_ms = if remaining > 0 {
+        let latched = st.resync_pending || st.terminal_session.is_some();
+        let next_poll_ms = if remaining > 0 || latched {
             match st.oldest_at() {
                 _ if st.is_ready(now_ms) => 0,
                 Some(oldest) => window.saturating_sub(now_ms.saturating_sub(oldest)),
@@ -1072,7 +1161,7 @@ impl EventHub {
         if remaining > 0 && !events.is_empty() {
             st.idle_polls = 0;
         }
-        let active = st.active_generation != 0 || st.provider_active || remaining > 0;
+        let active = st.active_generation != 0 || st.provider_active || remaining > 0 || latched;
         let mut metrics = st.metrics.clone();
         metrics.queue_depth = remaining;
         PollOutput {
@@ -1872,7 +1961,11 @@ mod tests {
         // event, although the oldest entry of all, is preserved.
         assert_eq!(session_states(&out), ["connected"]);
         assert_eq!(
-            out.events[0]["state"], "connected",
+            out.events[0]["type"], "resyncRequired",
+            "the latched resync leads the poll"
+        );
+        assert_eq!(
+            out.events[1]["state"], "connected",
             "session events are shed last"
         );
         assert_eq!(item_ids(&out), ["c", "d"]);
@@ -1906,6 +1999,220 @@ mod tests {
         let out = hub.poll(0, 8);
         assert_eq!(out.metrics.dropped_retained, 1);
         assert_eq!(session_states(&out), ["reconnecting", "connected"]);
+    }
+
+    fn resync_events(output: &PollOutput) -> Vec<&Value> {
+        output
+            .events
+            .iter()
+            .filter(|e| e["type"] == "resyncRequired")
+            .collect()
+    }
+
+    #[test]
+    fn retained_overflow_latches_one_resync_that_leads_the_next_poll() {
+        let hub = EventHub::new(8, 3, 33);
+        let g = hub.begin_session("abc");
+        for n in 1..=7 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        assert!(hub.metrics().resync_required);
+        let out = hub.poll(0, 8);
+        let resync = resync_events(&out);
+        assert_eq!(
+            resync.len(),
+            1,
+            "one latch per burst, however many were shed"
+        );
+        let event = resync[0];
+        assert_eq!(out.events[0], *event, "the resync is the first event");
+        assert_eq!(event["sessionId"], "chat-1");
+        assert_eq!(event["generation"], 1);
+        assert_eq!(event["epoch"], 1);
+        assert_eq!(event["reason"], "retained_overflow");
+        assert_eq!(event["droppedRetained"], 4);
+        assert_eq!(event["replaySupported"], false);
+        assert_eq!(out.metrics.dropped_retained, 4);
+        assert_eq!(out.metrics.resync_epochs, 1);
+        assert!(!out.metrics.resync_required, "delivery clears the latch");
+        assert_eq!(item_ids(&out), ["x5", "x6", "x7"]);
+        assert!(
+            resync_events(&hub.poll(1, 8)).is_empty(),
+            "delivered exactly once"
+        );
+    }
+
+    #[test]
+    fn a_resync_cannot_be_evicted_by_later_retained_saturation() {
+        let hub = EventHub::new(8, 4, 33);
+        let g = hub.begin_session("abc");
+        for n in 1..=5_000 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        let out = hub.poll(0, 64);
+        let resync = resync_events(&out);
+        assert_eq!(resync.len(), 1);
+        assert_eq!(out.events[0]["type"], "resyncRequired");
+        assert_eq!(resync[0]["droppedRetained"], 4_996);
+        assert_eq!(resync[0]["epoch"], 1);
+        assert_eq!(item_ids(&out), ["x4997", "x4998", "x4999", "x5000"]);
+        assert!(out.metrics.max_queue_depth <= 4);
+    }
+
+    #[test]
+    fn an_overflow_after_delivery_opens_a_new_epoch_with_a_fresh_count() {
+        let hub = EventHub::new(8, 2, 33);
+        let g = hub.begin_session("abc");
+        for n in 1..=4 {
+            hub.push_chat_item(g, &format!("a{n}"), deletion(&format!("a{n}")), 0);
+        }
+        let first = hub.poll(0, 8);
+        assert_eq!(resync_events(&first)[0]["epoch"], 1);
+        assert_eq!(resync_events(&first)[0]["droppedRetained"], 2);
+        for n in 1..=5 {
+            hub.push_chat_item(g, &format!("b{n}"), deletion(&format!("b{n}")), 1);
+        }
+        let second = hub.poll(1, 8);
+        let resync = resync_events(&second);
+        assert_eq!(resync.len(), 1);
+        assert_eq!(resync[0]["epoch"], 2, "epochs never repeat");
+        assert_eq!(
+            resync[0]["droppedRetained"], 3,
+            "the count restarts per burst"
+        );
+        assert_eq!(second.metrics.resync_epochs, 2);
+    }
+
+    #[test]
+    fn a_resync_is_never_dropped_when_the_poll_is_full() {
+        let hub = EventHub::new(8, 2, 33);
+        let g = hub.begin_session("abc");
+        for n in 1..=4 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        // The very first event of a one-event poll is the latched resync.
+        let first = hub.poll(100, 1);
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0]["type"], "resyncRequired");
+        assert!(first.active);
+        assert_eq!(first.next_poll_ms, 0, "the rest is still waiting");
+        let second = hub.poll(100, 1);
+        assert_eq!(item_ids(&second), ["x3", "x4"]);
+    }
+
+    #[test]
+    fn shrinking_the_retained_capacity_latches_a_resync_too() {
+        let hub = EventHub::new(10, 10, 33);
+        let g = hub.begin_session("abc");
+        for n in 1..=4 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        assert!(!hub.metrics().resync_required);
+        hub.reconfigure(10, 2, 33);
+        let out = hub.poll(0, 8);
+        let resync = resync_events(&out);
+        assert_eq!(resync.len(), 1);
+        assert_eq!(resync[0]["droppedRetained"], 2);
+        assert_eq!(resync[0]["generation"], 1);
+    }
+
+    #[test]
+    fn a_shed_health_entry_resyncs_the_active_session_and_none_before_one_exists() {
+        let hub = EventHub::new(8, 2, 33);
+        for n in 0..4 {
+            hub.push_health(json!({"endpoints": [], "n": n}));
+        }
+        let before = hub.poll(0, 8);
+        let resync = resync_events(&before);
+        assert_eq!(resync.len(), 1);
+        assert_eq!(resync[0]["generation"], 0, "no session existed yet");
+        assert_eq!(resync[0]["sessionId"], "chat-0");
+        let g = hub.begin_session("abc");
+        for n in 0..4 {
+            hub.push_health(json!({"endpoints": [], "n": n}));
+        }
+        let during = hub.poll(0, 8);
+        assert_eq!(resync_events(&during)[0]["generation"], g);
+    }
+
+    #[test]
+    fn a_new_session_discards_a_latched_resync_and_a_pending_closed() {
+        let hub = EventHub::new(8, 2, 33);
+        let old = hub.begin_session("first");
+        for n in 1..=4 {
+            hub.push_chat_item(old, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        hub.end_session(old, Some("left"), 1);
+        let new = hub.begin_session("second");
+        let out = hub.poll(0, 8);
+        assert!(out.events.is_empty(), "{:?}", out.events);
+        assert!(!out.metrics.resync_required);
+        assert_eq!(hub.active_generation(), new);
+        for n in 1..=4 {
+            hub.push_chat_item(new, &format!("e{n}"), deletion(&format!("y{n}")), 2);
+        }
+        assert_eq!(
+            resync_events(&hub.poll(2, 8))[0]["epoch"],
+            2,
+            "the epoch counter survives the session switch"
+        );
+    }
+
+    #[test]
+    fn the_closed_event_survives_total_retained_saturation() {
+        let hub = EventHub::new(8, 2, 33);
+        let g = hub.begin_session("abc");
+        for n in 1..=50 {
+            hub.push_session(g, &format!("state{n}"), None, 0);
+        }
+        for n in 1..=50 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        hub.end_session(g, Some("fatal"), 1);
+        let out = hub.poll(0, 64);
+        let last = out.events.last().unwrap();
+        assert_eq!(last["type"], "session");
+        assert_eq!(last["state"], "closed");
+        assert_eq!(last["detail"], "fatal");
+        assert_eq!(
+            session_states(&out)
+                .iter()
+                .filter(|s| *s == "closed")
+                .count(),
+            1
+        );
+        assert_eq!(out.events[0]["type"], "resyncRequired");
+        assert!(!out.active);
+    }
+
+    #[test]
+    fn the_closed_event_waits_for_the_sessions_queued_items_and_a_free_slot() {
+        let hub = EventHub::new(8, 8, 33);
+        let g = hub.begin_session("abc");
+        hub.push_message(g, "a", message("m1"), 0);
+        hub.push_session(g, "reconnecting", None, 1);
+        hub.push_message(g, "b", message("m2"), 2);
+        hub.end_session(g, Some("left"), 3);
+        let mut states = Vec::new();
+        let mut ids = Vec::new();
+        let mut polls = 0;
+        loop {
+            let out = hub.poll(10, 1);
+            polls += 1;
+            states.extend(session_states(&out));
+            ids.extend(item_ids(&out));
+            assert!(out.events.len() <= 1, "max_events is honoured");
+            if !out.active {
+                break;
+            }
+            assert!(polls < 20, "the latch must drain");
+        }
+        assert_eq!(ids, ["m1", "m2"]);
+        assert_eq!(
+            states,
+            ["reconnecting", "closed"],
+            "closed never overtakes the session's own queued items"
+        );
     }
 
     #[test]
@@ -2132,9 +2439,11 @@ mod tests {
             "reconnects",
             "keepaliveTimeouts",
             "malformed",
+            "resyncEpochs",
         ] {
             assert!(metrics[key].is_number(), "{key}");
         }
+        assert_eq!(metrics["resyncRequired"], false);
         assert_eq!(
             (
                 metrics["reconnects"].as_u64(),

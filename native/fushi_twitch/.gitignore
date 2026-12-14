@@ -1,2 +1,4 @@
 /target/
 /prebuilt/
+/fuzz/target/
+/fuzz/artifacts/

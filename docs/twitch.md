@@ -85,6 +85,7 @@
    * Formal FFI lifecycle state machine with unambiguous handle ownership, idempotent shutdown, in-flight control, and unexpected worker isolate termination recovery; out-of-band `resyncRequired` recovery policy immune to queue saturation; `unsafe` Clippy lints and documented ABI contract.
    * Sanitizer (ASan/LSan, TSan), Miri subset, selective Loom, bounded `cargo-fuzz`, and 10k-iteration C ABI & Dart FFI lifecycle stress suites on pinned CI toolchains (isolated from release artifacts).
    * Criterion.rs + real Dart↔Rust FFI benchmarks separating Dart polling intervals (`16`/`33`/`50`/`100 ms`) from Rust batching windows across deterministic local fixtures with recorded seeds (`10`–`1,000 msg/s`), memory profiling, and verification that release artifacts exclude `ffi-audit`/panic-injection hooks while loading and passing real ABI checks.
+   * Contract, lifecycle diagrams, `unsafe` inventory, resync recovery policy, reproducible commands and CI evidence placeholders: [`docs/twitch-ffi-safety.md`](twitch-ffi-safety.md).
 3. **Milestone 2 — Flutter Twitch Provider UI, Generalized Chat Host & Player Integration**:
    * `twitch_gate.dart`, `twitch_secure_vault.dart`, `twitch_prefs.dart`, `twitch_session_hub.dart`, native mobile catalog/search/profile/VOD/clip UI, `TwitchVideoClient` + `RemoteVideoPlaybackCapabilities`, `VideoLibraryShell` / `settings_schema_services.dart` / `main.dart` OAuth redirect wiring, generalized `VideoLiveChatPanel` host with Immersion Kit click-to-dictionary / Anki mining, latency profiles, and capability-aware gestures/shortcuts.
 4. **Milestone 3 — Universal Emote Engine, Animated Media Engine, Native GIFs & Low Memory Mode**:
@@ -107,3 +108,20 @@
    * Inspected `lib/cache_manager.dart` (`flutter_cache_manager`: `maxNrOfCacheObjects: 10000`, 30-day `stalePeriod`) and `lib/widgets/frosty_cached_network_image.dart` (`CachedNetworkImage` with 500 ms fade).
    * **Finding**: Frosty provides **shared disk caching**, NOT **shared decoded animation runtime ownership**. It downloads 3x/4x assets without DPR resolution capping, has no FPS cap or genuine Low Memory Mode, no viewport-aware pause, no byte-budgeted decoded frame LRU, and no shared animation clock or reference counting across repeated instances.
    * **Fushi Runtime Requirement (Milestones 2–3)**: Identical compatible assets (repeated native Twitch GIFs and animated 7TV/BTTV/FFZ emotes) must share downloads, compressed bytes, incremental `ui.Codec` decoders, decoded `ui.Image` frames / GPU textures where supported, and FPS-capped animation clocks **across all presets including Maximum Quality**, while each visual occurrence keeps independent layout, visibility, and interaction state. Benchmark Flutter's incremental codec under this shared runtime before evaluating native frame decoders (`chatterino2`, `crust`, `native_animated_image`).
+
+## 8. Architectural Boundaries for Milestones 1.5 and 2–4
+
+1. **Rust vs. Flutter Division of Responsibilities**:
+   * **Rust (`native/fushi_twitch`)** owns networking, event processing, asset downloads, deduplication, and persistent disk caching.
+   * **Flutter (`fushi` / `packages/fushi_twitch`)** owns UI presentation, visual image decoding, animated frame rendering, and decoded image/texture caches, reusing existing Fushi cache mechanisms where appropriate.
+   * Avoid redundant FFI transfers, duplicated caches across layers, and **never transport images over FFI as Base64**.
+2. **Mandatory Immersion Kit & Lookup Integration (Milestones 2–4)**:
+   * Word lookup and mining inside Twitch chat is mandatory and must fully reuse Fushi's existing popup dictionary, morphological analysis, sentence mining, Anki integration, player infrastructure, and immersion tools (no reimplementation).
+   * `ChatMessage` fragments must strictly preserve exact Unicode offsets and original message text across native emotes, third-party emotes, native GIFs, and Japanese text so token/span extraction stays accurate.
+3. **Future Compatibility with `fushi-layout` (`https://github.com/hajisensai/fushi-layout`)**:
+   * Do not introduce WebView, DOM, or JavaScript dependencies into Twitch chat.
+   * Decouple Immersion Kit lookup and mining contracts cleanly from the chat rendering widget/layout mechanism.
+   * Keep `packages/fushi_twitch` and `native/fushi_twitch` completely independent of `fushi-layout`, without anticipating upstream migration or adding speculative abstraction layers.
+4. **End-to-End Physical Android & CI Validation Boundaries**:
+   * CI validation and synthetic FFI benchmarks run strictly on GitHub Actions using deterministic local fixtures and recorded RNG seeds.
+   * Milestones 2–4 must plan and execute end-to-end physical Android benchmarks running the Fushi player (`libmpv`), live chat, animated emotes/GIFs, and Immersion Kit lookup simultaneously, measuring CPU, RAM, p50/p95/p99 latencies, frame pacing, jank, energy consumption, and cache growth — always distinguishing CI measurements from physical Android device measurements.

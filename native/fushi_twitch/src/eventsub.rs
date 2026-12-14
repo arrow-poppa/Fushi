@@ -24,7 +24,7 @@ use crate::error::{TwError, TwResult, code};
 use crate::helix::Helix;
 use crate::net::parse_url;
 use crate::util::{
-    backoff_ms, get_str, get_u64, jitter_unit, lock, mono_ms, now_ms, valid_id, valid_login,
+    backoff_ms, get_str, get_u64, jitter_unit, lock, mono_ms, now_ms, required_channel, valid_id,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -712,14 +712,7 @@ impl ChatController {
     /// Leaves the current channel (if any) and starts a session for `channel`. The old socket
     /// is closed before the new one opens.
     pub async fn join(&self, req: &Value) -> TwResult<Value> {
-        let channel = get_str(req, "channel")
-            .ok_or_else(|| TwError::with_message(code::INVALID_REQUEST, "channel is required"))?;
-        if !valid_login(&channel) {
-            return Err(TwError::with_message(
-                code::INVALID_CHANNEL,
-                "channel must be 1-64 letters, digits or underscores",
-            ));
-        }
+        let channel = required_channel(req, "channel")?;
         let login = channel.to_ascii_lowercase();
         let auth: &Arc<AuthManager> = self.helix.auth();
         let user_id = match (auth.is_authenticated(), auth.user_id()) {

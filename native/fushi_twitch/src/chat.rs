@@ -11,7 +11,7 @@
 //! is always passed in (`now_ms`), which keeps batching and load tests deterministic.
 
 use crate::error::sanitize;
-use crate::util::{get_str, lock, mono_ms, valid_id};
+use crate::util::{lock, mono_ms, valid_id};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -678,21 +678,28 @@ impl HubState {
         }
     }
 
+    /// Frees one retained slot and counts it: the oldest non-session entry goes first, so
+    /// session transitions outlive deletions, clears and notices. Only when every entry is a
+    /// session event is the oldest of those dropped.
+    fn shed_retained(&mut self) {
+        let victim = self
+            .retained
+            .iter()
+            .position(|q| !matches!(q.item, Retained::Session(_)));
+        match victim {
+            Some(index) => {
+                self.retained.remove(index);
+            }
+            None => {
+                self.retained.pop_front();
+            }
+        }
+        self.metrics.dropped_retained += 1;
+    }
+
     fn push_retained(&mut self, entry: Queued<Retained>) {
         if self.retained.len() >= self.retained_capacity {
-            let victim = self
-                .retained
-                .iter()
-                .position(|q| !matches!(q.item, Retained::Session(_)));
-            match victim {
-                Some(index) => {
-                    self.retained.remove(index);
-                }
-                None => {
-                    self.retained.pop_front();
-                }
-            }
-            self.metrics.dropped_retained += 1;
+            self.shed_retained();
         }
         self.retained.push_back(entry);
         self.touch_depth();
@@ -784,7 +791,7 @@ impl EventHub {
     }
 
     /// Applies new limits in place; queued items beyond a reduced capacity are shed (oldest
-    /// first) and counted.
+    /// first, retained session events last) and counted.
     pub fn reconfigure(
         &self,
         queue_capacity: usize,
@@ -801,8 +808,7 @@ impl EventHub {
             st.metrics.dropped_messages += 1;
         }
         while st.retained.len() > st.retained_capacity {
-            st.retained.pop_front();
-            st.metrics.dropped_retained += 1;
+            st.shed_retained();
         }
     }
 
@@ -1326,11 +1332,6 @@ pub fn run_virtual(
     }
 }
 
-/// Extracts the optional `login`/`channel` string used by chat commands.
-pub fn requested_channel(req: &Value) -> Option<String> {
-    get_str(req, "channel").or_else(|| get_str(req, "login"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1348,6 +1349,15 @@ mod tests {
             user_id: None,
             login: None,
         }
+    }
+
+    fn session_states(output: &PollOutput) -> Vec<String> {
+        output
+            .events
+            .iter()
+            .filter(|e| e["type"] == "session")
+            .map(|e| e["state"].as_str().unwrap_or("?").to_string())
+            .collect()
     }
 
     fn item_ids(output: &PollOutput) -> Vec<String> {
@@ -1552,6 +1562,53 @@ mod tests {
         assert!(
             matches!(&m.fragments[12], ChatFragment::Unknown { raw_type, .. } if raw_type.is_empty())
         );
+    }
+
+    #[test]
+    fn gif_fragments_parse_the_nested_form_and_fall_back_when_malformed() {
+        let nested =
+            json!({"type": "gif", "gif": {"id": "g1", "asset": "https://media.example/wave.webp"}});
+        assert_eq!(
+            convert_fragment(&nested, ""),
+            vec![ChatFragment::Gif {
+                id: "g1".into(),
+                asset: "https://media.example/wave.webp".into(),
+                width: None,
+                height: None,
+                preview_url: None,
+            }]
+        );
+        let sized = json!({"type": "gif", "text": "wave", "gif": {"id": "g2", "asset": "https://media.example/w.webp", "width": 120, "height": 0, "preview_url": "https://media.example/w.png"}});
+        assert_eq!(
+            convert_fragment(&sized, "wave"),
+            vec![ChatFragment::Gif {
+                id: "g2".into(),
+                asset: "https://media.example/w.webp".into(),
+                width: Some(120),
+                height: None,
+                preview_url: Some("https://media.example/w.png".into()),
+            }],
+            "a zero height is dropped, the preview is kept"
+        );
+        for raw in [
+            json!({"type": "gif"}),
+            json!({"type": "gif", "gif": "not an object"}),
+            json!({"type": "gif", "gif": {"id": "g1"}}),
+            json!({"type": "gif", "gif": {"asset": "https://media.example/a.webp"}}),
+            json!({"type": "gif", "gif": {"id": "g1", "asset": 7}}),
+            json!({"type": "gif", "gif": {"id": "g1", "asset": "javascript:alert(1)"}}),
+            json!({"type": "gif", "gif": {"id": "g1", "asset": "http://media.example/a.webp"}}),
+            json!({"type": "gif", "gif": {"id": "g1", "asset": "https://user:pw@media.example/a.webp"}}),
+        ] {
+            assert_eq!(
+                convert_fragment(&raw, "fallback"),
+                vec![ChatFragment::Unknown {
+                    raw_type: "gif".into(),
+                    fallback_text: "fallback".into(),
+                }],
+                "{raw}"
+            );
+        }
     }
 
     #[test]
@@ -1811,11 +1868,44 @@ mod tests {
         hub.push_chat_item(g, "d4", deletion("d"), 0);
         let out = hub.poll(0, 8);
         assert_eq!(out.metrics.dropped_retained, 2);
+        // The overflow victims are the two oldest *non-session* entries (a, b); the session
+        // event, although the oldest entry of all, is preserved.
+        assert_eq!(session_states(&out), ["connected"]);
         assert_eq!(
             out.events[0]["state"], "connected",
             "session events are shed last"
         );
         assert_eq!(item_ids(&out), ["c", "d"]);
+    }
+
+    #[test]
+    fn retained_overflow_keeps_every_session_event_while_other_entries_exist() {
+        let hub = EventHub::new(8, 4, 33);
+        let g = hub.begin_session("abc");
+        hub.push_session(g, "connecting", None, 0);
+        hub.push_session(g, "connected", None, 0);
+        for n in 1..=10 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        let out = hub.poll(0, 8);
+        // Four slots: both session events stay, so only two deletions fit; the other eight
+        // were each dropped as the oldest non-session entry and counted.
+        assert_eq!(out.metrics.dropped_retained, 8);
+        assert_eq!(session_states(&out), ["connecting", "connected"]);
+        assert_eq!(item_ids(&out), ["x9", "x10"]);
+        assert!(out.metrics.max_queue_depth <= 4);
+    }
+
+    #[test]
+    fn retained_overflow_with_only_session_entries_drops_the_oldest_session() {
+        let hub = EventHub::new(8, 2, 33);
+        let g = hub.begin_session("abc");
+        hub.push_session(g, "connecting", None, 0);
+        hub.push_session(g, "reconnecting", None, 0);
+        hub.push_session(g, "connected", None, 0);
+        let out = hub.poll(0, 8);
+        assert_eq!(out.metrics.dropped_retained, 1);
+        assert_eq!(session_states(&out), ["reconnecting", "connected"]);
     }
 
     #[test]
@@ -2071,6 +2161,21 @@ mod tests {
     }
 
     #[test]
+    fn reconfigure_shrinking_retained_sheds_non_session_entries_first() {
+        let hub = EventHub::new(10, 10, 33);
+        let g = hub.begin_session("abc");
+        hub.push_session(g, "connected", None, 0);
+        for n in 1..=4 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        hub.reconfigure(10, 2, 33);
+        let out = hub.poll(0, 8);
+        assert_eq!(out.metrics.dropped_retained, 3);
+        assert_eq!(session_states(&out), ["connected"]);
+        assert_eq!(item_ids(&out), ["x4"]);
+    }
+
+    #[test]
     fn batch_window_is_clamped_to_the_documented_range() {
         for (asked, expected) in [(1u64, 16u64), (33, 33), (500, 50)] {
             let hub = EventHub::new(8, 8, asked);
@@ -2171,18 +2276,5 @@ mod tests {
         ] {
             assert!(value.get(key).is_some(), "{key}");
         }
-    }
-
-    #[test]
-    fn requested_channel_accepts_either_key() {
-        assert_eq!(
-            requested_channel(&json!({"channel": "a"})).as_deref(),
-            Some("a")
-        );
-        assert_eq!(
-            requested_channel(&json!({"login": "b"})).as_deref(),
-            Some("b")
-        );
-        assert_eq!(requested_channel(&json!({})), None);
     }
 }

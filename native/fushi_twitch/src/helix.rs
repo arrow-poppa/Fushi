@@ -14,8 +14,8 @@ use crate::net::{
     read_limited, status_error,
 };
 use crate::util::{
-    backoff_ms, get_bool, get_str, get_str_list, get_u64, jitter_unit, lock, now_ms, valid_id,
-    valid_login,
+    backoff_ms, get_bool, get_str, get_str_list, get_u64, jitter_unit, lock, now_ms,
+    optional_channel, valid_id, valid_login,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -321,8 +321,8 @@ impl Helix {
 
     async fn channel_profile(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
         let mut query = Query::new();
-        match (get_str(req, "login"), get_str(req, "id")) {
-            (Some(login), _) if valid_login(&login) => {
+        match (optional_channel(req, "login")?, get_str(req, "id")) {
+            (Some(login), _) => {
                 query.add("login", login);
             }
             (None, Some(id)) if valid_id(&id) => {
@@ -960,6 +960,16 @@ mod tests {
         assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
         let result = helix
             .dispatch(&ctx, "channel_profile", &json!({"login": "a/b"}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_CHANNEL);
+        let result = helix
+            .dispatch(&ctx, "channel_profile", &json!({"login": ""}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_CHANNEL);
+        let result = helix
+            .dispatch(&ctx, "channel_profile", &json!({}))
             .await
             .unwrap();
         assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);

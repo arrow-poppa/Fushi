@@ -1,5 +1,6 @@
 //! Small shared helpers: clocks, randomness, backoff, argument extraction.
 
+use crate::error::{TwError, TwResult, code};
 use rand::Rng;
 use serde_json::Value;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -90,6 +91,34 @@ pub fn valid_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
 }
 
+/// Reads an optional channel login from `req[key]`.
+///
+/// A key that is absent or not a JSON string is `None` (the caller decides whether that is an
+/// error). A string is trimmed and validated *as given*: an empty or malformed value is
+/// `invalid_channel`, never silently treated as missing (which `get_str` would do for `""`).
+pub fn optional_channel(req: &Value, key: &str) -> TwResult<Option<String>> {
+    match req.get(key).and_then(Value::as_str) {
+        None => Ok(None),
+        Some(raw) => {
+            let channel = raw.trim();
+            if valid_login(channel) {
+                Ok(Some(channel.to_string()))
+            } else {
+                Err(TwError::with_message(
+                    code::INVALID_CHANNEL,
+                    "channel must be 1-64 letters, digits or underscores",
+                ))
+            }
+        }
+    }
+}
+
+/// Like [`optional_channel`], but a missing or non-string value is `invalid_request`.
+pub fn required_channel(req: &Value, key: &str) -> TwResult<String> {
+    optional_channel(req, key)?
+        .ok_or_else(|| TwError::with_message(code::INVALID_REQUEST, &format!("{key} is required")))
+}
+
 pub fn get_str(req: &Value, key: &str) -> Option<String> {
     req.get(key)
         .and_then(Value::as_str)
@@ -136,6 +165,54 @@ mod tests {
         }
         assert_eq!(backoff_ms(30, 100, 5_000, 1.0), 5_000);
         assert_eq!(backoff_ms(0, 100, 5_000, 7.0), 100);
+    }
+
+    #[test]
+    fn channel_arguments_are_validated_when_present_and_required_when_asked() {
+        let ok = json!({"channel": "  Some_User9 "});
+        assert_eq!(
+            optional_channel(&ok, "channel").unwrap().as_deref(),
+            Some("Some_User9")
+        );
+        assert_eq!(required_channel(&ok, "channel").unwrap(), "Some_User9");
+        // Present but empty, blank or malformed: invalid_channel, never "missing".
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            "   ",
+            "a/b",
+            "a b",
+            "../x",
+            "x?y=1",
+            "caf\u{e9}",
+            long.as_str(),
+        ] {
+            let req = json!({"channel": bad});
+            assert_eq!(
+                optional_channel(&req, "channel").unwrap_err().code,
+                code::INVALID_CHANNEL,
+                "{bad:?}"
+            );
+            assert_eq!(
+                required_channel(&req, "channel").unwrap_err().code,
+                code::INVALID_CHANNEL,
+                "{bad:?}"
+            );
+        }
+        // Missing or not a string: optional is None, required is invalid_request.
+        for req in [
+            json!({}),
+            json!({"channel": null}),
+            json!({"channel": 7}),
+            json!({"channel": ["a"]}),
+        ] {
+            assert_eq!(optional_channel(&req, "channel").unwrap(), None, "{req}");
+            assert_eq!(
+                required_channel(&req, "channel").unwrap_err().code,
+                code::INVALID_REQUEST,
+                "{req}"
+            );
+        }
     }
 
     #[test]

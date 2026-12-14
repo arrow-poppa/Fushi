@@ -302,6 +302,22 @@ void main() {
           (await _fails(client.joinChat('bad/channel'))).code,
           'invalid_channel',
         );
+        // An empty or blank channel is a malformed channel, not a missing one.
+        for (final channel in ['', '   ']) {
+          expect(
+            (await _fails(client.joinChat(channel))).code,
+            'invalid_channel',
+            reason: '"$channel"',
+          );
+        }
+        expect(
+          (await _fails(client.channelProfile(login: ''))).code,
+          'invalid_channel',
+        );
+        expect(
+          (await _fails(client.channelProfile(login: 'bad/login'))).code,
+          'invalid_channel',
+        );
         expect(
           (await _fails(client.joinChat('somechannel'))).code,
           'unauthorized',
@@ -862,6 +878,8 @@ void main() {
         endpoints: [ResolverEndpointProfile(id: 'a', url: twitch.base)],
       );
       for (final channel in [
+        '',
+        '   ',
         'bad/channel',
         'bad channel',
         'bad?channel',
@@ -1593,6 +1611,63 @@ void main() {
       expect(metrics.droppedMessages, 0);
       expect(metrics.maxQueueDepth, greaterThan(0));
     });
+
+    test(
+      'dispose during chat polling and an in-flight read tears down cleanly',
+      () async {
+        final rig = await _Rig.start();
+        await rig.client.joinChat('somechannel');
+        await _until(
+          () => rig.sessions.any((e) => e.state == 'connected'),
+          reason: 'connected',
+        );
+        final closedStreams = Completer<void>();
+        rig.client.chatBatches.listen(
+          (_) {},
+          onDone: () {
+            if (!closedStreams.isCompleted) closedStreams.complete();
+          },
+        );
+        // Keep the poll lane busy and hold one read open on the server.
+        expect(await rig.client.injectSyntheticChat(2000), 2000);
+        final gate = Completer<void>();
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+        });
+        rig.twitch.usersGate = gate;
+        final usersBefore = rig.mock.count('GET /helix/users');
+        final pending = _fails(rig.client.currentUser());
+        await _until(
+          () => rig.mock.count('GET /helix/users') == usersBefore + 1,
+          reason: 'read in flight',
+        );
+
+        final watch = Stopwatch()..start();
+        await rig.client.dispose().timeout(const Duration(seconds: 20));
+        expect(watch.elapsed, lessThan(const Duration(seconds: 15)));
+
+        // The in-flight read ended with an error instead of hanging.
+        final error = await pending.timeout(const Duration(seconds: 5));
+        expect(error.code, anyOf('cancelled', 'closed'));
+        // Public streams are closed and the core dropped the chat socket.
+        await closedStreams.future.timeout(const Duration(seconds: 5));
+        await _until(
+          () => rig.mock.sockets.single.closed,
+          reason: 'chat socket closed by the core',
+        );
+        expect((await _fails(rig.client.currentUser())).code, 'closed');
+        expect(
+          (await _fails(rig.client.joinChat('somechannel'))).code,
+          'closed',
+        );
+        expect(rig.client.chatSession, isNull);
+        // Disposing again is a no-op, and nothing fires after teardown.
+        await rig.client.dispose();
+        final batches = rig.batches.length;
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        expect(rig.batches.length, batches);
+      },
+    );
 
     test('leaving chat closes the socket and reports the end', () async {
       final rig = await _Rig.start();

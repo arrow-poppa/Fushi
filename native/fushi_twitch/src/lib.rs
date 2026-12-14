@@ -187,6 +187,9 @@ impl Core {
             "oauth_validate" => self.auth.validate(ctx).await,
             "oauth_refresh" => self.auth.refresh_if_stale(ctx, None).await,
             "logout" => Ok(self.auth.logout(ctx).await),
+            // Test hook: proves the C ABI contains a panic raised while a command runs.
+            #[cfg(test)]
+            "__test_panic" => panic!("simulated command failure"),
             // ---- playlists
             "hls_parse" => {
                 let text = get_str(req, "text").ok_or_else(|| {
@@ -485,6 +488,11 @@ mod tests {
     const MASTER: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS=\"avc1.64002A,mp4a.40.2\",VIDEO=\"chunked\",FRAME-RATE=60.000\nhttps://cdn.example/1080.m3u8\n";
 
     struct Handle(*mut Worker);
+
+    // The ABI allows `ftw_poll_events` and `ftw_cancel` from other threads than `ftw_call`
+    // against the same worker; only `ftw_close` needs every other call to have returned.
+    unsafe impl Send for Handle {}
+    unsafe impl Sync for Handle {}
 
     impl Handle {
         fn open() -> Self {
@@ -810,6 +818,157 @@ mod tests {
             worker.call(json!({"op": "chat_leave"}))["data"]["left"],
             false
         );
+    }
+
+    #[test]
+    fn a_panic_inside_a_command_is_contained_and_the_worker_stays_usable() {
+        let worker = Handle::open();
+        let reply =
+            worker.call(json!({"op": "__test_panic", "secret": "tok_abcdefghijklmnopqrstuvwxyz"}));
+        assert_eq!(reply["error"], "internal");
+        let text = reply.to_string();
+        assert!(
+            !text.contains("simulated") && !text.contains("tok_abcdef"),
+            "the panic payload and the request never leak: {text}"
+        );
+        // The same worker keeps serving commands, polls and further panics.
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(
+            worker.call(json!({"op": "filter_stats"}))["data"]["enabled"],
+            false
+        );
+        assert!(worker.poll(8)["events"].is_array());
+        assert_eq!(
+            worker.call(json!({"op": "__test_panic"}))["error"],
+            "internal"
+        );
+        assert_eq!(
+            worker.call(json!({"op": "chat_metrics"}))["data"]["queueDepth"],
+            0
+        );
+    }
+
+    #[test]
+    fn concurrent_poll_cancel_and_call_shut_down_cleanly() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        // A server that accepts connections and never answers keeps `hls_fetch` in flight
+        // until the generation moves on.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/slow.m3u8",
+            listener.local_addr().unwrap().port()
+        );
+        let worker = Handle::open();
+        let id = worker.call(json!({"op": "init"}))["data"]["id"]
+            .as_u64()
+            .unwrap();
+        let configured = worker
+            .call(json!({"op": "configure", "clientId": "abc123", "allowLocalOverrides": true}));
+        assert!(configured["data"].is_object(), "{configured}");
+
+        // Sets the flag on drop, so even a panicking command lane releases the canceller.
+        struct SetOnDrop<'a>(&'a AtomicBool);
+        impl Drop for SetOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let stop = AtomicBool::new(false);
+        let lane_done = AtomicBool::new(false);
+        let generation = AtomicU64::new(0);
+        let polls = AtomicU64::new(0);
+        let calls = AtomicU64::new(0);
+        let cancelled = AtomicU64::new(0);
+        let (worker_ref, url_ref) = (&worker, url.as_str());
+        let (stop_ref, lane_done_ref, generation_ref) = (&stop, &lane_done, &generation);
+        let (polls_ref, calls_ref, cancelled_ref) = (&polls, &calls, &cancelled);
+        let listener_ref = &listener;
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut held = Vec::new();
+                while !stop_ref.load(Ordering::SeqCst) {
+                    match listener_ref.accept() {
+                        Ok((stream, _)) => held.push(stream),
+                        Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+                drop(held);
+            });
+            // Pollers: they only touch the hub, like the Dart poll timer.
+            for _ in 0..2 {
+                scope.spawn(move || {
+                    while !stop_ref.load(Ordering::SeqCst) {
+                        let output = worker_ref.poll(16);
+                        assert!(output["events"].is_array(), "{output}");
+                        polls_ref.fetch_add(1, Ordering::SeqCst);
+                        std::thread::yield_now();
+                    }
+                });
+            }
+            // Canceller: advances the generation from its own thread. It outlives `stop` and only
+            // ends with the command lane, so a read started after the last bump is still cancelled
+            // instead of waiting out the 20 s request timeout.
+            scope.spawn(move || {
+                while !lane_done_ref.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(4));
+                    let next = generation_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                    ftw_cancel(id, next);
+                }
+            });
+            // The command lane: a stuck read, then cheap commands that must not be cancelled.
+            scope.spawn(move || {
+                let _done = SetOnDrop(lane_done_ref);
+                let mut active = false;
+                while !stop_ref.load(Ordering::SeqCst) {
+                    let current = generation_ref.load(Ordering::SeqCst);
+                    let reply = worker_ref
+                        .call(json!({"op": "hls_fetch", "url": url_ref, "generation": current}));
+                    match reply["error"].as_str() {
+                        Some("cancelled") => {
+                            cancelled_ref.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Some("timeout" | "network") => {}
+                        other => panic!("unexpected hls_fetch outcome {other:?}: {reply}"),
+                    }
+                    active = !active;
+                    for request in [
+                        json!({"op": "filter_stats"}),
+                        json!({"op": "chat_metrics"}),
+                        json!({"op": "provider_active", "active": active}),
+                        json!({"op": "auth_status"}),
+                    ] {
+                        let reply = worker_ref.call(request.clone());
+                        assert!(reply["data"].is_object(), "{request}: {reply}");
+                    }
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(600));
+            stop_ref.store(true, Ordering::SeqCst);
+        });
+
+        assert!(polls.load(Ordering::SeqCst) > 0, "pollers ran");
+        assert!(calls.load(Ordering::SeqCst) > 0, "the command lane ran");
+        assert!(
+            cancelled.load(Ordering::SeqCst) > 0,
+            "at least one read was cancelled (stale on arrival or abandoned in flight)"
+        );
+
+        // Every other thread has been joined: closing now is allowed and must not hang.
+        let closing = Instant::now();
+        drop(worker);
+        assert!(closing.elapsed() < Duration::from_secs(10));
+        assert!(
+            !CANCEL.lock().unwrap().contains_key(&id),
+            "close removes the cancel channel"
+        );
+        // A late cancel for a closed worker is a harmless no-op.
+        ftw_cancel(id, 10_000);
     }
 
     #[test]

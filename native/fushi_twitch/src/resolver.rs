@@ -21,7 +21,8 @@ use crate::filter::RequestFilter;
 use crate::hls::{HlsPlaylistInfo, HlsVariant, parse_playlist};
 use crate::net::{FetchRequest, Fetcher, is_retryable, parse_url};
 use crate::util::{
-    backoff_ms, get_bool, get_str, get_u64, jitter_unit, lock, random_hex, valid_id, valid_login,
+    backoff_ms, get_bool, get_str, get_u64, jitter_unit, lock, optional_channel, random_hex,
+    valid_id, valid_login,
 };
 use futures_util::future::BoxFuture;
 use serde::Serialize;
@@ -162,13 +163,10 @@ pub struct ResolveRequest {
 
 impl ResolveRequest {
     pub fn from_json(req: &Value) -> TwResult<Self> {
-        let target = if let Some(channel) = get_str(req, "channel") {
-            if !valid_login(&channel) {
-                return Err(TwError::with_message(
-                    code::INVALID_CHANNEL,
-                    "channel must be 1-64 letters, digits or underscores",
-                ));
-            }
+        // A `channel` that is present as a string is always validated (an empty string is
+        // `invalid_channel`, not "missing"); absent or non-string falls through to the
+        // other targets and finally to `invalid_request`.
+        let target = if let Some(channel) = optional_channel(req, "channel")? {
             ResolveTarget::Live(channel)
         } else if let Some(id) = get_str(req, "videoId") {
             if !valid_id(&id) {
@@ -2523,11 +2521,41 @@ mod tests {
         assert_eq!(ok.target, ResolveTarget::Live("abc_1".into()));
         assert_eq!(ok.preferred_quality.as_deref(), Some("720p"));
         assert!(ok.audio_only);
+        for bad in [
+            json!("a/b"),
+            json!(""),
+            json!("   "),
+            json!("a b"),
+            json!("x".repeat(65)),
+        ] {
+            assert_eq!(
+                ResolveRequest::from_json(&json!({"channel": bad.clone()}))
+                    .unwrap_err()
+                    .code,
+                code::INVALID_CHANNEL,
+                "{bad}"
+            );
+        }
+        // An explicit empty channel is invalid even when another target is present.
         assert_eq!(
-            ResolveRequest::from_json(&json!({"channel": "a/b"}))
+            ResolveRequest::from_json(&json!({"channel": "", "videoId": "123"}))
                 .unwrap_err()
                 .code,
             code::INVALID_CHANNEL
+        );
+        // Missing, null or non-string channel with no other target is a malformed request.
+        for req in [json!({}), json!({"channel": null}), json!({"channel": 7})] {
+            assert_eq!(
+                ResolveRequest::from_json(&req).unwrap_err().code,
+                code::INVALID_REQUEST,
+                "{req}"
+            );
+        }
+        assert_eq!(
+            ResolveRequest::from_json(&json!({"channel": "  padded_1  "}))
+                .unwrap()
+                .target,
+            ResolveTarget::Live("padded_1".into())
         );
         assert_eq!(
             ResolveRequest::from_json(&json!({"videoId": "123"}))

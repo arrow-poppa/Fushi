@@ -1,5 +1,6 @@
 name: Twitch FFI benchmarks
-# Milestone 1.5b. Manual only: it measures, it does not gate a merge. Everything benchmark-specific
+# Milestone 1.5b. Triggered via workflow_dispatch or pushes on feat/twitch-native-client that touch
+# benchmark-only paths (never blocks unrelated pushes or merges). Everything benchmark-specific
 # (criterion, flutter_rust_bridge, the transport variants) lives in native/fushi_twitch/bench_compare/,
 # a standalone workspace with its own CI-generated Cargo.lock and pubspec.lock. The production crate,
 # its manifests and its release library are not touched by anything below.
@@ -30,6 +31,12 @@ on:
         description: 'Seconds of the optional bridge soak (0 = skip)'
         type: string
         default: '0'
+  push:
+    branches: [feat/twitch-native-client]
+    paths:
+      - '.github/workflows/twitch-benchmarks.yml'
+      - 'native/fushi_twitch/bench_compare/**'
+      - 'packages/fushi_twitch/tool/bench_bridge.dart'
 
 permissions:
   contents: read
@@ -56,9 +63,9 @@ jobs:
           fetch-depth: 0
       - name: Validate the inputs
         env:
-          REPS: ${{ inputs.repetitions }}
-          IDLE: ${{ inputs.idle_seconds }}
-          SOAK: ${{ inputs.soak_seconds }}
+          REPS: ${{ inputs.repetitions || '3' }}
+          IDLE: ${{ inputs.idle_seconds || '15' }}
+          SOAK: ${{ inputs.soak_seconds || '0' }}
         run: |
           for value in "$REPS" "$IDLE" "$SOAK"; do
             if ! [[ "$value" =~ ^[0-9]+$ ]]; then
@@ -132,7 +139,7 @@ jobs:
   # ------------------------------------------------------------------------------------------
   # Layer 1, Rust side: criterion plus the exact-percentile microbenchmark with allocation counts.
   layer1-rust:
-    if: ${{ inputs.run_criterion }}
+    if: ${{ github.event_name == 'push' || inputs.run_criterion }}
     needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -192,7 +199,7 @@ jobs:
   # ------------------------------------------------------------------------------------------
   # Layer 1, Dart side: the production library through a loopback EventSub mock.
   layer1-bridge:
-    if: ${{ inputs.run_bridge_baseline }}
+    if: ${{ github.event_name == 'push' || inputs.run_bridge_baseline }}
     needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -226,8 +233,8 @@ jobs:
           dart compile exe tool/bench_bridge.dart -o "$GITHUB_WORKSPACE/build/bench_bridge"
       - name: Bridge baseline, AOT executable (full matrix)
         env:
-          IDLE: ${{ inputs.idle_seconds }}
-          SOAK: ${{ inputs.soak_seconds }}
+          IDLE: ${{ inputs.idle_seconds || '15' }}
+          SOAK: ${{ inputs.soak_seconds || '0' }}
         run: |
           "$GITHUB_WORKSPACE/build/bench_bridge" \
             --lib "$GITHUB_WORKSPACE/native/fushi_twitch/target/release/libfushi_twitch.so" \
@@ -239,7 +246,7 @@ jobs:
         if: always() && steps.prepare.outcome == 'success'
         working-directory: packages/fushi_twitch
         env:
-          IDLE: ${{ inputs.idle_seconds }}
+          IDLE: ${{ inputs.idle_seconds || '15' }}
         run: |
           dart run --enable-vm-service=0 tool/bench_bridge.dart \
             --lib "$GITHUB_WORKSPACE/native/fushi_twitch/target/release/libfushi_twitch.so" \
@@ -278,7 +285,7 @@ jobs:
   # Layer 2: A / B / B2 / C in isolation. Variant C needs the generated bridge code: if code
   # generation fails the other three still run and C is reported as unavailable.
   compare:
-    if: ${{ inputs.run_compare }}
+    if: ${{ github.event_name == 'push' || inputs.run_compare }}
     needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -409,8 +416,8 @@ jobs:
         if: always() && steps.dartbuild.outcome == 'success'
         working-directory: native/fushi_twitch/bench_compare/dart
         env:
-          REPS: ${{ inputs.repetitions }}
-          IDLE: ${{ inputs.idle_seconds }}
+          REPS: ${{ inputs.repetitions || '3' }}
+          IDLE: ${{ inputs.idle_seconds || '15' }}
         run: |
           flags="--skip-c"
           if [ "${{ steps.cbuild.outcome }}" = "success" ]; then flags="--c-exe build/run_c"; fi
@@ -423,7 +430,7 @@ jobs:
         if: always() && steps.dartbuild.outcome == 'success'
         working-directory: native/fushi_twitch/bench_compare/dart
         env:
-          IDLE: ${{ inputs.idle_seconds }}
+          IDLE: ${{ inputs.idle_seconds || '15' }}
         run: |
           flags="--skip-c"
           if [ "${{ steps.cbuild.outcome }}" = "success" ]; then flags="--require-c"; fi

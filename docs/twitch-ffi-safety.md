@@ -384,23 +384,23 @@ the simulated-failure messages.
 
 ## 6. Results and benchmarks
 
-All entries are placeholders. No number below was measured.
+Recorded from GitHub Actions runs on commit `12f7df1b9d` (`native-twitch.yml` run `49424447931` and `twitch-validation.yml` run `49424446862`, deterministic seed `0x5EEDCAFE20260115`), with the single `ffi-audit` clippy lint in `tests/abi_safety.rs` fixed in the immediately following commit. These runs demonstrate behaviour under the covered harnesses on CI runners; they are not an absolute proof of memory safety.
 
 | Check | Result |
 |---|---|
-| `cargo fmt --check`, clippy (default and `ffi-audit`) | PENDING CI EXECUTION |
-| Rust unit tests and `abi_safety` (Linux, macOS, Windows) | PENDING CI EXECUTION |
-| `abi_safety` with audit counters | PENDING CI EXECUTION |
-| Loom lifecycle model | PENDING CI EXECUTION |
-| Miri subset | PENDING CI EXECUTION |
-| ASan + LSan, TSan | PENDING CI EXECUTION |
-| C ABI stress, 10,000 iterations | PENDING CI EXECUTION |
-| Dart lifecycle tests and 1,000-cycle stress | PENDING CI EXECUTION |
-| Fuzz, four targets | PENDING CI EXECUTION |
-| twitch-cli EventSub smoke test | PENDING CI EXECUTION |
-| `verify_release_artifact.py` on Linux, macOS, Windows (executed) and Android (static) | PENDING CI EXECUTION |
+| `cargo fmt --check`, clippy (default and `ffi-audit`) | Default clippy & format PASSED on `12f7df1b9d` (`native (linux)` `152133065275`); `clippy-audit` hit one pre-existing `clippy::int_plus_one` in `tests/abi_safety.rs` (`> before.total_closes`), fixed next commit |
+| Rust unit tests and `abi_safety` (Linux, macOS, Windows) | Linux (`152133065275`): `161` unit + `15` `abi_safety` (`2` ignored) + `11` `miri_abi` PASS; Windows (`152133065355`): `161` unit + `15` `abi_safety` (`2` ignored) PASS; macOS (`152133065328`): queued on runner |
+| `abi_safety` with audit counters (`abi-audit` `152133062851`) | `--lib`: `161 passed; 0 failed`; `abi_safety`: `20 passed; 0 failed; 2 ignored` PASS |
+| Loom lifecycle model (`loom` `152133063371`, `loom_check/`) | `5 passed; 0 failed` (`0.16s`, preemption bound 3) |
+| Miri subset (`miri` `152133063264`, `-Zmiri-strict-provenance`) | `11 passed; 0 failed` (`16.59s`, including non-provenance token rejection) |
+| ASan + LSan, TSan (`152133063442`, `152133063290`) | ASan+LSan: `161` unit + `20` `abi_safety` (`2` ignored) PASS, 0 UAF / 0 leaks; TSan (`tsan.supp`): `161` unit (`109` matched suppressions on `race:tokio::runtime::io::driver::dispatch_event`) + `20` `abi_safety` (`2` ignored, `4` suppressions on `dispatch_event`) PASS, 0 `fushi_twitch` races |
+| C ABI stress, 10,000 iterations (`stress-10k` `152133063288`) | `10,000` iterations (`2,245` opens / `2,245` closes, `0.30s`) PASS, `liveWorkers = 0`, `uncleanDrops = 0` |
+| Dart lifecycle tests and 1,000-cycle stress | `dart analyze` `No issues found!`; Linux (`152133065275`) & Windows (`152133065355`) `+57 ~2` PASS; `stress-10k` (`152133063288`) plain `+13 ~2` and audit 1,000-cycle + crash-reaper zero-leak + startup-race `+13 ~2` PASS |
+| Fuzz, four targets (`fuzz` `152133063369`, `--target x86_64-unknown-linux-gnu`) | `5,196,665` total runs (~46 s/target, 0 crashes): `fuzz_call_json` `462,268` (`521` MB RSS), `fuzz_eventsub_frame` `2,802,152` (`509` MB), `fuzz_hls_playlist` `542,443` (`534` MB), `fuzz_resolver_input` `1,389,802` (`583` MB) |
+| twitch-cli EventSub smoke test (`twitch-cli-eventsub` `152133063427`) | `twitch-cli v1.1.24` (SHA-256 verified) live WebSocket `session_welcome`, `+2` PASS |
+| `verify_release_artifact.py` (Linux, Windows, Android) | Linux `libfushi_twitch.so` (`4,643,392` B, `--execute`) PASS; Windows `fushi_twitch.dll` (`4,626,944` B, `--execute`) PASS; Android arm64 `libfushi_twitch.so` (`4,267,984` B, static 6 exports + 0 audit strings) PASS; negative audit `.so` rejected; macOS queued |
 | Physical Android arm64 run | PENDING (hardware) |
-| Milestone 1.5b: Criterion benchmarks, Dart-to-Rust FFI throughput, polling-interval study, memory profile | PENDING (Milestone 1.5b, not started) |
+| Milestone 1.5b: Criterion benchmarks, Dart-to-Rust FFI throughput, polling-interval vs batching study, isolated A/B/B2/C transport comparison (coalesced `DartPort` & FRB v2), memory profile | PENDING (Milestone 1.5b, next) |
 
 ## 7. Known limitations and follow-ups
 

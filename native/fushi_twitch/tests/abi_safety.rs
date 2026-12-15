@@ -675,7 +675,7 @@ mod audit_build {
             let after = snapshot().expect("audit build");
             assert_eq!(after.live_workers, before.live_workers);
             assert_eq!(after.live_cstrings, before.live_cstrings);
-            assert!(after.total_closes >= before.total_closes + 1);
+            assert!(after.total_closes > before.total_closes);
             assert_eq!(after.unclean_drops, before.unclean_drops);
         });
     }

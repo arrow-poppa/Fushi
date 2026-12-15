@@ -534,7 +534,7 @@ impl Ctx {
             "ctx": self.id,
             "now_us": now_us(),
             "pushed": self.tel.pushed.load(Relaxed),
-            "polls": self.tel.polls.load(Relaxed),
+            "polls": self.tel.polls.load(Acquire),
             "wakeups_posted": self.notifier.wakeups_posted.load(Relaxed),
             "wakeups_coalesced": self.notifier.wakeups_coalesced.load(Relaxed),
             "wakeups_post_failed": self.notifier.wakeups_post_failed.load(Relaxed),

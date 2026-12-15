@@ -102,7 +102,11 @@ Future<Map<String, Object?>> runBench(
   // ---- drain: stop the producer and let the consumer catch up
   lib.producerStop(ctx);
   final drained = await waitUntil(
-    () => (lib.stats(ctx)['queue_depth'] as num).toInt() == 0,
+    () {
+      final s = lib.stats(ctx);
+      return (s['queue_depth'] as num).toInt() == 0 &&
+          (s['in_flight'] as num).toInt() == 0;
+    },
     timeout: const Duration(seconds: 3),
     step: const Duration(milliseconds: 20),
   );

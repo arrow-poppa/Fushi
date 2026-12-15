@@ -91,12 +91,12 @@ Future<Map<String, Object?>> runPaused(WorkerEnv env) async {
   checks.expect('resyncRequired delivered on resume', resynced);
 
   lib.producerStop(ctx);
-  final drained = await waitUntil(
-    () =>
-        _i(lib.stats(ctx), 'queue_depth') == 0 &&
-        !(lib.stats(ctx)['resync_required'] as bool),
-    timeout: const Duration(seconds: 5),
-  );
+  final drained = await waitUntil(() {
+    final s = lib.stats(ctx);
+    return _i(s, 'queue_depth') == 0 &&
+        !(s['resync_required'] as bool) &&
+        _i(s, 'in_flight') == 0;
+  }, timeout: const Duration(seconds: 5));
   checks.expect('backlog drained and resync latch cleared', drained);
 
   // Recovery: a clean burst that fits the queue must arrive complete, without new drops.

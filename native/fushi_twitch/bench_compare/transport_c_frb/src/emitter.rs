@@ -159,9 +159,7 @@ where
             let output = ctx.hub.poll_typed(ctx.now_ms(), max_events as usize);
             ctx.tel
                 .record(SAMPLE_POLL, started.elapsed().as_nanos() as u64);
-            ctx.tel
-                .polls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.tel.polls.fetch_add(1, Release);
             if !output.events.is_empty() {
                 break output;
             }

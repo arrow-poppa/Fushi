@@ -11,6 +11,7 @@ import 'dart:io';
 
 import '../common/model.dart';
 import '../common/native.dart';
+import '../variants/driver.dart';
 import 'collector.dart';
 import 'support.dart';
 
@@ -85,18 +86,67 @@ Future<Map<String, Object?>> runVerify(WorkerEnv env, String outPath) async {
   );
   checks.expect('context opened', ctx != 0);
   final phases = (lib.processAlloc()['golden_phases'] as num).toInt();
-  for (var phase = 0; phase < phases; phase++) {
-    lib.goldenPhase(ctx, phase);
-  }
+  checks.expect('golden corpus has 3 phases', phases == 3, 'phases: $phases');
+  // Push phase 0 before starting the driver so all 17 phase-0 entries enter atomically.
+  lib.goldenPhase(ctx, 0);
 
   final collector = Collector(lib)
     ..capture = true
     ..recording = false;
   final driver = env.makeDriver(ctx, collector.onPoll);
   await driver.start();
-  final reached = await waitUntil(
-    () => collector.sawEnd && (collector.lastMetrics?.queueDepth ?? 1) == 0,
+
+  Future<bool> waitPhaseDrained(
+    bool Function() phaseSeen, {
+    required int pollsBefore,
+    required int nonEmptyBefore,
+  }) => waitUntil(() {
+    if (!phaseSeen()) return false;
+    if ((collector.lastMetrics?.queueDepth ?? 1) != 0) return false;
+    final stats = lib.stats(ctx);
+    if ((stats['queue_depth'] as num).toInt() != 0) return false;
+    if ((stats['resync_required'] as bool?) ?? true) return false;
+    if (env.variant == VariantId.c) {
+      final inFlight = (stats['in_flight'] as num).toInt();
+      final polls = (stats['polls'] as num).toInt();
+      final nonEmptyDelta = collector.nonEmptyPolls - nonEmptyBefore;
+      // After the last non-empty poll is acknowledged, emitter.rs runs one
+      // trailing empty poll and parks on gate.wake.notified(). Waiting for
+      // that empty poll ensures the next phase enters the hub atomically.
+      return inFlight == 0 && polls >= pollsBefore + nonEmptyDelta + 1;
+    }
+    return true;
+  });
+
+  final phase0Done = await waitPhaseDrained(
+    () => collector.healthEvents >= 1,
+    pollsBefore: 0,
+    nonEmptyBefore: 0,
   );
+  checks.expect('phase 0 (content) delivered and drained', phase0Done);
+
+  final pollsBeforeP1 = (lib.stats(ctx)['polls'] as num).toInt();
+  final nonEmptyBeforeP1 = collector.nonEmptyPolls;
+  lib.goldenPhase(ctx, 1);
+  final phase1Done = await waitPhaseDrained(
+    () => collector.resyncEvents >= 1,
+    pollsBefore: pollsBeforeP1,
+    nonEmptyBefore: nonEmptyBeforeP1,
+  );
+  checks.expect(
+    'phase 1 (retained overflow) delivered and drained',
+    phase1Done,
+  );
+
+  lib.goldenPhase(ctx, 2);
+  final reached = await waitUntil(() {
+    if (!collector.sawEnd || (collector.lastMetrics?.queueDepth ?? 1) != 0) {
+      return false;
+    }
+    final stats = lib.stats(ctx);
+    return (stats['queue_depth'] as num).toInt() == 0 &&
+        (stats['in_flight'] as num).toInt() == 0;
+  });
   checks.expect('golden flow delivered through the real driver', reached);
   // Extra quiet time: a duplicate or a late event would show up in the capture.
   await Future<void>.delayed(const Duration(milliseconds: 200));
@@ -149,6 +199,12 @@ Future<Map<String, Object?>> runVerify(WorkerEnv env, String outPath) async {
     'resync delivered',
     collector.resyncEvents >= 1,
     'resync events: ${collector.resyncEvents}',
+  );
+  final droppedRetained = collector.lastMetrics?.droppedRetained ?? -1;
+  checks.expect(
+    'phase 1 shed exactly 4 retained entries (12 into cap 8)',
+    droppedRetained == 4,
+    'droppedRetained: $droppedRetained',
   );
 
   final lastMetrics = collector.capturedMetrics.isEmpty

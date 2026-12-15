@@ -10,11 +10,15 @@ leak, spawn failures are reclaimed), runtime teardown is counted honestly, handl
 and the Dart client tracks retired bridges in a bounded list.
 
 > **Evidence status.** Everything below was implemented under a compile-in-CI-only rule: no
-> `cargo build/test/clippy`, `flutter test` or `dart analyze` was run on the authoring machine. The
-> remediation batch has CI evidence (section 6, commit `12f7df1b9d`); the final hardening batch is
-> `PENDING CI EXECUTION` (section 6.1). A statement such as "the harness asserts X" means the assertion
-> is written, not that it has passed. Passing CI is evidence, not a proof of memory safety
-> (section 5.3).
+> `cargo build/test/clippy`, `flutter test` or `dart analyze` was run on the authoring machine. All
+> Linux, Windows, Android static-ABI, audit, Miri, loom, ASan/LSan, TSan (with the single documented
+> suppression in section 5.3), 10k/50-cycle stress, fuzz, and `twitch-cli` suites are **VERIFIED
+> ON CI** for commit `d179449b3d` (`native-twitch.yml` run `49433697877` and
+> `twitch-validation.yml` run `49433706072`, seed `0x5EEDCAFE20260115`, section 6). Two targets
+> remain **PENDING**: `native (macos)` (`macos-latest` was cancelled by GitHub Actions after ~15 min
+> queued with no hosted macOS arm64 runner acquired, section 6.1) and **physical Android arm64**
+> hardware execution (deferred to Milestone 4). Passing CI is evidence, not a proof of memory
+> safety (section 5.3).
 
 Milestone 1.5b (Criterion and Dart-to-Rust throughput benchmarks) is a separate piece of work and is
 not part of this page.
@@ -491,51 +495,29 @@ the simulated-failure messages.
 
 ## 6. Results and benchmarks
 
-Recorded from GitHub Actions runs on commit `12f7df1b9d` (`native-twitch.yml` run `49424447931` and `twitch-validation.yml` run `49424446862`, deterministic seed `0x5EEDCAFE20260115`), with the single `ffi-audit` clippy lint in `tests/abi_safety.rs` fixed in the immediately following commit. These runs demonstrate behaviour under the covered harnesses on CI runners; they are not an absolute proof of memory safety.
+Recorded from GitHub Actions runs on commit `d179449b3d` (`native-twitch.yml` run `49433697877` and `twitch-validation.yml` run `49433706072`, deterministic seed `0x5EEDCAFE20260115`). These runs demonstrate behaviour under the covered harnesses on CI runners; they are not an absolute proof of memory safety (section 5.3).
 
 | Check | Result |
 |---|---|
-| `cargo fmt --check`, clippy (default and `ffi-audit`) | Default clippy & format PASSED on `12f7df1b9d` (`native (linux)` `152133065275`); `clippy-audit` hit one pre-existing `clippy::int_plus_one` in `tests/abi_safety.rs` (`> before.total_closes`), fixed next commit |
-| Rust unit tests and `abi_safety` (Linux, macOS, Windows) | Linux (`152133065275`): `161` unit + `15` `abi_safety` (`2` ignored) + `11` `miri_abi` PASS; Windows (`152133065355`): `161` unit + `15` `abi_safety` (`2` ignored) PASS; macOS (`152133065328`): queued on runner |
-| `abi_safety` with audit counters (`abi-audit` `152133062851`) | `--lib`: `161 passed; 0 failed`; `abi_safety`: `20 passed; 0 failed; 2 ignored` PASS |
-| Loom lifecycle model (`loom` `152133063371`, `loom_check/`) | `5 passed; 0 failed` (`0.16s`, preemption bound 3) |
-| Miri subset (`miri` `152133063264`, `-Zmiri-strict-provenance`) | `11 passed; 0 failed` (`16.59s`, including non-provenance token rejection) |
-| ASan + LSan, TSan (`152133063442`, `152133063290`) | ASan+LSan: `161` unit + `20` `abi_safety` (`2` ignored) PASS, 0 UAF / 0 leaks; TSan (`tsan.supp`): `161` unit (`109` matched suppressions on `race:tokio::runtime::io::driver::dispatch_event`) + `20` `abi_safety` (`2` ignored, `4` suppressions on `dispatch_event`) PASS, 0 `fushi_twitch` races |
-| C ABI stress, 10,000 iterations (`stress-10k` `152133063288`) | `10,000` iterations (`2,245` opens / `2,245` closes, `0.30s`) PASS, `liveWorkers = 0`, `uncleanDrops = 0` |
-| Dart lifecycle tests and 1,000-cycle stress | `dart analyze` `No issues found!`; Linux (`152133065275`) & Windows (`152133065355`) `+57 ~2` PASS; `stress-10k` (`152133063288`) plain `+13 ~2` and audit 1,000-cycle + crash-reaper zero-leak + startup-race `+13 ~2` PASS |
-| Fuzz, four targets (`fuzz` `152133063369`, `--target x86_64-unknown-linux-gnu`) | `5,196,665` total runs (~46 s/target, 0 crashes): `fuzz_call_json` `462,268` (`521` MB RSS), `fuzz_eventsub_frame` `2,802,152` (`509` MB), `fuzz_hls_playlist` `542,443` (`534` MB), `fuzz_resolver_input` `1,389,802` (`583` MB) |
-| twitch-cli EventSub smoke test (`twitch-cli-eventsub` `152133063427`) | `twitch-cli v1.1.24` (SHA-256 verified) live WebSocket `session_welcome`, `+2` PASS |
-| `verify_release_artifact.py` (Linux, Windows, Android) | Linux `libfushi_twitch.so` (`4,643,392` B, `--execute`) PASS; Windows `fushi_twitch.dll` (`4,626,944` B, `--execute`) PASS; Android arm64 `libfushi_twitch.so` (`4,267,984` B, static 6 exports + 0 audit strings) PASS; negative audit `.so` rejected; macOS queued |
+| `guards` (`152165053218`) | PASS (Twitch-scoped workspace & worktree-root guards clean) |
+| `cargo fmt --check`, clippy (default and `ffi-audit`) | Format clean; default clippy (`1.78s`) & `--features ffi-audit` (`1.55s`) `-D warnings` clean (`clippy-audit` `152165293391`, `native (linux)` `152165053789`) |
+| Rust unit tests and `abi_safety` (Linux, Windows, macOS) | Linux (`152165053789`): `167` unit (`2.03s`) + `15` `abi_safety` (`2` ignored, `0.66s`) + `11` `miri_abi` PASS; Windows (`152165053709`): `167` unit (`2.10s`) + `15` `abi_safety` (`2` ignored, `0.68s`) PASS; macOS (`152165053747`): PENDING (cancelled after ~15 min queued without runner acquisition, section 6.1) |
+| `abi_safety` with audit counters (`abi-audit` `152165293142`) | `--lib`: `167 passed; 0 failed` (`2.05s`); `abi_safety`: `21 passed; 0 failed; 2 ignored` (`0.94s`) PASS (including token exhaustion, fail-closed registration, shutdown classification, and 3-stage close visibility) |
+| Loom lifecycle model (`loom` `152165293401`, `loom_check/`) | `5 passed; 0 failed` (`0.13s`, preemption bound 3) |
+| Miri subset (`miri` `152165293690`, `-Zmiri-strict-provenance`) | `11 passed; 0 failed` (`16.69s`, including non-provenance token rejection) |
+| ASan + LSan, TSan (`152165293509`, `152165293388`) | ASan+LSan: `167` unit (`2.47s`) + `21` `abi_safety` (`2` ignored, `4.15s`) PASS, 0 UAF / 0 leaks; TSan (`tsan.supp`): `167` unit (`7.52s`, `220` matched suppressions on `race:tokio::runtime::io::driver::dispatch_event`) + `21` `abi_safety` (`2` ignored, `12.97s`, `6` suppressions on `dispatch_event`) PASS, 0 `fushi_twitch` races |
+| C ABI stress, 10,000 iterations (`stress-10k` `152165293375`) | `10,000` iterations (`2,245` opens / `2,245` closes, `2.71s`) PASS, `liveWorkers = 0`, `registeredHandles = 0`, `drainingWorkers = 0`, `uncleanDrops = 0`, `totalRuntimeShutdownUnconfirmed = 0` |
+| Dart lifecycle tests and stress (`152165053789`, `152165053709`, `152165293375`) | `dart analyze` `No issues found!`; Linux `+61 ~2` PASS (`20` crash iters: `30` crashes, `21` sockets, `stillOpen=0`, OS threads `warmup=27 end=25`, RSS `227.5 MiB`, `+0.1 MiB`); Windows `+61 ~2` PASS (`20` crash iters: `30` crashes, `21` sockets, `stillOpen=0`, RSS `220.8 -> 220.5 MiB`, `-0.3 MiB`); `stress-10k` plain `+17 ~2` (`20` crash iters / `30` crashes / `21` sockets / `stillOpen=0`, threads `26 -> 25`, RSS `186.4 -> 187.4 MiB`, `+1.0 MiB`) & audit 1,000-cycle + 50-crash-cycle `+17 ~2` (`75` crashes, `51` sockets, `stillOpen=0`, threads `30 -> 26`, RSS `198.0 -> 199.2 MiB`, `+1.2 MiB`, zero audit leaks) PASS |
+| Fuzz, four targets (`fuzz` `152165293346`, `--target x86_64-unknown-linux-gnu`) | `8,296,826` total runs (~46 s/target, 0 crashes): `fuzz_call_json` `868,797` (`533` MB peak RSS), `fuzz_eventsub_frame` `4,637,300` (`536` MB), `fuzz_hls_playlist` `956,173` (`575` MB), `fuzz_resolver_input` `1,834,556` (`593` MB) |
+| twitch-cli EventSub smoke test (`twitch-cli-eventsub` `152165293532`) | `twitch-cli v1.1.24` (SHA-256 verified) live WebSocket `session_welcome`, `+2` PASS |
+| `verify_release_artifact.py` (Linux, Windows, Android) | Linux `libfushi_twitch.so` (`4,646,560` B, `--execute`) PASS; Windows `fushi_twitch.dll` (`4,623,872` B, `--execute`) PASS; Android arm64 `libfushi_twitch.so` (`4,270,504` B, static 6 exports + 0 audit strings) PASS; audit `.so` (`4,656,200` B) rejected (`simulated audit failure`); macOS PENDING (section 6.1) |
 | Physical Android arm64 run | PENDING (hardware) |
 | Milestone 1.5b: Criterion benchmarks, Dart-to-Rust FFI throughput, polling-interval vs batching study, isolated A/B/B2/C transport comparison (coalesced `DartPort` & FRB v2), memory profile | PENDING (Milestone 1.5b, next; commitments in section 6.2) |
 
-The macOS job of `native-twitch.yml` was still queued on a `macos-15` runner when those runs were
-recorded; it now uses the `macos-latest` label, and its result is part of the pending evidence below.
+### 6.1 Pending targets & external runner status
 
-### 6.1 Final hardening batch: PENDING CI EXECUTION
-
-Implemented after the runs above and **not executed anywhere yet** (the authoring machine builds
-nothing). CI has to show, and until then none of this is claimed as passing:
-
-* Rust (`cargo fmt --check`, clippy default and `ffi-audit` with `-D warnings`, unit tests,
-  `abi_safety` with and without audit counters, ASan/LSan/TSan with the unchanged scoped suppression):
-  the token-exhaustion and fail-closed-registration unit tests, the runtime-shutdown classification
-  tests (`Completed` for an idle runtime, `Unconfirmed` and never `Completed` for a task busy past a
-  short grace, `Background` always unconfirmed), the open/close counter test, and
-  `a_closing_worker_is_invalidated_then_drained_then_gone_and_every_stage_is_visible`; every audited
-  `abi_safety` scenario now also requires `registeredHandles`, `drainingWorkers` and
-  `totalRuntimeShutdownUnconfirmed` back at their baseline and each requested shutdown to have exactly
-  one verdict.
-* Dart (`dart analyze lib test`, `dart test`, Linux, Windows, macOS): the pre-hello crash test (worker
-  spawned `paused: true`, killed before it ran a line, `initialize()` fails with `worker_crashed`,
-  `crashReclaimed == true`, `teardownConfirmed == false`, `pendingRetiredBridges == 0`), the injected
-  `Isolate.spawn` failure (handle reclaimed, next `initialize()` succeeds), the in-flight cap
-  (`pendingRetiredBridges <= maxInFlightRetired`, `busy` at the cap, drains after release) and the
-  repeated crash and recovery stress (`FUSHI_TWITCH_CRASH_STRESS_ITERS`, default 20, 50 in
-  `stress-10k` with the audit library) with the zero-leak audit deltas, the closed-socket accounting
-  and the printed OS thread and RSS trend.
-* `twitch-validation.yml` `stress-10k` exports `FUSHI_TWITCH_CRASH_STRESS_ITERS: '50'` on the heavy
-  audit Dart step.
+* **`native (macos, macos-latest)` (`152165053747`)**: queued from `00:56:22Z` to `01:11:24Z` without runner acquisition (`runner_name: ""`), then cancelled by GitHub Actions with `"The job was not acquired by Runner of type hosted even after multiple attempts"` / `"Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times"`. Identical hosted macOS capacity exhaustion affected `native-twitch.yml` (`49425817674`, `macos-15`) and `native-stremio.yml` (`49153982921`, `macos-15`). Do **not** claim macOS execution until a hosted macOS runner executes the workflow.
+* **Physical Android arm64 hardware**: CI only validates cross-compiled ELF AArch64 headers, 6 `ftw_*` symbols, and absence of audit strings (`4,270,504` B). Runtime execution and end-to-end device benchmarks run later on real hardware (Milestone 4).
 
 ### 6.2 Milestone 1.5b commitments (not done here)
 

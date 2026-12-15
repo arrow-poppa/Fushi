@@ -1,0 +1,15 @@
+# Standalone Dart harness for the A / B / B2 / C transport comparison (Milestone 1.5b).
+#
+# Deliberately NOT a member of the repository's pub workspace (no `resolution: workspace`, not
+# listed in the root pubspec): `flutter_rust_bridge` must never reach the root `pubspec.lock`.
+# Run `dart pub get` here; the lock file this produces is a CI artifact.
+name: ftw_bench_compare
+description: Benchmark-only harness comparing four Dart <-> Rust transports for the Twitch chat hub.
+publish_to: none
+
+environment:
+  sdk: ">=3.10.0 <4.0.0"
+
+dependencies:
+  ffi: 2.2.0
+  flutter_rust_bridge: 2.13.0

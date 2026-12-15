@@ -27,6 +27,8 @@ pub const DEDUP_CAPACITY: usize = 2048;
 pub const MIN_BATCH_WINDOW_MS: u64 = 16;
 pub const MAX_BATCH_WINDOW_MS: u64 = 50;
 pub const MAX_IDLE_POLL_MS: u64 = 250;
+/// The only `reason` a `resyncRequired` event carries today.
+pub const RESYNC_REASON: &str = "retained_overflow";
 /// Twitch's documented emote CDN. Only the emote id from the EventSub payload is appended.
 pub const EMOTE_CDN_BASE: &str = "https://static-cdn.jtvnw.net/emoticons/v2";
 
@@ -634,11 +636,47 @@ pub enum PushOutcome {
     Stale,
 }
 
+/// One session transition. It is kept typed inside the hub so that `poll` (JSON) and
+/// `poll_typed` render the very same data; `to_value` is the wire form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionEvent {
+    generation: u64,
+    channel: String,
+    state: String,
+    /// Already passed through [`sanitize`].
+    detail: Option<String>,
+}
+
+impl SessionEvent {
+    fn to_value(&self) -> Value {
+        let mut value = json!({
+            "type": "session",
+            "sessionId": session_id(self.generation),
+            "generation": self.generation,
+            "channel": self.channel,
+            "state": self.state,
+        });
+        if let Some(detail) = &self.detail {
+            value["detail"] = json!(detail);
+        }
+        value
+    }
+}
+
+/// The latched `resyncRequired` payload, rendered by [`EventRenderer::resync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResyncNotice {
+    generation: u64,
+    epoch: u64,
+    dropped_retained: u64,
+}
+
 #[derive(Debug)]
 enum Retained {
     // Boxed: `ChatItem` is much larger than the standalone `Session` / `Health` values.
     Chat(Box<ChatItem>),
-    Session(Value),
+    Session(SessionEvent),
+    /// The complete wire object, including `"type": "health"`.
     Health(Value),
 }
 
@@ -677,7 +715,7 @@ struct HubState {
     resync_generation: u64,
     /// The `closed` transition of the session that just ended. Latched out of band so that it
     /// can never be evicted by retained overflow; delivered after that session's queued items.
-    terminal_session: Option<Value>,
+    terminal_session: Option<SessionEvent>,
 }
 
 impl HubState {
@@ -734,20 +772,16 @@ impl HubState {
 
     /// Builds the latched `resyncRequired` event and clears the latch. The caller holds the
     /// hub lock, so delivery and reset are one atomic step.
-    fn take_resync(&mut self) -> Value {
-        let value = json!({
-            "type": "resyncRequired",
-            "sessionId": session_id(self.resync_generation),
-            "generation": self.resync_generation,
-            "epoch": self.resync_epoch,
-            "reason": "retained_overflow",
-            "droppedRetained": self.resync_dropped_retained,
-            "replaySupported": false,
-        });
+    fn take_resync(&mut self) -> ResyncNotice {
+        let notice = ResyncNotice {
+            generation: self.resync_generation,
+            epoch: self.resync_epoch,
+            dropped_retained: self.resync_dropped_retained,
+        };
         self.resync_pending = false;
         self.resync_dropped_retained = 0;
         self.metrics.resync_required = false;
-        value
+        notice
     }
 
     /// True once every queued item of the terminal session has been delivered, i.e. when its
@@ -755,8 +789,8 @@ impl HubState {
     fn terminal_ready(&self) -> bool {
         match &self.terminal_session {
             None => false,
-            Some(value) => {
-                let generation = value.get("generation").and_then(Value::as_u64).unwrap_or(0);
+            Some(session) => {
+                let generation = session.generation;
                 !self.messages.iter().any(|q| q.generation == generation)
                     && !self.retained.iter().any(|q| q.generation == generation)
             }
@@ -771,18 +805,13 @@ impl HubState {
         self.touch_depth();
     }
 
-    fn session_value(&self, generation: u64, state: &str, detail: Option<&str>) -> Value {
-        let mut value = json!({
-            "type": "session",
-            "sessionId": session_id(generation),
-            "generation": generation,
-            "channel": self.channel,
-            "state": state,
-        });
-        if let Some(detail) = detail {
-            value["detail"] = json!(sanitize(detail));
+    fn session_event(&self, generation: u64, state: &str, detail: Option<&str>) -> SessionEvent {
+        SessionEvent {
+            generation,
+            channel: self.channel.clone(),
+            state: state.to_string(),
+            detail: detail.map(sanitize),
         }
-        value
     }
 
     /// True when a poll at `now_ms` would deliver something: the oldest queued item has
@@ -810,6 +839,240 @@ impl HubState {
             (None, None) => None,
         }
     }
+
+    /// The one poll state machine behind `EventHub::poll` and `EventHub::poll_typed`; `renderer`
+    /// only decides how dequeued entries are represented.
+    fn drain<R: EventRenderer>(
+        &mut self,
+        now_ms: u64,
+        max_events: usize,
+        renderer: &R,
+    ) -> Drained<R::Event> {
+        let max_events = max_events.clamp(1, 64);
+        let window = self.window_ms;
+        let mut events: Vec<R::Event> = Vec::new();
+        // Decided before the latch is consumed: a latched resync or `closed` flushes at once.
+        let ready = self.is_ready(now_ms);
+        // The latched resync goes first: whatever follows in this poll is post-gap state.
+        if self.resync_pending {
+            events.push(renderer.resync(self.take_resync()));
+        }
+        if ready {
+            let mut batch: Vec<R::Item> = Vec::new();
+            let mut batch_generation = 0u64;
+            let mut delivered = 0u64;
+            let mut batches = 0u64;
+            loop {
+                let from_messages = match (self.messages.front(), self.retained.front()) {
+                    (None, None) => break,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (Some(m), Some(r)) => m.seq < r.seq,
+                };
+                let (item_generation, is_chat) = if from_messages {
+                    (self.messages.front().map_or(0, |q| q.generation), true)
+                } else {
+                    self.retained.front().map_or((0, true), |q| {
+                        (q.generation, matches!(q.item, Retained::Chat(_)))
+                    })
+                };
+                if is_chat {
+                    if !batch.is_empty()
+                        && (batch_generation != item_generation || batch.len() >= MAX_BATCH_ITEMS)
+                    {
+                        events.push(renderer.batch(batch_generation, std::mem::take(&mut batch)));
+                        batches += 1;
+                    }
+                    if batch.is_empty() && events.len() >= max_events {
+                        break;
+                    }
+                    batch_generation = item_generation;
+                    let item = if from_messages {
+                        self.messages.pop_front().map(|q| renderer.message(q.item))
+                    } else {
+                        self.retained.pop_front().and_then(|q| match q.item {
+                            Retained::Chat(item) => Some(renderer.chat_item(*item)),
+                            _ => None,
+                        })
+                    };
+                    if let Some(item) = item {
+                        batch.push(item);
+                        delivered += 1;
+                    }
+                } else {
+                    if !batch.is_empty() {
+                        events.push(renderer.batch(batch_generation, std::mem::take(&mut batch)));
+                        batches += 1;
+                    }
+                    if events.len() >= max_events {
+                        break;
+                    }
+                    if let Some(q) = self.retained.pop_front() {
+                        match q.item {
+                            Retained::Session(session) => events.push(renderer.session(session)),
+                            Retained::Health(value) => events.push(renderer.health(value)),
+                            Retained::Chat(_) => {}
+                        }
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                events.push(renderer.batch(batch_generation, batch));
+                batches += 1;
+            }
+            self.metrics.delivered += delivered;
+            self.metrics.batches_emitted += batches;
+        }
+        // The terminal `closed` follows the last queued item of its session; if this poll is
+        // full or items remain, it stays latched for the next one.
+        if events.len() < max_events && self.terminal_ready() {
+            if let Some(session) = self.terminal_session.take() {
+                events.push(renderer.session(session));
+            }
+        }
+        let remaining = self.depth();
+        let latched = self.resync_pending || self.terminal_session.is_some();
+        let next_poll_ms = if remaining > 0 || latched {
+            match self.oldest_at() {
+                _ if self.is_ready(now_ms) => 0,
+                Some(oldest) => window.saturating_sub(now_ms.saturating_sub(oldest)),
+                None => window,
+            }
+        } else if !events.is_empty() {
+            self.idle_polls = 0;
+            window
+        } else {
+            self.idle_polls = self.idle_polls.saturating_add(1);
+            let shift = self.idle_polls.saturating_sub(1).min(3);
+            (window << shift).min(MAX_IDLE_POLL_MS)
+        };
+        if remaining > 0 && !events.is_empty() {
+            self.idle_polls = 0;
+        }
+        let active =
+            self.active_generation != 0 || self.provider_active || remaining > 0 || latched;
+        let mut metrics = self.metrics.clone();
+        metrics.queue_depth = remaining;
+        Drained {
+            events,
+            metrics,
+            next_poll_ms: if active { next_poll_ms } else { 0 },
+            active,
+        }
+    }
+}
+
+/// Decides how [`HubState::drain`] represents what it dequeues. `EventHub::poll` renders JSON
+/// values ([`JsonRenderer`]); `EventHub::poll_typed` renders [`HubEvent`]s ([`TypedRenderer`]).
+trait EventRenderer {
+    type Item;
+    type Event;
+    fn message(&self, message: ChatMessage) -> Self::Item;
+    fn chat_item(&self, item: ChatItem) -> Self::Item;
+    fn batch(&self, generation: u64, items: Vec<Self::Item>) -> Self::Event;
+    fn resync(&self, notice: ResyncNotice) -> Self::Event;
+    fn session(&self, session: SessionEvent) -> Self::Event;
+    fn health(&self, value: Value) -> Self::Event;
+}
+
+/// What one drain produced, before it is wrapped in a [`PollOutput`] / [`TypedPollOutput`].
+struct Drained<E> {
+    events: Vec<E>,
+    metrics: HubMetrics,
+    next_poll_ms: u64,
+    active: bool,
+}
+
+struct JsonRenderer;
+
+impl EventRenderer for JsonRenderer {
+    type Item = Value;
+    type Event = Value;
+
+    fn message(&self, message: ChatMessage) -> Value {
+        json!(ChatItem::Message(Box::new(message)))
+    }
+
+    fn chat_item(&self, item: ChatItem) -> Value {
+        json!(item)
+    }
+
+    fn batch(&self, generation: u64, items: Vec<Value>) -> Value {
+        json!({
+            "type": "chatBatch",
+            "sessionId": session_id(generation),
+            "generation": generation,
+            "items": items,
+        })
+    }
+
+    fn resync(&self, notice: ResyncNotice) -> Value {
+        json!({
+            "type": "resyncRequired",
+            "sessionId": session_id(notice.generation),
+            "generation": notice.generation,
+            "epoch": notice.epoch,
+            "reason": RESYNC_REASON,
+            "droppedRetained": notice.dropped_retained,
+            "replaySupported": false,
+        })
+    }
+
+    fn session(&self, session: SessionEvent) -> Value {
+        session.to_value()
+    }
+
+    fn health(&self, value: Value) -> Value {
+        value
+    }
+}
+
+struct TypedRenderer;
+
+impl EventRenderer for TypedRenderer {
+    type Item = ChatItem;
+    type Event = HubEvent;
+
+    fn message(&self, message: ChatMessage) -> ChatItem {
+        ChatItem::Message(Box::new(message))
+    }
+
+    fn chat_item(&self, item: ChatItem) -> ChatItem {
+        item
+    }
+
+    fn batch(&self, generation: u64, items: Vec<ChatItem>) -> HubEvent {
+        HubEvent::ChatBatch {
+            session_id: session_id(generation),
+            generation,
+            items,
+        }
+    }
+
+    fn resync(&self, notice: ResyncNotice) -> HubEvent {
+        HubEvent::ResyncRequired {
+            session_id: session_id(notice.generation),
+            generation: notice.generation,
+            epoch: notice.epoch,
+            reason: RESYNC_REASON.to_string(),
+            dropped_retained: notice.dropped_retained,
+            replay_supported: false,
+        }
+    }
+
+    fn session(&self, session: SessionEvent) -> HubEvent {
+        HubEvent::Session {
+            session_id: session_id(session.generation),
+            generation: session.generation,
+            channel: session.channel,
+            state: session.state,
+            detail: session.detail,
+        }
+    }
+
+    fn health(&self, value: Value) -> HubEvent {
+        HubEvent::Health(value)
+    }
 }
 
 pub fn session_id(generation: u64) -> String {
@@ -835,17 +1098,152 @@ impl PollOutput {
     }
 }
 
+/// One poll event without the JSON tree: the typed twin of the `Value`s in
+/// [`PollOutput::events`]. Its `Serialize` impl produces exactly those values.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HubEvent {
+    ChatBatch {
+        session_id: String,
+        generation: u64,
+        items: Vec<ChatItem>,
+    },
+    ResyncRequired {
+        session_id: String,
+        generation: u64,
+        epoch: u64,
+        reason: String,
+        dropped_retained: u64,
+        replay_supported: bool,
+    },
+    Session {
+        session_id: String,
+        generation: u64,
+        channel: String,
+        state: String,
+        /// Sanitized, like the `detail` of the JSON event.
+        detail: Option<String>,
+    },
+    /// The complete wire object, including `"type": "health"`.
+    Health(Value),
+}
+
+impl Serialize for HubEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(
+            tag = "type",
+            rename_all = "camelCase",
+            rename_all_fields = "camelCase"
+        )]
+        enum Wire<'a> {
+            ChatBatch {
+                session_id: &'a str,
+                generation: u64,
+                items: &'a [ChatItem],
+            },
+            ResyncRequired {
+                session_id: &'a str,
+                generation: u64,
+                epoch: u64,
+                reason: &'a str,
+                dropped_retained: u64,
+                replay_supported: bool,
+            },
+            Session {
+                session_id: &'a str,
+                generation: u64,
+                channel: &'a str,
+                state: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                detail: Option<&'a str>,
+            },
+        }
+        match self {
+            Self::ChatBatch {
+                session_id,
+                generation,
+                items,
+            } => Wire::ChatBatch {
+                session_id,
+                generation: *generation,
+                items,
+            }
+            .serialize(serializer),
+            Self::ResyncRequired {
+                session_id,
+                generation,
+                epoch,
+                reason,
+                dropped_retained,
+                replay_supported,
+            } => Wire::ResyncRequired {
+                session_id,
+                generation: *generation,
+                epoch: *epoch,
+                reason,
+                dropped_retained: *dropped_retained,
+                replay_supported: *replay_supported,
+            }
+            .serialize(serializer),
+            Self::Session {
+                session_id,
+                generation,
+                channel,
+                state,
+                detail,
+            } => Wire::Session {
+                session_id,
+                generation: *generation,
+                channel,
+                state,
+                detail: detail.as_deref(),
+            }
+            .serialize(serializer),
+            Self::Health(value) => value.serialize(serializer),
+        }
+    }
+}
+
+/// The typed twin of [`PollOutput`]; serializes to `PollOutput::to_json()`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypedPollOutput {
+    pub events: Vec<HubEvent>,
+    pub metrics: HubMetrics,
+    pub next_poll_ms: u64,
+    pub active: bool,
+}
+
 pub struct EventHub {
     state: Mutex<HubState>,
 }
 
 impl EventHub {
     pub fn new(queue_capacity: usize, retained_capacity: usize, batch_window_ms: u64) -> Self {
+        Self::with_window(
+            queue_capacity,
+            retained_capacity,
+            batch_window_ms.clamp(MIN_BATCH_WINDOW_MS, MAX_BATCH_WINDOW_MS),
+        )
+    }
+
+    /// Like [`new`](Self::new) but keeps `batch_window_ms` as given, so `0` (flush at once) is
+    /// possible. For benchmarks and tests only: production configuration always goes through
+    /// `new` / `reconfigure`, which clamp to `[MIN_BATCH_WINDOW_MS, MAX_BATCH_WINDOW_MS]`.
+    pub fn new_unclamped(
+        queue_capacity: usize,
+        retained_capacity: usize,
+        batch_window_ms: u64,
+    ) -> Self {
+        Self::with_window(queue_capacity, retained_capacity, batch_window_ms)
+    }
+
+    fn with_window(queue_capacity: usize, retained_capacity: usize, window_ms: u64) -> Self {
         Self {
             state: Mutex::new(HubState {
                 queue_capacity: queue_capacity.max(1),
                 retained_capacity: retained_capacity.max(1),
-                window_ms: batch_window_ms.clamp(MIN_BATCH_WINDOW_MS, MAX_BATCH_WINDOW_MS),
+                window_ms,
                 next_seq: 0,
                 generation_counter: 0,
                 active_generation: 0,
@@ -919,8 +1317,8 @@ impl EventHub {
         if generation == 0 || generation != st.active_generation {
             return;
         }
-        let value = st.session_value(generation, "closed", reason);
-        st.terminal_session = Some(value);
+        let session = st.session_event(generation, "closed", reason);
+        st.terminal_session = Some(session);
         st.active_generation = 0;
     }
 
@@ -941,13 +1339,13 @@ impl EventHub {
             st.metrics.stale_rejected += 1;
             return false;
         }
-        let value = st.session_value(generation, state, detail);
+        let session = st.session_event(generation, state, detail);
         let seq = st.seq();
         st.push_retained(Queued {
             seq,
             generation,
             at_ms: now_ms,
-            item: Retained::Session(value),
+            item: Retained::Session(session),
         });
         true
     }
@@ -1062,131 +1460,28 @@ impl EventHub {
     /// alone. Nothing is returned until the oldest queued item has waited one batch window,
     /// unless a session or health event is queued, which flushes at once.
     pub fn poll(&self, now_ms: u64, max_events: usize) -> PollOutput {
-        let mut guard = lock(&self.state);
-        let st = &mut *guard;
-        let max_events = max_events.clamp(1, 64);
-        let window = st.window_ms;
-        let mut events: Vec<Value> = Vec::new();
-        // Decided before the latch is consumed: a latched resync or `closed` flushes at once.
-        let ready = st.is_ready(now_ms);
-        // The latched resync goes first: whatever follows in this poll is post-gap state.
-        if st.resync_pending {
-            events.push(st.take_resync());
-        }
-        if ready {
-            let mut batch: Vec<Value> = Vec::new();
-            let mut batch_generation = 0u64;
-            let mut delivered = 0u64;
-            let mut batches = 0u64;
-            loop {
-                let from_messages = match (st.messages.front(), st.retained.front()) {
-                    (None, None) => break,
-                    (Some(_), None) => true,
-                    (None, Some(_)) => false,
-                    (Some(m), Some(r)) => m.seq < r.seq,
-                };
-                let (item_generation, is_chat) = if from_messages {
-                    (st.messages.front().map_or(0, |q| q.generation), true)
-                } else {
-                    st.retained.front().map_or((0, true), |q| {
-                        (q.generation, matches!(q.item, Retained::Chat(_)))
-                    })
-                };
-                if is_chat {
-                    if !batch.is_empty()
-                        && (batch_generation != item_generation || batch.len() >= MAX_BATCH_ITEMS)
-                    {
-                        events.push(batch_event(batch_generation, std::mem::take(&mut batch)));
-                        batches += 1;
-                    }
-                    if batch.is_empty() && events.len() >= max_events {
-                        break;
-                    }
-                    batch_generation = item_generation;
-                    let value = if from_messages {
-                        st.messages
-                            .pop_front()
-                            .map(|q| json!(ChatItem::Message(Box::new(q.item))))
-                    } else {
-                        st.retained.pop_front().and_then(|q| match q.item {
-                            Retained::Chat(item) => Some(json!(item)),
-                            _ => None,
-                        })
-                    };
-                    if let Some(value) = value {
-                        batch.push(value);
-                        delivered += 1;
-                    }
-                } else {
-                    if !batch.is_empty() {
-                        events.push(batch_event(batch_generation, std::mem::take(&mut batch)));
-                        batches += 1;
-                    }
-                    if events.len() >= max_events {
-                        break;
-                    }
-                    if let Some(q) = st.retained.pop_front() {
-                        match q.item {
-                            Retained::Session(value) | Retained::Health(value) => {
-                                events.push(value)
-                            }
-                            Retained::Chat(_) => {}
-                        }
-                    }
-                }
-            }
-            if !batch.is_empty() {
-                events.push(batch_event(batch_generation, batch));
-                batches += 1;
-            }
-            st.metrics.delivered += delivered;
-            st.metrics.batches_emitted += batches;
-        }
-        // The terminal `closed` follows the last queued item of its session; if this poll is
-        // full or items remain, it stays latched for the next one.
-        if events.len() < max_events && st.terminal_ready() {
-            if let Some(value) = st.terminal_session.take() {
-                events.push(value);
-            }
-        }
-        let remaining = st.depth();
-        let latched = st.resync_pending || st.terminal_session.is_some();
-        let next_poll_ms = if remaining > 0 || latched {
-            match st.oldest_at() {
-                _ if st.is_ready(now_ms) => 0,
-                Some(oldest) => window.saturating_sub(now_ms.saturating_sub(oldest)),
-                None => window,
-            }
-        } else if !events.is_empty() {
-            st.idle_polls = 0;
-            window
-        } else {
-            st.idle_polls = st.idle_polls.saturating_add(1);
-            let shift = st.idle_polls.saturating_sub(1).min(3);
-            (window << shift).min(MAX_IDLE_POLL_MS)
-        };
-        if remaining > 0 && !events.is_empty() {
-            st.idle_polls = 0;
-        }
-        let active = st.active_generation != 0 || st.provider_active || remaining > 0 || latched;
-        let mut metrics = st.metrics.clone();
-        metrics.queue_depth = remaining;
+        let drained = lock(&self.state).drain(now_ms, max_events, &JsonRenderer);
         PollOutput {
-            events,
-            metrics,
-            next_poll_ms: if active { next_poll_ms } else { 0 },
-            active,
+            events: drained.events,
+            metrics: drained.metrics,
+            next_poll_ms: drained.next_poll_ms,
+            active: drained.active,
         }
     }
-}
 
-fn batch_event(generation: u64, items: Vec<Value>) -> Value {
-    json!({
-        "type": "chatBatch",
-        "sessionId": session_id(generation),
-        "generation": generation,
-        "items": items,
-    })
+    /// [`poll`](Self::poll) without the intermediate `serde_json::Value` tree: the same lock,
+    /// ready check, batching, ordering, idle backoff and metrics (they are one function,
+    /// `HubState::drain`), but the events come out as [`HubEvent`]s. Serializing the result
+    /// yields exactly `poll(..).to_json()`.
+    pub fn poll_typed(&self, now_ms: u64, max_events: usize) -> TypedPollOutput {
+        let drained = lock(&self.state).drain(now_ms, max_events, &TypedRenderer);
+        TypedPollOutput {
+            events: drained.events,
+            metrics: drained.metrics,
+            next_poll_ms: drained.next_poll_ms,
+            active: drained.active,
+        }
+    }
 }
 
 // ------------------------------------------------------------------- synthetic load
@@ -2592,5 +2887,235 @@ mod tests {
         ] {
             assert!(value.get(key).is_some(), "{key}");
         }
+    }
+
+    // ----------------------------------------------------- typed poll parity
+
+    fn event_with_text(id: &str, text: &str) -> Value {
+        json!({
+            "broadcaster_user_id": "100", "broadcaster_user_login": "streamer",
+            "chatter_user_id": "200", "chatter_user_login": "viewer", "chatter_user_name": "Viewer",
+            "message_id": id, "color": "#1E90FF", "message_type": "text",
+            "badges": [], "message": {"text": text}
+        })
+    }
+
+    /// Loads a hub with every event kind the wire format has: rich messages (emotes, native gif,
+    /// cheermote, mention, link, badges, reply), Japanese / ZWJ emoji / combining-mark text,
+    /// deletions, clears, a notice, session transitions (one with a token-like detail that
+    /// `sanitize` must cut), a health event, an overflowing retained queue (`resyncRequired`) and
+    /// a terminal `closed`. Both hubs of a parity run get the identical script.
+    fn fill_parity_hub(hub: &EventHub, overflow_retained: bool) {
+        let g = hub.begin_session("streamer");
+        hub.push_session(
+            g,
+            "connecting",
+            Some("https://id.example/oauth?access_token=abcdef0123456789abcdef"),
+            1,
+        );
+        let rich = normalize_chat_message(&chat_event(), 2).unwrap();
+        hub.push_message(g, "rich", rich, 2);
+        let texts = [
+            "こんばんは！今日の配信も楽しみです https://example.com/配信",
+            "👨‍👩‍👧‍👦 family 🇯🇵🇺🇸 flags 👍🏽 tones",
+            "e\u{0301}le\u{0300}ve a\u{20E3} keycap — mixed العربية and 日本語",
+            "plain ascii",
+        ];
+        for (index, text) in texts.iter().enumerate() {
+            let id = format!("jp-{index}");
+            let event = event_with_text(&id, text);
+            let m = normalize_chat_message(&event, 3 + index as u64).unwrap();
+            hub.push_message(g, &id, m, 3 + index as u64);
+        }
+        hub.push_chat_item(g, "del", deletion("jp-1"), 8);
+        hub.push_chat_item(
+            g,
+            "clear-user",
+            ChatItem::Clear {
+                user_id: Some("9".into()),
+                login: Some("bob".into()),
+            },
+            9,
+        );
+        hub.push_chat_item(
+            g,
+            "clear-room",
+            ChatItem::Clear {
+                user_id: None,
+                login: None,
+            },
+            10,
+        );
+        let notice = normalize_notification(
+            "channel.chat.notification",
+            &json!({"notice_type": "sub", "system_message": "Bob subscribed", "message": {"text": "hi"}, "chatter_user_id": "9"}),
+            11,
+        )
+        .unwrap();
+        hub.push_chat_item(g, "notice", notice, 11);
+        hub.push_session(g, "connected", None, 12);
+        hub.push_health(json!({"endpoint": "eventsub", "state": "ok", "latencyMs": 12}));
+        let tail =
+            normalize_chat_message(&event_with_text("tail", "after the events"), 13).unwrap();
+        hub.push_message(g, "tail", tail, 13);
+        if overflow_retained {
+            for n in 0..6 {
+                hub.push_chat_item(g, &format!("flood-{n}"), deletion(&format!("x{n}")), 14);
+            }
+        }
+        hub.end_session(g, Some("bye"), 20);
+    }
+
+    /// Polls two identically loaded hubs, one through `poll` and one through `poll_typed`, on
+    /// the same schedule and requires the serialized typed output to equal `to_json()` at every
+    /// step. Returns the concatenated wire text for coverage assertions.
+    fn run_parity(
+        queue: usize,
+        retained: usize,
+        overflow_retained: bool,
+        schedule: &[(u64, usize)],
+    ) -> String {
+        let json_hub = EventHub::new(queue, retained, 33);
+        let typed_hub = EventHub::new(queue, retained, 33);
+        fill_parity_hub(&json_hub, overflow_retained);
+        fill_parity_hub(&typed_hub, overflow_retained);
+        let mut wire = String::new();
+        for (step, (now, max_events)) in schedule.iter().enumerate() {
+            let expected = json_hub.poll(*now, *max_events).to_json();
+            let typed = typed_hub.poll_typed(*now, *max_events);
+            let actual = serde_json::to_value(typed).unwrap();
+            assert_eq!(
+                actual, expected,
+                "poll {step} at {now} ms (max {max_events})"
+            );
+            wire.push_str(&expected.to_string());
+        }
+        wire
+    }
+
+    #[test]
+    fn poll_typed_serializes_exactly_like_poll_json() {
+        // Without overflow: batches, session / health events and `closed`, drained in small
+        // polls so carry-over, the batch window and the idle backoff are exercised too.
+        let schedule: Vec<(u64, usize)> = [(15, 64), (50, 2), (50, 1), (60, 3), (80, 64)]
+            .into_iter()
+            .chain((0..6).map(|n| (100 + n * 40, 4)))
+            .collect();
+        let wire = run_parity(64, 16, false, &schedule);
+        for needle in [
+            r#""type":"chatBatch""#,
+            r#""type":"session""#,
+            r#""type":"health""#,
+            r#""state":"closed""#,
+            r#""kind":"message""#,
+            r#""kind":"deletion""#,
+            r#""kind":"clear""#,
+            r#""kind":"notice""#,
+            r#""type":"emote""#,
+            r#""type":"gif""#,
+            r#""type":"cheermote""#,
+            r#""type":"mention""#,
+            r#""type":"link""#,
+            r#""setId":"moderator""#,
+            r#""parentMessageId":"p-1""#,
+            "こんばんは",
+            "👨‍👩‍👧‍👦",
+        ] {
+            assert!(wire.contains(needle), "fixture lost coverage of {needle}");
+        }
+        assert!(
+            !wire.contains("access_token"),
+            "sanitize must cut the token"
+        );
+
+        // With a small retained queue the same script overflows: `resyncRequired` leads a poll.
+        let overflow = run_parity(64, 5, true, &[(15, 64), (50, 64), (51, 8), (400, 8)]);
+        assert!(overflow.contains(r#""type":"resyncRequired""#));
+        assert!(overflow.contains(r#""reason":"retained_overflow""#));
+        assert!(overflow.contains(r#""replaySupported":false"#));
+
+        // A full message queue: dropped messages are counted identically.
+        let dropped = run_parity(3, 16, false, &[(15, 64), (50, 64), (300, 8)]);
+        assert!(dropped.contains(r#""droppedMessages":3"#));
+    }
+
+    #[test]
+    fn poll_typed_keeps_the_hub_state_machine_of_poll() {
+        // The idle backoff, `active` and `nextPollMs` come out of the same drain.
+        let json_hub = EventHub::new(8, 8, 33);
+        let typed_hub = EventHub::new(8, 8, 33);
+        for n in 0..6 {
+            let a = json_hub.poll(1000 + n, 8);
+            let b = typed_hub.poll_typed(1000 + n, 8);
+            assert_eq!((a.next_poll_ms, a.active), (b.next_poll_ms, b.active));
+            assert_eq!(a.metrics, b.metrics);
+            assert!(a.events.is_empty() && b.events.is_empty());
+        }
+        let g = json_hub.begin_session("abc");
+        typed_hub.begin_session("abc");
+        json_hub.push_message(g, "a", message("m1"), 2000);
+        typed_hub.push_message(g, "a", message("m1"), 2000);
+        let early_json = json_hub.poll(2001, 8);
+        let early_typed = typed_hub.poll_typed(2001, 8);
+        assert!(early_json.events.is_empty() && early_typed.events.is_empty());
+        assert_eq!(early_json.next_poll_ms, early_typed.next_poll_ms);
+        let due_json = json_hub.poll(2040, 8);
+        let due_typed = typed_hub.poll_typed(2040, 8);
+        assert_eq!(due_typed.events.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&due_typed).unwrap(),
+            due_json.to_json()
+        );
+        assert!(matches!(
+            &due_typed.events[0],
+            HubEvent::ChatBatch { session_id, generation: 1, items }
+                if session_id == "chat-1" && items.len() == 1
+        ));
+    }
+
+    #[test]
+    fn poll_typed_matches_poll_through_an_idle_stretch_of_an_open_session() {
+        // A session that stays open and is never ended: one delivery, then only the idle
+        // backoff (the hints grow up to MAX_IDLE_POLL_MS) with small `max_events` polls.
+        let json_hub = EventHub::new(8, 8, 33);
+        let typed_hub = EventHub::new(8, 8, 33);
+        let g = json_hub.begin_session("abc");
+        assert_eq!(typed_hub.begin_session("abc"), g);
+        json_hub.push_message(g, "a", message("m1"), 10);
+        typed_hub.push_message(g, "a", message("m1"), 10);
+        let mut now = 100;
+        let mut hints = Vec::new();
+        for step in 0..12 {
+            let expected = json_hub.poll(now, 1 + step % 2);
+            let typed = typed_hub.poll_typed(now, 1 + step % 2);
+            assert_eq!(
+                serde_json::to_value(&typed).unwrap(),
+                expected.to_json(),
+                "idle poll {step} at {now} ms"
+            );
+            hints.push(expected.next_poll_ms);
+            now += expected.next_poll_ms;
+        }
+        assert!(
+            hints.contains(&MAX_IDLE_POLL_MS),
+            "the idle stretch must reach the backoff ceiling: {hints:?}"
+        );
+    }
+
+    #[test]
+    fn new_unclamped_keeps_a_zero_batch_window() {
+        let clamped = EventHub::new(8, 8, 0);
+        let g = clamped.begin_session("abc");
+        clamped.push_message(g, "a", message("m1"), 0);
+        assert!(
+            clamped.poll_typed(1, 8).events.is_empty(),
+            "clamped to 16 ms"
+        );
+
+        let zero = EventHub::new_unclamped(8, 8, 0);
+        let g = zero.begin_session("abc");
+        zero.push_message(g, "a", message("m1"), 5);
+        let out = zero.poll_typed(5, 8);
+        assert_eq!(out.events.len(), 1, "a zero window flushes at once");
     }
 }

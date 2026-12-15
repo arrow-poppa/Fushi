@@ -1,0 +1,13 @@
+[package]
+name = "transport_b"
+version = "0.1.0"
+publish = false
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Benchmark-only transport variant B (never shipped)."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+transport_common = { path = "../transport_common" }

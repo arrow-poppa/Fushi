@@ -1,0 +1,12 @@
+[package]
+name = "transport_common"
+version = "0.1.0"
+publish = false
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Shared corpus, codec, driver and telemetry for the A / B / B2 / C transport benchmark."
+
+[dependencies]
+fushi_twitch = { path = "../.." }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

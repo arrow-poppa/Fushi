@@ -1,0 +1,6 @@
+# Input of `flutter_rust_bridge_codegen generate` (run from this directory, version 2.13.0).
+# Output (not committed): ../transport_c_frb/src/frb_generated.rs and lib/src/rust/*.dart.
+rust_input: crate::api
+rust_root: ../transport_c_frb/
+dart_output: lib/src/rust
+dart_root: .

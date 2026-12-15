@@ -1,0 +1,31 @@
+[package]
+name = "transport_c_frb"
+version = "0.1.0"
+publish = false
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Benchmark-only transport variant C: flutter_rust_bridge StreamSink with a one-batch credit gate (never shipped)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+fushi_twitch = { path = "../.." }
+transport_common = { path = "../transport_common" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+# Exactly the default feature set minus `wasm-start`: the generated boilerplate needs the thread
+# pool, async support, dart-opaque and anyhow. `default-features = false` keeps wasm-only code
+# out of the build.
+flutter_rust_bridge = { version = "=2.13.0", default-features = false, features = [
+    "anyhow",
+    "dart-opaque",
+    "log",
+    "portable-atomic",
+    "rust-async",
+    "thread-pool",
+    "user-utils",
+] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

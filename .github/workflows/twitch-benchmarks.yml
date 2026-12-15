@@ -1,0 +1,479 @@
+name: Twitch FFI benchmarks
+# Milestone 1.5b. Manual only: it measures, it does not gate a merge. Everything benchmark-specific
+# (criterion, flutter_rust_bridge, the transport variants) lives in native/fushi_twitch/bench_compare/,
+# a standalone workspace with its own CI-generated Cargo.lock and pubspec.lock. The production crate,
+# its manifests and its release library are not touched by anything below.
+on:
+  workflow_dispatch:
+    inputs:
+      run_criterion:
+        description: 'Layer 1: Rust criterion suite and rust_microbench'
+        type: boolean
+        default: true
+      run_bridge_baseline:
+        description: 'Layer 1: production bridge baseline (tool/bench_bridge.dart)'
+        type: boolean
+        default: true
+      run_compare:
+        description: 'Layer 2: isolated A / B / B2 / C transport comparison'
+        type: boolean
+        default: true
+      repetitions:
+        description: 'Counterbalanced repetitions of the comparison matrix (positive integer)'
+        type: string
+        default: '3'
+      idle_seconds:
+        description: 'Seconds per idle cell'
+        type: string
+        default: '15'
+      soak_seconds:
+        description: 'Seconds of the optional bridge soak (0 = skip)'
+        type: string
+        default: '0'
+
+permissions:
+  contents: read
+concurrency:
+  group: twitch-benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FUSHI_TWITCH_SEED: '0x5EEDCAFE20260115'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # ------------------------------------------------------------------------------------------
+  # The production artifact must be exactly what it was: nothing of the benchmark leaks into the
+  # manifests, and the plain release library still passes the release gate.
+  guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      # Full history: the introducing commit of this workflow is looked up below.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate the inputs
+        env:
+          REPS: ${{ inputs.repetitions }}
+          IDLE: ${{ inputs.idle_seconds }}
+          SOAK: ${{ inputs.soak_seconds }}
+        run: |
+          for value in "$REPS" "$IDLE" "$SOAK"; do
+            if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+              echo "::error::not a non-negative integer: '$value'"
+              exit 1
+            fi
+          done
+          if [ "$REPS" -lt 1 ]; then
+            echo "::error::repetitions must be at least 1"
+            exit 1
+          fi
+      - name: Production manifests stay free of benchmark dependencies
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          forbidden = re.compile(
+              r'flutter_rust_bridge|criterion|bench_compare|ftw_bench|transport_(a|b|b2|c_frb|common)\b')
+          manifests = [
+              'native/fushi_twitch/Cargo.toml',
+              'native/fushi_twitch/Cargo.lock',
+              'packages/fushi_twitch/pubspec.yaml',
+              'pubspec.yaml',
+              'pubspec.lock',
+          ]
+          failed = False
+          for name in manifests:
+              path = pathlib.Path(name)
+              if not path.exists():
+                  print(f'::error::{name} is missing')
+                  failed = True
+                  continue
+              for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+                  if forbidden.search(line):
+                      print(f'::error file={name},line={number}::benchmark dependency in a production manifest: {line.strip()}')
+                      failed = True
+          if failed:
+              sys.exit(1)
+          print('production manifests are clean')
+          PY
+      - name: Files that must stay untouched were not changed by the introducing commit
+        run: |
+          intro=$(git log --diff-filter=A --format=%H -- .github/workflows/twitch-benchmarks.yml | tail -n 1)
+          if [ -z "$intro" ]; then
+            echo "::warning::the introducing commit of this workflow was not found; path guard skipped"
+            exit 0
+          fi
+          echo "introducing commit: $intro"
+          changed=$(git diff-tree --root --no-commit-id --name-only -r "$intro")
+          echo "$changed"
+          forbidden='^(native/fushi_twitch/Cargo\.toml|native/fushi_twitch/Cargo\.lock|packages/fushi_twitch/pubspec\.yaml|pubspec\.yaml|pubspec\.lock|native/fushi_stremio/|\.github/workflows/(native-stremio|native-twitch|twitch-validation)\.yml|fushi/lib/)'
+          if echo "$changed" | grep -E "$forbidden"; then
+            echo "::error::the commit that introduced the benchmarks touched a protected path"
+            exit 1
+          fi
+          echo "no protected path was changed"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-bench-guard
+      - name: Build the plain production library and run the release gate
+        working-directory: native/fushi_twitch
+        run: |
+          cargo build --release --locked
+          python3 verify_release_artifact.py --execute target/release/libfushi_twitch.so
+          nm -D --defined-only target/release/libfushi_twitch.so | awk '$3 ~ /^ftw_/ {print $3}' | sort
+          test "$(nm -D --defined-only target/release/libfushi_twitch.so | awk '$3 ~ /^ftw_/' | wc -l)" = 6
+
+  # ------------------------------------------------------------------------------------------
+  # Layer 1, Rust side: criterion plus the exact-percentile microbenchmark with allocation counts.
+  layer1-rust:
+    if: ${{ inputs.run_criterion }}
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch/bench_compare -> target
+          key: twitch-bench-layer1
+      # No --locked on purpose: bench_compare has no committed lock file. The one cargo resolves is
+      # uploaded as an artifact.
+      - name: rust_microbench
+        working-directory: native/fushi_twitch/bench_compare
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/results/rust"
+          cargo run --release -p ftw_bench --bin rust_microbench -- \
+            --out "$GITHUB_WORKSPACE/results/rust" 2>&1 | tee "$GITHUB_WORKSPACE/results/rust/rust_microbench.log"
+      - name: criterion (ffi_hotpath)
+        working-directory: native/fushi_twitch/bench_compare
+        run: |
+          cargo bench -p ftw_bench --bench ffi_hotpath 2>&1 | tee "$GITHUB_WORKSPACE/results/rust/criterion.log"
+      - name: Collect the criterion estimates and the lock file
+        if: always()
+        working-directory: native/fushi_twitch/bench_compare
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/results/rust/criterion"
+          if [ -d target/criterion ]; then
+            (cd target/criterion && find . -path '*/new/estimates.json' -o -path '*/new/benchmark.json' \
+              | tar -cf - -T -) | tar -xf - -C "$GITHUB_WORKSPACE/results/rust/criterion"
+          fi
+          cp Cargo.lock "$GITHUB_WORKSPACE/results/rust/Cargo.lock" || true
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### Layer 1: Rust microbenchmarks (PENDING review of the numbers)'
+            echo
+            echo 'Host: GitHub-hosted ubuntu-24.04 (shared CPU: use ratios, not absolutes).'
+            echo
+            echo '```csv'
+            head -80 results/rust/rust_microbench.csv 2>/dev/null || echo 'no csv produced'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: layer1-rust
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ------------------------------------------------------------------------------------------
+  # Layer 1, Dart side: the production library through a loopback EventSub mock.
+  layer1-bridge:
+    if: ${{ inputs.run_bridge_baseline }}
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-bench-bridge
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - name: Build the plain production library
+        working-directory: native/fushi_twitch
+        run: |
+          cargo build --release --locked
+          python3 verify_release_artifact.py --execute target/release/libfushi_twitch.so
+      - name: Resolve the package and analyze the tool
+        id: prepare
+        working-directory: packages/fushi_twitch
+        run: |
+          flutter pub get --enforce-lockfile
+          dart analyze tool/bench_bridge.dart
+          mkdir -p "$GITHUB_WORKSPACE/build" "$GITHUB_WORKSPACE/results/bridge/aot" "$GITHUB_WORKSPACE/results/bridge/jit"
+          dart compile exe tool/bench_bridge.dart -o "$GITHUB_WORKSPACE/build/bench_bridge"
+      - name: Bridge baseline, AOT executable (full matrix)
+        env:
+          IDLE: ${{ inputs.idle_seconds }}
+          SOAK: ${{ inputs.soak_seconds }}
+        run: |
+          "$GITHUB_WORKSPACE/build/bench_bridge" \
+            --lib "$GITHUB_WORKSPACE/native/fushi_twitch/target/release/libfushi_twitch.so" \
+            --out "$GITHUB_WORKSPACE/results/bridge/aot" \
+            --idle-seconds "$IDLE" --soak-seconds "$SOAK" 2>&1 | tee "$GITHUB_WORKSPACE/results/bridge/aot/run.log"
+      # The VM service does not exist in an AOT executable: the Dart heap columns come from a reduced
+      # run under the JIT with --enable-vm-service.
+      - name: Bridge baseline, JIT with the VM service (Dart heap, reduced matrix)
+        if: always() && steps.prepare.outcome == 'success'
+        working-directory: packages/fushi_twitch
+        env:
+          IDLE: ${{ inputs.idle_seconds }}
+        run: |
+          dart run --enable-vm-service=0 tool/bench_bridge.dart \
+            --lib "$GITHUB_WORKSPACE/native/fushi_twitch/target/release/libfushi_twitch.so" \
+            --out "$GITHUB_WORKSPACE/results/bridge/jit" \
+            --idle-seconds "$IDLE" --intervals 33 --windows 33 --rates 100,1000 \
+            --cold-runs 5 --warm-opens 50 2>&1 | tee "$GITHUB_WORKSPACE/results/bridge/jit/run.log"
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          print('### Layer 1: production bridge baseline (AOT, raw FFI path)\n')
+          cells = pathlib.Path('results/bridge/aot/bridge_cells.json')
+          if not cells.exists():
+              print('no result file (see the log)')
+          else:
+              data = json.loads(cells.read_text())
+              print('| mode | load | rate | window ms | interval ms | e2e p50 us | e2e p95 us | e2e p99 us | cpu % | rss peak kB | received/s | dropped |')
+              print('|---|---|---|---|---|---|---|---|---|---|---|---|')
+              for c in data.get('cells', []):
+                  if 'error' in c:
+                      print(f"| {c.get('mode')} | {c.get('load')} | {c.get('rate')} | {c.get('batch_window_ms')} | {c.get('dart_interval_ms')} | error | | | | | | |")
+                      continue
+                  e = c.get('e2e_us', {})
+                  print(f"| {c['mode']} | {c['load']} | {c['rate']} | {c['batch_window_ms']} | {c['dart_interval_ms']} | {e.get('p50')} | {e.get('p95')} | {e.get('p99')} | {c['cpu_pct']:.1f} | {c['rss_peak_kb']} | {c['received_per_s']:.1f} | {c['dropped_messages']} |")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: layer1-bridge
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ------------------------------------------------------------------------------------------
+  # Layer 2: A / B / B2 / C in isolation. Variant C needs the generated bridge code: if code
+  # generation fails the other three still run and C is reported as unavailable.
+  compare:
+    if: ${{ inputs.run_compare }}
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      BC: native/fushi_twitch/bench_compare
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: |
+            native/fushi_twitch -> target
+            native/fushi_twitch/bench_compare -> target
+          key: twitch-bench-compare
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - name: Build the plain production library (size reference)
+        working-directory: native/fushi_twitch
+        run: |
+          cargo build --release --locked
+          python3 verify_release_artifact.py --execute target/release/libfushi_twitch.so
+      # One cargo invocation per library: the variants never share a feature set or an allocator.
+      - name: Build the variants A, B and B2
+        working-directory: native/fushi_twitch/bench_compare
+        run: |
+          for package in transport_a transport_b transport_b2; do
+            cargo build --release -p "$package"
+          done
+      - name: Install flutter_rust_bridge_codegen 2.13.0
+        id: codegen_install
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev
+          url="https://github.com/fzyzcjy/flutter_rust_bridge/releases/download/v2.13.0/flutter_rust_bridge_codegen-x86_64-unknown-linux-gnu-v2.13.0.tgz"
+          mkdir -p "$RUNNER_TEMP/frb-codegen" "$HOME/.cargo/bin"
+          if curl -fsSL "$url" -o "$RUNNER_TEMP/frb-codegen/frb.tgz" && \
+             curl -fsSL "$url.sha256" -o "$RUNNER_TEMP/frb-codegen/frb.tgz.sha256"; then
+            expected=$(awk '{print $1}' "$RUNNER_TEMP/frb-codegen/frb.tgz.sha256")
+            echo "$expected  $RUNNER_TEMP/frb-codegen/frb.tgz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/frb-codegen/frb.tgz" -C "$RUNNER_TEMP/frb-codegen"
+            bin=$(find "$RUNNER_TEMP/frb-codegen" -maxdepth 3 -type f -name flutter_rust_bridge_codegen | head -n 1)
+            test -n "$bin"
+            install -m 0755 "$bin" "$HOME/.cargo/bin/flutter_rust_bridge_codegen"
+          else
+            cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked
+          fi
+          flutter_rust_bridge_codegen --version
+      - name: Generate the bridge code and build variant C
+        id: frb
+        if: steps.codegen_install.outcome == 'success'
+        continue-on-error: true
+        working-directory: native/fushi_twitch/bench_compare/dart
+        run: |
+          dart pub get
+          flutter_rust_bridge_codegen generate
+          cd ..
+          cargo build --release -p transport_c_frb
+      # The harness of A, B and B2 never imports the generated bridge code, so compiling it is the
+      # required gate; variant C is built and analyzed separately and may fail on its own.
+      - name: Resolve and compile the Dart harness (variants A, B, B2)
+        id: dartbuild
+        working-directory: native/fushi_twitch/bench_compare/dart
+        run: |
+          dart pub get
+          mkdir -p build
+          dart compile exe bin/run_compare.dart -o build/run_compare
+      - name: Analyze the Dart harness (A, B, B2)
+        if: always() && steps.dartbuild.outcome == 'success'
+        continue-on-error: true
+        working-directory: native/fushi_twitch/bench_compare/dart
+        run: dart analyze bin/run_compare.dart lib/src/common lib/src/runner lib/src/variants/driver.dart
+      - name: Compile variant C (generated bridge code)
+        id: cbuild
+        if: always() && steps.frb.outcome == 'success'
+        continue-on-error: true
+        working-directory: native/fushi_twitch/bench_compare/dart
+        run: |
+          dart analyze lib/src/variants/variant_c.dart bin/run_c.dart || echo "::warning::the analyzer reported issues in variant C"
+          dart compile exe bin/run_c.dart -o build/run_c
+      - name: Say what is unavailable
+        if: always()
+        run: |
+          if [ "${{ steps.cbuild.outcome }}" != "success" ]; then
+            echo "::warning::variant C is unavailable (codegen, its Rust build or its Dart build failed); A, B and B2 still run"
+          fi
+      - name: Export lists and sizes of every library
+        if: always() && steps.dartbuild.outcome == 'success'
+        run: |
+          mkdir -p results/compare/reports
+          cd "$BC/target/release"
+          for lib in libtransport_a.so libtransport_b.so libtransport_b2.so libtransport_c_frb.so; do
+            [ -f "$lib" ] || continue
+            nm -D --defined-only "$lib" | awk '{print $3}' | sort > "$GITHUB_WORKSPACE/results/compare/reports/exports_${lib%.so}.txt"
+          done
+          nm -D --defined-only "$GITHUB_WORKSPACE/native/fushi_twitch/target/release/libfushi_twitch.so" \
+            | awk '{print $3}' | sort > "$GITHUB_WORKSPACE/results/compare/reports/exports_libfushi_twitch.txt"
+          {
+            stat -c '%s %n' "$GITHUB_WORKSPACE/native/fushi_twitch/target/release/libfushi_twitch.so" libtransport_*.so
+            stat -c '%s %n' "$GITHUB_WORKSPACE/$BC/dart/build/"* 2>/dev/null || true
+          } > "$GITHUB_WORKSPACE/results/compare/reports/sizes.txt"
+          cat "$GITHUB_WORKSPACE/results/compare/reports/sizes.txt"
+      - name: verify (identical golden corpus through every variant)
+        id: verify
+        if: always() && steps.dartbuild.outcome == 'success'
+        working-directory: native/fushi_twitch/bench_compare/dart
+        run: |
+          flags="--skip-c"
+          if [ "${{ steps.cbuild.outcome }}" = "success" ]; then flags="--require-c --c-exe build/run_c"; fi
+          ./build/run_compare verify --lib-dir ../target/release --out "$GITHUB_WORKSPACE/results/compare" $flags
+      - name: stress (paused consumer, bursts, lost wakeups, reopen, shutdown)
+        id: stress
+        if: always() && steps.dartbuild.outcome == 'success'
+        working-directory: native/fushi_twitch/bench_compare/dart
+        run: |
+          flags="--skip-c"
+          if [ "${{ steps.cbuild.outcome }}" = "success" ]; then flags="--require-c --c-exe build/run_c"; fi
+          ./build/run_compare stress --lib-dir ../target/release --out "$GITHUB_WORKSPACE/results/compare" $flags
+      - name: bench (counterbalanced repetitions)
+        id: bench
+        if: always() && steps.dartbuild.outcome == 'success'
+        working-directory: native/fushi_twitch/bench_compare/dart
+        env:
+          REPS: ${{ inputs.repetitions }}
+          IDLE: ${{ inputs.idle_seconds }}
+        run: |
+          flags="--skip-c"
+          if [ "${{ steps.cbuild.outcome }}" = "success" ]; then flags="--c-exe build/run_c"; fi
+          ./build/run_compare bench --lib-dir ../target/release --out "$GITHUB_WORKSPACE/results/compare" \
+            --reps "$REPS" --idle-seconds "$IDLE" --load-seconds 4 \
+            --prod-lib "$GITHUB_WORKSPACE/native/fushi_twitch/target/release/libfushi_twitch.so" $flags
+      # JIT workers with the VM service: the only place the Dart heap can be read.
+      - name: vm-heap-probe
+        id: probe
+        if: always() && steps.dartbuild.outcome == 'success'
+        working-directory: native/fushi_twitch/bench_compare/dart
+        env:
+          IDLE: ${{ inputs.idle_seconds }}
+        run: |
+          flags="--skip-c"
+          if [ "${{ steps.cbuild.outcome }}" = "success" ]; then flags="--require-c"; fi
+          ./build/run_compare vm-heap-probe --lib-dir ../target/release --out "$GITHUB_WORKSPACE/results/compare" \
+            --idle-seconds "$IDLE" --dart "$(command -v dart)" $flags
+      - name: Collect the lock files
+        if: always()
+        run: |
+          mkdir -p results/compare/locks
+          cp "$BC/Cargo.lock" results/compare/locks/Cargo.lock || true
+          cp "$BC/dart/pubspec.lock" results/compare/locks/pubspec.lock || true
+          cp "$BC/dart/flutter_rust_bridge.yaml" results/compare/locks/ || true
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          base = pathlib.Path('results/compare')
+          print('### Layer 2: A / B / B2 / C transport comparison\n')
+          for name in ('verify', 'stress'):
+              path = base / f'{name}.json'
+              if not path.exists():
+                  print(f'- **{name}**: no result file')
+                  continue
+              data = json.loads(path.read_text())
+              print(f"- **{name}**: {'PASS' if data.get('ok') else 'FAIL'}")
+              if name == 'verify':
+                  for key, value in data.get('comparisons', {}).items():
+                      print(f'  - {key}: {value}')
+                  for key, value in data.get('variants', {}).items():
+                      if value.get('status') != 'ok':
+                          print(f"  - variant {key}: {value.get('status')}")
+              else:
+                  for row in data.get('rows', []):
+                      if row.get('status') != 'ok':
+                          print(f"  - {row.get('variant')} {row.get('scenario', '')}: {row.get('status')} {json.dumps(row.get('failed_checks', []))}")
+          summary = base / 'bench_summary.md'
+          if summary.exists():
+              print('\n#### Median over repetitions\n')
+              print(summary.read_text())
+          sizes = base / 'reports' / 'sizes.txt'
+          if sizes.exists():
+              print('\n#### Sizes (bytes)\n\n```')
+              print(sizes.read_text())
+              print('```')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: compare
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30

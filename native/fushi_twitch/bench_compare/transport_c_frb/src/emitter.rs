@@ -58,11 +58,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Signals the shutdown hook when the emitter task ends, whatever path it leaves by.
-struct DoneGuard(Sender<()>);
+struct DoneGuard {
+    ctx_id: u64,
+    gate: Arc<Gate>,
+    tx: Sender<()>,
+}
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
-        let _ = self.0.send(());
+        {
+            let mut map = lock(gates());
+            if map
+                .get(&self.ctx_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.gate))
+            {
+                map.remove(&self.ctx_id);
+            }
+        }
+        let _ = self.tx.send(());
     }
 }
 
@@ -73,6 +86,9 @@ where
     F: Fn(&TypedPollOutput, u64) -> bool + Send + Sync + 'static,
 {
     let ctx = lookup(ctx_id).ok_or_else(|| anyhow::anyhow!("unknown benchmark context"))?;
+    if ctx.is_closed() {
+        return Err(anyhow::anyhow!("benchmark context already closed"));
+    }
     let gate = Arc::new(Gate {
         ctx: ctx.clone(),
         credits: Semaphore::new(1),
@@ -91,9 +107,14 @@ where
     ctx.notifier
         .set_hook(Arc::new(move || wake.wake.notify_one()));
     let (done_tx, done_rx) = channel::<()>();
+    let done_gate = gate.clone();
     let task_gate = gate.clone();
     runtime().spawn(async move {
-        let _done = DoneGuard(done_tx);
+        let _done = DoneGuard {
+            ctx_id,
+            gate: done_gate,
+            tx: done_tx,
+        };
         run(task_gate, max_events, emit).await;
     });
     let hook_gate = gate;

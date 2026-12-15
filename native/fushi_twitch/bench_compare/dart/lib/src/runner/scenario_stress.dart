@@ -3,6 +3,8 @@
 /// orchestrator turns a failed check into a non-zero exit code.
 library;
 
+import 'dart:typed_data';
+
 import '../common/metrics.dart';
 import '../common/native.dart';
 import '../variants/driver.dart';
@@ -18,6 +20,25 @@ const int _stallGrowthLimitKb = 64 * 1024;
 /// Allocator noise tolerated in the second half of the shutdown cycles (a per-cycle leak of
 /// 3 KiB or more would exceed it over ten cycles).
 const int _liveBytesNoise = 32 * 1024;
+
+/// Sink so the AOT compiler cannot elide [_nudgeDartGc] allocations.
+int _nudgeDartGcSink = 0;
+
+/// Allocates and discards short-lived Dart-heap buffers (0 bytes in Rust) so
+/// the Dart VM runs GC finalizers on unreachable `ExternalTypedData` buffers
+/// (such as FRB's `allo-isolate` zero-copy `Vec<u8>` frames) before reading
+/// Rust's global allocator counter. True Rust leaks remain uncollected.
+Future<void> _nudgeDartGc() async {
+  final ring = List<Uint8List?>.filled(16, null);
+  for (var i = 0; i < 96; i++) {
+    final chunk = Uint8List(512 * 1024);
+    chunk[0] = i & 0xFF;
+    ring[i & 15] = chunk;
+    _nudgeDartGcSink ^= chunk[0];
+  }
+  ring.fillRange(0, ring.length, null);
+  await Future<void>.delayed(const Duration(milliseconds: 50));
+}
 
 // ------------------------------------------------------------------------------- paused
 
@@ -425,24 +446,35 @@ Future<Map<String, Object?>> runShutdown(
   errors.clear();
   final baseline = await settledProc();
   final namedBaseline = threadNames();
+  final allocBaselinePreGc = lib.processAlloc();
+  await _nudgeDartGc();
   final allocBaseline = lib.processAlloc();
   final half = cycles ~/ 2;
   for (var i = 0; i < half; i++) {
     await cycle();
   }
+  final allocMidPreGc = lib.processAlloc();
+  await _nudgeDartGc();
   final allocMid = lib.processAlloc();
   for (var i = half; i < cycles; i++) {
     await cycle();
   }
   final settled = await settledProc(const Duration(milliseconds: 500));
   final namedEnd = threadNames();
+  final allocEndPreGc = lib.processAlloc();
+  await _nudgeDartGc();
   final allocEnd = lib.processAlloc();
+  final liveGrowthPreGc =
+      _i(allocEndPreGc, 'live_bytes') - _i(allocBaselinePreGc, 'live_bytes');
+  final liveGrowthSecondHalfPreGc =
+      _i(allocEndPreGc, 'live_bytes') - _i(allocMidPreGc, 'live_bytes');
   final liveGrowth =
       _i(allocEnd, 'live_bytes') - _i(allocBaseline, 'live_bytes');
   // The second half only: capacity growth of registries happens in the warm-up and the first
   // cycles, a real per-cycle leak keeps growing.
   final liveGrowthSecondHalf =
       _i(allocEnd, 'live_bytes') - _i(allocMid, 'live_bytes');
+  final activeContextsAfter = _i(allocEnd, 'active_contexts');
 
   checks.expect(
     'no exception in $cycles cycles',
@@ -473,7 +505,13 @@ Future<Map<String, Object?>> runShutdown(
   checks.expect(
     'Rust live bytes settled (second half of the cycles)',
     liveGrowthSecondHalf <= _liveBytesNoise,
-    'second half grew $liveGrowthSecondHalf bytes, all cycles $liveGrowth bytes',
+    'post-GC second half grew $liveGrowthSecondHalf bytes, all cycles $liveGrowth bytes '
+        '(pre-GC second half $liveGrowthSecondHalfPreGc, all $liveGrowthPreGc bytes)',
+  );
+  checks.expect(
+    'no benchmark context left registered',
+    activeContextsAfter == 0,
+    'active_contexts: $activeContextsAfter',
   );
   return {
     'scenario': 'shutdown',
@@ -489,6 +527,9 @@ Future<Map<String, Object?>> runShutdown(
     'named_threads_after': namedEnd,
     'rust_live_bytes_growth': liveGrowth,
     'rust_live_bytes_growth_second_half': liveGrowthSecondHalf,
+    'rust_live_bytes_growth_pre_gc': liveGrowthPreGc,
+    'rust_live_bytes_growth_second_half_pre_gc': liveGrowthSecondHalfPreGc,
+    'active_contexts_after': activeContextsAfter,
     'errors': errors,
   };
 }

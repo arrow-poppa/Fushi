@@ -148,6 +148,7 @@ pub fn alloc_json() -> *mut c_char {
             "bytes_allocated": a.bytes_allocated,
             "live_bytes": a.live_bytes,
             "peak_live_bytes": a.peak_live_bytes,
+            "active_contexts": crate::driver::active_context_count(),
             "golden_phases": corpus::GOLDEN_PHASES,
             "now_us": now_us(),
         })

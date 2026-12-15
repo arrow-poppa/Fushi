@@ -173,6 +173,10 @@ impl Notifier {
 
     /// Variant C: a callback that wakes the emitter task (already coalescing by itself).
     pub fn set_hook(&self, hook: Hook) {
+        let slot = lock(&self.slot);
+        if slot.closed {
+            return;
+        }
         *lock(&self.hook) = Some(hook);
         self.has_hook.store(true, Release);
     }
@@ -274,7 +278,7 @@ pub struct Ctx {
     closed: AtomicBool,
     producer: Mutex<Option<Producer>>,
     generator: Mutex<SyntheticGenerator>,
-    hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    hooks: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, Arc<Ctx>>> {
@@ -286,6 +290,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn lookup(id: u64) -> Option<Arc<Ctx>> {
     lock(registry()).get(&id).cloned()
+}
+
+pub fn active_context_count() -> usize {
+    lock(registry()).len()
 }
 
 impl Ctx {
@@ -313,7 +321,7 @@ impl Ctx {
             closed: AtomicBool::new(false),
             producer: Mutex::new(None),
             generator: Mutex::new(SyntheticGenerator::new(seed)),
-            hooks: Mutex::new(Vec::new()),
+            hooks: Mutex::new(Some(Vec::new())),
         });
         lock(registry()).insert(ctx.id, ctx.clone());
         ctx
@@ -331,9 +339,22 @@ impl Ctx {
         self.generation.load(Acquire)
     }
 
-    /// Runs `hook` once during [`shutdown`](Self::shutdown), after the producer stopped.
+    /// Runs `hook` once during [`shutdown`](Self::shutdown), after the producer stopped,
+    /// or immediately if this context has already shut down.
     pub fn add_shutdown_hook(&self, hook: Box<dyn FnOnce() + Send>) {
-        lock(&self.hooks).push(hook);
+        let immediate = {
+            let mut slot = lock(&self.hooks);
+            match slot.as_mut() {
+                Some(hooks) => {
+                    hooks.push(hook);
+                    None
+                }
+                None => Some(hook),
+            }
+        };
+        if let Some(hook) = immediate {
+            hook();
+        }
     }
 
     /// True while something is queued or latched, i.e. a poll can still produce events.
@@ -507,7 +528,7 @@ impl Ctx {
         }
         self.notifier.close();
         self.stop_producer();
-        let hooks: Vec<Box<dyn FnOnce() + Send>> = std::mem::take(&mut *lock(&self.hooks));
+        let hooks = lock(&self.hooks).take().unwrap_or_default();
         for hook in hooks {
             hook();
         }

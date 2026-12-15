@@ -12,10 +12,6 @@ typedef _CloseD = void Function(Pointer<Void>);
 /// native handle was released.
 const String _workerClosed = 'ftw_closed';
 
-/// Sent instead of the hello when the worker could not load the library or
-/// open a handle: there is nothing to close in that case.
-const String _workerFailed = 'ftw_failed';
-
 /// Sentinel for a worker that stayed silent for the whole grace.
 final Object _noHello = Object();
 
@@ -37,39 +33,34 @@ String _libraryName() => Platform.isWindows
 /// isolate exited.
 enum BridgeLifecycleState { idle, starting, open, closing, closed, crashed }
 
-/// The worker owns the native handle and runs every blocking `ftw_call`, so no
+/// The worker runs every blocking `ftw_call` and the one `ftw_close`, so no
 /// command ever blocks the UI isolate. Messages are `(id, jsonText)` in and
 /// `(id, decodedJson)` out; the id lets responses be matched without relying
 /// on arrival order.
 ///
-/// Handle ownership: this isolate is the EXCLUSIVE owner of `ftw_open` and
-/// `ftw_close` while it lives. `null` in means "close": the worker calls
-/// `ftw_close` and then sends [_workerClosed] before it exits. [_workerFailed]
-/// out means the worker could not start; `null` is only ever sent by the VM
-/// when the isolate exits. A worker that dies without confirming is reaped by
-/// the bridge afterwards (see `_Bridge._reapCrashedHandle`): the native handle
-/// is an opaque token, so closing it again is harmless.
+/// Handle ownership: the MAIN isolate opens the handle (`ftw_open`, a cheap
+/// registry insert) before it spawns this worker and passes the token in, so
+/// the bridge always knows every handle that exists: there is no window in
+/// which a handle is open and nobody could reclaim it. From then on this
+/// isolate is the EXCLUSIVE closer while it lives: `null` in means "close", the
+/// worker calls `ftw_close` and then sends [_workerClosed] before it exits. The
+/// hello is the worker's own `SendPort`. A worker that dies, or that cannot even
+/// start listening, exits WITHOUT [_workerClosed]; the bridge then reaps the
+/// handle by its token from a throw-away isolate (see
+/// `_Bridge._reapCrashedHandle`): the token is opaque and `ftw_close` is
+/// idempotent, so closing it again is harmless.
 ///
-/// Besides the cancel entry point, the worker hands the native handle's address
-/// to the main isolate, which only BORROWS it for `ftw_poll_events` while the
+/// The main isolate only BORROWS the handle for `ftw_poll_events` while the
 /// bridge is `open`. That call is thread-safe in the core. The main isolate
 /// stops polling before it asks the worker to close the handle.
 ///
 /// None of the lookups below is a leaf call: `ftw_call` can run for seconds,
 /// and a leaf call would block the isolate's safepoints for all of that time.
-void _worker((SendPort, String?) args) {
-  final (out, path) = args;
-  // Hoisted so the failure path can release a handle that was opened but never
-  // reached the listener that normally closes it.
-  Pointer<Void> handle = nullptr;
-  _CloseD? closeFn;
-  var listening = false;
+void _worker((SendPort, String?, int) args) {
+  final (out, path, handleAddress) = args;
+  ReceivePort? input;
   try {
     final dylib = DynamicLibrary.open(path ?? _libraryName());
-    final open = dylib
-        .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
-          'ftw_open',
-        );
     final call = dylib
         .lookupFunction<
           Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>),
@@ -77,19 +68,11 @@ void _worker((SendPort, String?) args) {
         >('ftw_call');
     final release = dylib.lookupFunction<_FreeC, _FreeD>('ftw_free');
     final close = dylib.lookupFunction<_CloseC, _CloseD>('ftw_close');
-    closeFn = close;
-    final cancel = dylib.lookup<NativeFunction<_CancelC>>('ftw_cancel').address;
-    // Fail closed on a library that lacks the poll entry point.
-    dylib.lookup<NativeFunction<_PollC>>('ftw_poll_events');
-    handle = open();
-    if (handle == nullptr) {
-      out.send(_workerFailed);
-      return;
-    }
-    final opened = handle;
-    final input = ReceivePort();
-    out.send((input.sendPort, cancel, opened.address));
-    input.listen((dynamic message) {
+    final opened = Pointer<Void>.fromAddress(handleAddress);
+    final port = ReceivePort();
+    input = port;
+    out.send(port.sendPort);
+    port.listen((dynamic message) {
       if (message == null) {
         // The one and only `ftw_close`. It returns after the core drained the
         // calls that were already admitted, so the confirmation below means
@@ -101,7 +84,7 @@ void _worker((SendPort, String?) args) {
         } catch (_) {
           // No confirmation.
         } finally {
-          input.close();
+          port.close();
         }
         return;
       }
@@ -125,17 +108,11 @@ void _worker((SendPort, String?) args) {
       }
       out.send((id, reply));
     });
-    listening = true;
   } catch (_) {
-    if (!listening && handle != nullptr) {
-      // Opened, but nothing is going to listen for the close request.
-      try {
-        closeFn?.call(handle);
-      } catch (_) {
-        // The bridge reaps it by address if it learned the address.
-      }
-    }
-    out.send(_workerFailed);
+    // Nothing is going to listen for a close request. Exit cleanly and WITHOUT
+    // [_workerClosed]: the bridge sees an exit it never confirmed and reaps the
+    // handle it opened, idempotently.
+    input?.close();
   }
 }
 
@@ -155,6 +132,33 @@ bool _reapNativeHandle(String? path, int address) {
 Future<bool> _reapInIsolate(String? path, int address) =>
     Isolate.run(() => _reapNativeHandle(path, address));
 
+/// Reclaims the handle of a worker that never existed (the spawn itself
+/// failed). The handle was never used, so `ftw_close` has nothing to drain and
+/// returns at once; if even a throw-away isolate cannot be started (the same
+/// resource exhaustion that failed the spawn), closing it right here is the
+/// only way not to leak it.
+Future<bool> _reclaimUnspawnedHandle(String? path, int address) async {
+  try {
+    return await _reapInIsolate(path, address);
+  } catch (_) {
+    try {
+      return _reapNativeHandle(path, address);
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
+/// What [_Bridge._openHandle] hands back: the open handle and the entry points
+/// the main isolate keeps for polling and cancellation.
+final class _OpenedHandle {
+  const _OpenedHandle(this.handle, this.poll, this.free, this.cancel);
+  final Pointer<Void> handle;
+  final _PollD poll;
+  final _FreeD free;
+  final void Function(int, int) cancel;
+}
+
 final class _Bridge {
   _Bridge(
     this.path, {
@@ -168,6 +172,14 @@ final class _Bridge {
 
   /// Called once, synchronously, when an `open` worker dies unexpectedly.
   final void Function(_Bridge)? onCrash;
+
+  /// Test-only: spawn the worker paused, so it can be killed before it ran a
+  /// single line (the "pre-hello" crash). Set before [start].
+  bool debugPauseBeforeHello = false;
+
+  /// Test-only: make the next [start] behave as if `Isolate.spawn` threw, after
+  /// the handle was already opened. Set before [start].
+  bool debugFailSpawn = false;
 
   BridgeLifecycleState _state = BridgeLifecycleState.idle;
   BridgeLifecycleState get state => _state;
@@ -197,6 +209,10 @@ final class _Bridge {
   final Completer<Object?> _hello = Completer<Object?>();
   final Completer<bool> _teardown = Completer<bool>();
   final Completer<void> _terminated = Completer<void>();
+
+  /// Completes right after `Isolate.spawn` returned (or failed): from then on
+  /// the worker isolate exists, possibly still paused at its first instruction.
+  final Completer<void> _spawned = Completer<void>();
   Future<void>? _closingFuture;
   Future<void>? _reapFuture;
   bool _exited = false;
@@ -207,8 +223,10 @@ final class _Bridge {
   /// The close request (`null`) was sent to the worker: it is sent only once.
   bool _closeSent = false;
 
-  /// Address of the native handle, recorded synchronously when the hello
-  /// arrives (before anything can await). Consumed by the reaper.
+  /// Address of the native handle, recorded synchronously by [start] right
+  /// after `ftw_open` returned, before anything can await and before any worker
+  /// exists. Consumed (and zeroed) by whoever reclaims it: the reaper after an
+  /// unconfirmed worker exit, or [start] itself when the spawn fails.
   int _openedHandleAddress = 0;
 
   /// Native worker id from `init`, kept for cooperative cancellation even
@@ -227,6 +245,10 @@ final class _Bridge {
   /// spawned) and, after a crash, once the reaper finished.
   Future<void> get whenWorkerTerminated => _terminated.future;
 
+  /// [whenWorkerTerminated] already completed: nothing of this bridge is left
+  /// running or waiting to be reclaimed.
+  bool get isTerminated => _terminated.isCompleted;
+
   /// Completes with `true` when the worker confirmed `ftw_close` before it
   /// exited, and with `false` when it died or exited without that proof.
   Future<bool> get workerExitedCleanly =>
@@ -237,29 +259,59 @@ final class _Bridge {
       throw const TwitchException('closed');
     }
     _state = BridgeLifecycleState.starting;
-    final port = ReceivePort();
-    _port = port;
-    port.listen(_onMessage);
+    // The handle is opened HERE, synchronously, before the worker exists. From
+    // this point the bridge knows every handle there is, so a worker that never
+    // says hello (a crash at its first instruction, a failed spawn) can never
+    // leave a handle that nobody is able to reclaim. Nothing below awaits until
+    // the address is recorded.
+    final _OpenedHandle opened;
     try {
-      _isolate = await Isolate.spawn(
-        _worker,
-        (port.sendPort, path),
-        onExit: port.sendPort,
-        onError: port.sendPort,
-        errorsAreFatal: true,
-      );
+      opened = _openHandle();
     } catch (_) {
       _noHandle();
       throw const TwitchException('native');
     }
-    final first = await _hello.future;
-    if (first is! (SendPort, int, int)) {
-      // The worker could not load the library or open a handle; it exits by
-      // itself and there is nothing to close.
-      if (_state == BridgeLifecycleState.starting) _noHandle();
+    if (opened.handle == nullptr) {
+      _noHandle();
       throw const TwitchException('native');
     }
-    final (sender, cancelAddress, handleAddress) = first;
+    _openedHandleAddress = opened.handle.address;
+    // Kept ready for the borrowed poll and for cancellation; `_handle` stays
+    // null until the bridge is `open`, so a poll can never run while starting.
+    _poll = opened.poll;
+    _free = opened.free;
+    _signal = opened.cancel;
+    final port = ReceivePort();
+    _port = port;
+    port.listen(_onMessage);
+    try {
+      if (debugFailSpawn) throw StateError('injected spawn failure');
+      _isolate = await Isolate.spawn(
+        _worker,
+        (port.sendPort, path, _openedHandleAddress),
+        onExit: port.sendPort,
+        onError: port.sendPort,
+        errorsAreFatal: true,
+        paused: debugPauseBeforeHello,
+      );
+    } catch (_) {
+      await _failSpawn();
+      throw const TwitchException('native');
+    }
+    if (!_spawned.isCompleted) _spawned.complete();
+    final first = await _hello.future;
+    if (first is! SendPort) {
+      // The worker died, or could not even start listening, before it said
+      // hello. Its exit is what reclaims the handle (see `_onExit`).
+      throw TwitchException(
+        _state == BridgeLifecycleState.crashed
+            ? 'worker_crashed'
+            : _closeRequested
+            ? 'closed'
+            : 'native',
+      );
+    }
+    final sender = first;
     if (_closeRequested || _state != BridgeLifecycleState.starting) {
       // A close raced this start: finish what it began. The worker is the only
       // one allowed to release the handle, and it is asked exactly once.
@@ -272,15 +324,9 @@ final class _Bridge {
       );
     }
     _sender = sender;
-    _signal = Pointer<NativeFunction<_CancelC>>.fromAddress(
-      cancelAddress,
-    ).asFunction<void Function(int, int)>();
-    _handle = Pointer<Void>.fromAddress(handleAddress);
+    _handle = Pointer<Void>.fromAddress(opened.handle.address);
     _state = BridgeLifecycleState.open;
     try {
-      final dylib = DynamicLibrary.open(path ?? _libraryName());
-      _poll = dylib.lookupFunction<_PollC, _PollD>('ftw_poll_events');
-      _free = dylib.lookupFunction<_FreeC, _FreeD>('ftw_free');
       final init = _asJson(await invoke({'op': 'init'}));
       final data = init['data'];
       final workerId = data is Map ? _i(_asJson(data)['id']) : 0;
@@ -305,29 +351,77 @@ final class _Bridge {
     }
   }
 
-  /// No handle exists (the worker never opened one): nothing is left to close.
+  /// Loads the library, resolves every entry point the bridge and its worker
+  /// need (so a library that lacks one is rejected BEFORE a handle exists) and
+  /// opens the handle on the calling isolate.
+  _OpenedHandle _openHandle() {
+    final dylib = DynamicLibrary.open(path ?? _libraryName());
+    final open = dylib
+        .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
+          'ftw_open',
+        );
+    final poll = dylib.lookupFunction<_PollC, _PollD>('ftw_poll_events');
+    final free = dylib.lookupFunction<_FreeC, _FreeD>('ftw_free');
+    final cancel = dylib.lookupFunction<_CancelC, void Function(int, int)>(
+      'ftw_cancel',
+    );
+    // Looked up again by the worker; checked here so that a library without
+    // them fails before anything is opened.
+    dylib.lookup<
+      NativeFunction<Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>)>
+    >('ftw_call');
+    dylib.lookup<NativeFunction<_CloseC>>('ftw_close');
+    return _OpenedHandle(open(), poll, free, cancel);
+  }
+
+  /// `Isolate.spawn` failed after the handle was opened: no worker exists, so
+  /// nobody else can close it. Reclaim it off this isolate and settle the
+  /// bridge as closed; the confirmation is the reclamation itself.
+  Future<void> _failSpawn() async {
+    final address = _openedHandleAddress;
+    _openedHandleAddress = 0;
+    var reclaimed = false;
+    if (address != 0) {
+      try {
+        reclaimed = await _reclaimUnspawnedHandle(path, address);
+      } catch (_) {
+        reclaimed = false;
+      }
+    }
+    _exited = true;
+    _state = BridgeLifecycleState.closed;
+    _confirmed = reclaimed;
+    _poll = null;
+    _free = null;
+    _signal = null;
+    _releasePort();
+    _failPending(const {'error': 'closed'});
+    if (!_teardown.isCompleted) _teardown.complete(reclaimed);
+    if (!_hello.isCompleted) _hello.complete(null);
+    if (!_spawned.isCompleted) _spawned.complete();
+    if (!_terminated.isCompleted) _terminated.complete();
+  }
+
+  /// No handle exists (the library could not be loaded or `ftw_open` answered
+  /// null): nothing is left to close.
   void _noHandle() {
     _state = BridgeLifecycleState.closed;
     _confirmed = true;
+    // No isolate was ever spawned either.
+    _exited = true;
     _failPending(const {'error': 'closed'});
-    if (_isolate == null || _exited) {
-      _exited = true;
-      _releasePort();
-      if (!_terminated.isCompleted) _terminated.complete();
-    }
-    // Otherwise the port stays until the failed worker's exit is observed.
+    _releasePort();
     if (!_teardown.isCompleted) _teardown.complete(true);
+    if (!_spawned.isCompleted) _spawned.complete();
+    if (!_terminated.isCompleted) _terminated.complete();
   }
 
   void _onMessage(dynamic message) {
     if (!_hello.isCompleted) {
-      // The first message decides the start: a hello carries the handle, a
-      // failure tag means no handle exists, and an exit or an error before the
-      // hello is a worker that died while starting.
-      if (message is (SendPort, int, int)) {
-        // Recorded before anything can await, so a reaper always knows the
-        // handle that exists.
-        _openedHandleAddress = message.$3;
+      // The first message decides the start: the hello is the worker's own
+      // port, and an exit or an error before it is a worker that died while
+      // starting (its handle is reclaimed from the exit, see `_onExit`).
+      if (message is SendPort) {
         _hello.complete(message);
         return;
       }
@@ -336,8 +430,6 @@ final class _Bridge {
         _onExit();
       } else if (message is List<Object?>) {
         _crash();
-      } else if (message == _workerFailed) {
-        _noHandle();
       }
       return;
     }
@@ -546,21 +638,17 @@ final class _Bridge {
         _failPending(const {'error': 'closed'});
         return;
       }
-      if (hello is (SendPort, int, int)) {
-        if (_state == BridgeLifecycleState.starting) {
-          _openedHandleAddress = hello.$3;
-          _state = BridgeLifecycleState.closing;
-          if (!_closeSent) {
-            _closeSent = true;
-            hello.$1.send(null);
-          }
-          // Fall through: the confirmation and the exit are awaited below,
-          // exactly like for an open bridge.
+      if (hello is SendPort && _state == BridgeLifecycleState.starting) {
+        _state = BridgeLifecycleState.closing;
+        if (!_closeSent) {
+          _closeSent = true;
+          hello.send(null);
         }
-      } else if (_state == BridgeLifecycleState.starting) {
-        // The worker failed before it had a handle.
-        _noHandle();
+        // Fall through: the confirmation and the exit are awaited below,
+        // exactly like for an open bridge.
       }
+      // Otherwise the worker died before it said hello (the state is already
+      // `crashed`), or the spawn failed (`closed`): handled below.
     }
     switch (_state) {
       case BridgeLifecycleState.idle:
@@ -575,12 +663,11 @@ final class _Bridge {
         await _terminated.future.timeout(remaining(), onTimeout: () {});
         return;
       case BridgeLifecycleState.crashed:
-        // The reaper runs once the exit is observed; wait for it, boundedly.
+        // The reaper runs once the exit is observed; wait for it (and
+        // `_terminated`, which settles immediately after it finishes),
+        // boundedly.
         _failPending(const {'error': 'closed'});
-        await (_reapFuture ?? _terminated.future).timeout(
-          remaining(),
-          onTimeout: () {},
-        );
+        await _terminated.future.timeout(remaining(), onTimeout: () {});
         return;
       case BridgeLifecycleState.starting:
         return;
@@ -624,14 +711,21 @@ final class _Bridge {
     if (!exited) closeTimedOut = true;
   }
 
+  /// Test-only: waits until the worker isolate exists (it may still be paused
+  /// at its first instruction, see [debugPauseBeforeHello]).
+  Future<void> debugWaitForWorkerSpawned() => _spawned.future;
+
   /// Test-only: forcefully terminates the worker isolate without calling
-  /// close(). The native handle is deliberately left allocated, exactly as in
+  /// close(), while it is `starting` (also paused before its first line) or
+  /// `open`. The native handle is deliberately left allocated, exactly as in
   /// a real crash; the reaper reclaims it once the exit is observed, and this
   /// completes after that.
   Future<void> debugTerminateWorkerForTest() async {
     final isolate = _isolate;
-    if (isolate == null || _state != BridgeLifecycleState.open) {
-      throw StateError('no open worker isolate to terminate');
+    if (isolate == null ||
+        (_state != BridgeLifecycleState.open &&
+            _state != BridgeLifecycleState.starting)) {
+      throw StateError('no starting or open worker isolate to terminate');
     }
     isolate.kill(priority: Isolate.immediate);
     await _terminated.future;

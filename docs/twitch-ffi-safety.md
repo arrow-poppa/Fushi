@@ -3,14 +3,18 @@
 Scope: `native/fushi_twitch` (Rust C ABI) and `packages/fushi_twitch` (pure-Dart `dart:ffi` bridge).
 This page is the contract between the two sides, the audit trail for every `unsafe` block, and the
 list of what is checked, how, and what is **not** proven. It describes the state after the
-independent-audit remediation: opaque handle registry, strict Dart shutdown confirmation, crash
-reaper, isolated loom crate and a scoped TSan suppression.
+independent-audit remediation (opaque handle registry, strict Dart shutdown confirmation, crash
+reaper, isolated loom crate, a scoped TSan suppression) **and** the final hardening batch that
+followed it: the handle is opened on the main isolate before the worker is spawned (no pre-hello
+leak, spawn failures are reclaimed), runtime teardown is counted honestly, handle tokens never wrap,
+and the Dart client tracks retired bridges in a bounded list.
 
 > **Evidence status.** Everything below was implemented under a compile-in-CI-only rule: no
-> `cargo build/test/clippy`, `flutter test` or `dart analyze` was run on the authoring machine. Every
-> result is therefore `PENDING CI EXECUTION` (section 6). A statement such as "the harness asserts X"
-> means the assertion is written, not that it has passed. Passing CI is evidence, not a proof of
-> memory safety (section 5.3).
+> `cargo build/test/clippy`, `flutter test` or `dart analyze` was run on the authoring machine. The
+> remediation batch has CI evidence (section 6, commit `12f7df1b9d`); the final hardening batch is
+> `PENDING CI EXECUTION` (section 6.1). A statement such as "the harness asserts X" means the assertion
+> is written, not that it has passed. Passing CI is evidence, not a proof of memory safety
+> (section 5.3).
 
 Milestone 1.5b (Criterion and Dart-to-Rust throughput benchmarks) is a separate piece of work and is
 not part of this page.
@@ -22,7 +26,7 @@ library that exports fewer, more, or any audit symbol.
 
 | Symbol | Ownership | Pointer requirements | Null behaviour | Recoverable misuse | Undefined behaviour |
 |---|---|---|---|---|---|
-| `ftw_open() -> *mut Worker` | Returns an **opaque handle token** (a non-zero, monotonically allocated integer without provenance, minted with `without_provenance_mut`); the registry owns the `Arc<Worker>` behind it until `ftw_close`. | None: the value is never dereferenced, so alignment and validity do not apply. Dart keeps it as an address. | Returns **null** when the runtime or core cannot be built. There is no error channel before a worker exists. | Calling it repeatedly (each call is independent). | None for the caller. |
+| `ftw_open() -> *mut Worker` | Returns an **opaque handle token** (a non-zero integer without provenance, minted with `without_provenance_mut`, allocated monotonically and **never reused or wrapped** for the life of the process); the registry owns the `Arc<Worker>` behind it until `ftw_close`. | None: the value is never dereferenced, so alignment and validity do not apply. Dart keeps it as an address. | Returns **null** when the runtime or core cannot be built, and (fail closed, theoretical) when the token space is exhausted. There is no error channel before a worker exists. | Calling it repeatedly (each call is independent). | None for the caller. |
 | `ftw_call(worker, input) -> *mut c_char` | The returned `CString` is owned by the caller until `ftw_free`. `input` stays owned by the caller. | `worker` may be **any value**: it is only looked up in the registry. `input` must be NUL-terminated, readable, and unmodified for the duration of the call. | `worker == null` or `input == null` returns a **heap error envelope** `{"error":"invalid_request"}`. The caller must free it. | Non-JSON or invalid UTF-8 inside a valid buffer (`invalid_request`), input over 8 MiB (`size`), a closing, closed, repeated or made-up `worker` (`closed`), a panic in a command (`internal`). | `input` not NUL-terminated or unreadable; freeing the reply twice or with another allocator. |
 | `ftw_poll_events(worker, max_events) -> *mut c_char` | Same as `ftw_call`: owned by the caller until `ftw_free`. | Same `worker` rules (any value). May run on a different thread than `ftw_call`, also while another thread closes the worker. | `worker == null`, a closing, closed or made-up worker and a contained panic return **null**, not an envelope. | Polling a closing or closed worker (null). | Freeing the reply twice or with another allocator. |
 | `ftw_cancel(id, generation)` | No pointers. | None. | Not applicable. | Any `id`, from any thread; an unknown or closed id is a no-op. | None. |
@@ -67,12 +71,22 @@ stateDiagram-v2
 ```
 
 * `src/lib.rs` owns `static WORKERS: LazyLock<RwLock<HashMap<usize, Arc<Worker>>>>` and
-  `static NEXT_HANDLE: AtomicUsize` (starts at 1; `0` is the null handle). `ftw_open` wraps the worker
-  in an `Arc`, takes the write lock, picks the next token that is not zero and not present, inserts
-  it and returns `std::ptr::without_provenance_mut::<Worker>(token)`. Helpers: `lookup_worker`
+  `static NEXT_HANDLE: AtomicUsize` (starts at 1; `0` is the null handle). `register_worker` first
+  takes its token from `allocate_token_from(&NEXT_HANDLE)`, which is a `fetch_update` with
+  `checked_add(1)`: the counter only moves forward and, once it reaches `usize::MAX`, answers `None`
+  **forever** instead of wrapping to `0` (the null handle) or to a token that a long-closed worker
+  once had. The token is taken *before* the registry lock, so a refused registration drops its worker
+  outside the lock. With a token, `register_worker` wraps the worker in an `Arc`, takes the write lock,
+  inserts it and returns `std::ptr::without_provenance_mut::<Worker>(token)`. When no token is left
+  it **fails closed**: the worker is dropped (its runtime is shut down and counted, its `CANCEL` entry
+  is removed, it is never counted as open) and `ftw_open` returns null. Because tokens are never
+  reused, the former "skip a token that is still present" probe is gone. Helpers: `lookup_worker`
   (null returns `None` before any lock; otherwise read lock and clone the `Arc`) and `remove_worker`
-  (null returns `None`; otherwise write lock and remove). Lock poisoning is ignored on purpose
-  (`unwrap_or_else(PoisonError::into_inner)`): the map is always consistent.
+  (null returns `None`; otherwise write lock and remove; a successful removal is the *invalidation*
+  of the handle). Lock poisoning is ignored on purpose (`unwrap_or_else(PoisonError::into_inner)`):
+  the map is always consistent. Unit tests: `allocate_token_from(&AtomicUsize::new(usize::MAX - 1))`
+  yields `Some(usize::MAX - 1)` and then `None` for good, and a registration with an exhausted
+  counter returns null and leaves no `CANCEL` entry behind.
 * `src/lifecycle.rs` keeps the state (low two bits: `OPEN=0`, `CLOSING=1`, `CLOSED=2`) **and** the
   total in-flight operation count (`<< 2`) in one `AtomicUsize`. Admission is one `fetch_add` and
   `Open -> Closing` is a compare-and-swap loop on the same word, so there is no window between "check
@@ -100,17 +114,52 @@ stateDiagram-v2
   async context, and the last reference may be released from one, so when
   `Handle::try_current()` succeeds the `shutdown_timeout(CLOSE_GRACE)` is handed to a short-lived
   `fushi-twitch-rt-drop` thread that is not joined (falling back to `shutdown_background` if no thread
-  can be spawned); otherwise it is a plain synchronous `shutdown_timeout`.
+  can be spawned); otherwise it is a plain synchronous `shutdown_timeout`. It only calls
+  `audit::closed()` for a worker that `register_worker` counted as open (`Worker.registered`), so a
+  worker that was refused a token cannot unbalance the counters.
+
+#### 2.1.1 Honest runtime teardown accounting
+
+Returning from `Runtime::shutdown_timeout(grace)` (or from `shutdown_background()`) is **not** proof
+that a runtime is gone: `shutdown_timeout` returns both when everything stopped and when the grace ran
+out with tasks or blocking threads still alive, and `shutdown_background` returns without waiting for
+anything. The audit build therefore counts runtime *threads* instead of trusting the call:
+`Worker::new` installs `on_thread_start` / `on_thread_stop` hooks on its runtime that move a
+per-worker gauge and the process-wide `liveRuntimeThreads` (audit builds wait, bounded, until the two
+worker threads are counted, so the gauges are exact from the first reading; a production build
+compiles all of it to nothing). Each shutdown then gets one verdict (`Shutdown`):
+
+| Verdict | When | Counters |
+|---|---|---|
+| `Completed` | `shutdown_timeout(grace)` returned **inside** `grace` and every runtime thread of that worker is stopped (a bounded settle of up to 150 ms polls the gauge) | `totalRuntimeShutdownCompleted` |
+| `Unconfirmed` | the call took the whole grace, or a runtime thread was still alive afterwards | `totalRuntimeShutdownUnconfirmed` |
+| `Background` | `shutdown_background()` was the only option (no offload thread could be spawned) | `backgroundRuntimeDrops` **and** `totalRuntimeShutdownUnconfirmed`, never `Completed` |
+
+The stages of one worker are separately observable through `__audit_stats` (names as in the JSON):
+`registeredHandles` (current registry size) and `totalInvalidations` (handles removed by `ftw_close`);
+`drainingWorkers` (`liveWorkers - registeredHandles`: removed from the registry but not torn down,
+because an admitted operation still holds the worker); `totalRuntimesBuilt`;
+`totalRuntimeShutdownRequested` (`Worker::drop` asked the runtime to stop); then `Completed` or
+`Unconfirmed`/`Background`; and `liveRuntimeThreads`. Every requested shutdown ends in exactly one
+verdict, which `abi_safety` asserts for every audited scenario. `tests/abi_safety.rs` also pins the
+three lifecycle stages explicitly with a non-cancellable `oauth_device_start` held by a local socket:
+while the call runs after `ftw_close` removed the handle, `registeredHandles` has dropped,
+`ftw_call` answers `closed`, `drainingWorkers` and `liveRuntimeThreads` are above the baseline and no
+shutdown has been requested; once the call returns, everything is back at the baseline, the shutdown was
+requested and completed once, and `Unconfirmed` did not move. The outcome-to-counter mapping and the
+"busy past a short grace is `Unconfirmed`, never `Completed`" case are unit-tested on private
+`ShutdownCounters` instances so parallel tests cannot disturb them.
 
 ### 2.2 Dart: `BridgeLifecycleState`
 
 ```mermaid
 stateDiagram-v2
     [*] --> idle
-    idle --> starting: start()
-    starting --> open: hello (handle address) + init abi == 1
-    starting --> closed: library or ftw_open failed (nothing to close)
-    starting --> closing: close() before init completed (the hello's handle is closed)
+    idle --> starting: start() (ftw_open on the main isolate, then Isolate.spawn)
+    starting --> open: hello (the worker's SendPort) + init abi == 1
+    starting --> closed: library or ftw_open failed (nothing to close), or Isolate.spawn failed and the handle was reclaimed
+    starting --> crashed: worker dies before its hello (also paused at its first instruction)
+    starting --> closing: close() before init completed (the hello's worker is told to close)
     open --> closing: close() / dispose()
     closing --> closed: worker confirmed ftw_close AND its isolate exited
     closing --> closing: grace expired (closeTimedOut = true), late confirmation or exit still honoured
@@ -125,9 +174,9 @@ stateDiagram-v2
 
 | Isolate | May call | Must not |
 |---|---|---|
-| Worker isolate | `ftw_open`, `ftw_call`, `ftw_free` (for its replies), `ftw_close` | Anything else touches the handle's lifetime while it lives. |
-| Main isolate | `ftw_poll_events` and `ftw_free` (for poll results) on the **borrowed** address, only while the state is `open`; `ftw_cancel` by id | `ftw_open`, `ftw_close`, any call after `close()` started. |
-| Reaper isolate (`Isolate.run`) | `ftw_close` on the token of a worker that is **already gone** (section 2.5), nothing else | Running while the worker isolate may still be alive. |
+| Main isolate | `ftw_open` (once per bridge, in `start()`, **before** the worker is spawned), `ftw_poll_events` and `ftw_free` (for poll results) on the **borrowed** address, only while the state is `open`; `ftw_cancel` by id | `ftw_close` while a worker lives, any call after `close()` started. |
+| Worker isolate | `ftw_call`, `ftw_free` (for its replies), `ftw_close` on the token it was given | Anything else touches the handle's lifetime while it lives. It never opens a handle. |
+| Reaper isolate (`Isolate.run`) | `ftw_close` on the token of a worker that is **already gone** (section 2.5), or of a handle whose worker could never be spawned; nothing else | Running while the worker isolate may still be alive. |
 
 * `_Bridge.close()` clears `_handle`, `_poll`, `_sender`, `_signal` and `_id` first. That **blocks use**
   (no new call, no new poll); it never authorizes freeing and never hides a leak. While the worker
@@ -136,14 +185,30 @@ stateDiagram-v2
 * The state becomes `closed` (and `teardownConfirmed` becomes `true`) only when **both** proofs are in:
   the confirmation (`ftw_closed`) **and** the isolate exit. Either may arrive first, also after a
   timeout. `close()` waits for both within one `closeGrace` budget.
-* The hello `(SendPort, cancel address, handle address)` is recorded **synchronously** in
-  `_onMessage` (`_openedHandleAddress`) before anything can await, so a close, a crash or the reaper
-  always knows the handle that exists. `_closeRequested` / `_closeSent` make the close request go out
-  exactly once whichever of `start()` and `close()` sees the hello first. `start()` re-checks
-  `_closeRequested` right after the hello and again after `init`, so a close that raced the start wins
-  and no id is published for a handle that is being torn down.
-* In the worker, a handle that was opened but never reached the listener (a failure between
-  `ftw_open` and `input.listen`) is closed in the failure path before `ftw_failed` is sent.
+* **Pre-hello ownership.** `start()` resolves all six entry points (so a library that lacks one is
+  rejected before a handle exists), calls `ftw_open()` **on the main isolate** and records
+  `_openedHandleAddress = handle.address` synchronously, before anything awaits and before any
+  isolate exists. `ftw_open` is a registry insert plus a runtime build, not a blocking operation; its
+  main-isolate latency is a Milestone 1.5b measurement (section 6.2). The address, not the worker's
+  hello, is what a close, a crash or the reaper relies on, so there is **no window** in which a handle
+  exists and nobody knows it. `_poll`, `_free` and `_signal` are cached at that point, while
+  `_handle` stays null until the state is `open`, so `poll()` can never run while `starting`.
+  The worker receives `(SendPort, library path, handle address)`, looks up `ftw_call`, `ftw_free` and
+  `ftw_close`, and its hello is just its own `SendPort`.
+* **Spawn failure.** If `Isolate.spawn` throws (or the test hook injects that), no worker exists to
+  close the handle, so `start()` consumes `_openedHandleAddress`, reclaims it off the UI isolate with
+  `_reapInIsolate` (and, only when even a throw-away isolate cannot be started, with a direct
+  `ftw_close` of that never-used, idle handle, which returns at once), then settles the bridge as
+  `closed` with `_confirmed = reclaimed` and `_exited = true`, releases the port, fails pending work
+  with `closed`, completes the teardown and termination futures and throws `native`. Nothing is
+  leaked, and `teardownConfirmed` is `true` exactly when the reclamation succeeded.
+* A worker that cannot even start listening (library or lookup failure before `input.listen`) exits
+  **without** sending `ftw_closed`. The bridge observes an unconfirmed exit and reaps the handle it
+  opened, idempotently, like after any crash; the start fails with `worker_crashed`.
+* `_closeRequested` / `_closeSent` make the close request go out exactly once whichever of `start()`
+  and `close()` sees the hello first. `start()` re-checks `_closeRequested` right after the hello and
+  again after `init`, so a close that raced the start wins and no id is published for a handle that is
+  being torn down.
 * Polling is synchronous on the main isolate, so a poll can never be in flight while `close()` runs.
 * None of the lookups is `isLeaf`: a leaf call cannot be interrupted at a safepoint and `ftw_call`
   can run for seconds. `test/lifecycle_stress_test.dart` fails if `isLeaf: true` ever appears in
@@ -183,7 +248,8 @@ while `closing` after a confirmation is expected; anything else is unexpected. O
   detail: 'worker_crashed')` if chat was active; its public broadcast streams stay open;
 * the bridge keeps its port open until the **exit** is observed (also after `onError`, which can
   arrive first). Only then is the worker known to hold no native frame, and, if it never confirmed
-  `ftw_close` and had reported a handle address, the **reaper** runs: `Isolate.run` opens the
+  `ftw_close` and the bridge had opened a handle (always: `start()` records it before the spawn), the
+  **reaper** runs: `Isolate.run` opens the
   library in a throw-away isolate and calls `ftw_close` on that integer token, off the UI isolate.
   This is sound because of the registry: a token is only a number, and closing a token that is already
   closed (or never existed) is a no-op, so reaping a worker that had in fact closed is harmless.
@@ -191,28 +257,57 @@ while `closing` after a confirmation is expected; anything else is unexpected. O
 * The result is reported separately and never masks the crash: `crashReclaimed` (per bridge and on
   `TwitchClient`) is `true` once the handle was closed, while `workerCrashed` stays `true`,
   `teardownConfirmed` stays `false` (nobody confirmed anything) and `workerExitedCleanly` is `false`.
-  `whenWorkerTerminated` completes after the reaper finished. `TwitchClient` keeps every crashed bridge
-  in its retired list, so `crashReclaimed` is `true` only if **every** crashed bridge was reclaimed and
-  is `false` when nothing crashed.
+  `whenWorkerTerminated` completes after the reaper finished. `TwitchClient` accounts for every crashed
+  bridge (settled ones in sticky counters, unsettled ones in the bounded in-flight list, section 2.6), so
+  `crashReclaimed` is `true` only if **every** crashed bridge was reclaimed and is `false` when nothing
+  crashed.
 * In audit builds the effect is observable: after a crash, recovery and `dispose()`, `liveWorkers` and
   `uncleanDrops` return to their baseline (`test/lifecycle_stress_test.dart`), and the dead worker's
   EventSub socket is closed.
-* **Remaining caveat (pre-hello window).** The address is learned from the hello. A worker that dies
-  *between* `ftw_open` returning and the hello being sent leaves a handle nobody knows; the window is a
-  few instructions long, `crashReclaimed` stays `false` for that bridge, and the handle is leaked for
-  the rest of the process. Closing that last gap needs the native side to hand the handle out before the
-  worker can die (for example `ftw_open` run on the main isolate), which is a larger change that is not
-  done here.
+* **The pre-hello window is eliminated.** Before the final hardening batch the worker opened the handle
+  and the bridge learned its address from the hello, so a worker that died between `ftw_open`
+  returning and the hello being sent leaked a handle nobody knew. Now `ftw_open` runs on the main
+  isolate before the spawn (section 2.3): a worker killed at its very first instruction (the test
+  spawns it `paused: true` and kills it before `_worker` runs a line), or one that never starts, is
+  reaped like any other unconfirmed exit, `initialize()` fails with `worker_crashed`, `workerCrashed`
+  and `crashReclaimed` are `true` and `teardownConfirmed` stays `false`.
 * `initialize()` after a crash spawns a **new bridge**: new worker isolate, new native handle, new
   worker id, generation counter back at 0 (the core also starts at 0), and no callback of the old one.
 
 The error text of a crashed isolate is dropped; it can carry request data.
 
+### 2.6 Bounded retirement of bridges
+
+A bridge that is replaced (after a crash, a failed start, or a close that timed out) may still own a
+native runtime and an isolate until its teardown settles, so `TwitchClient` must not keep an unbounded
+number of them. `TwitchClient` therefore keeps:
+
+* `static const int maxInFlightRetired = 16` and `final _inFlightRetired = <_Bridge>[]`: only retired
+  bridges whose worker has **not terminated** yet (a hung close, or a crash whose handle is still being
+  reclaimed). `_retire` skips an `idle` bridge, folds `closeTimedOut`, and folds a bridge that already
+  terminated straight into the sticky counters; otherwise it appends it and, when its
+  `whenWorkerTerminated` completes, removes and folds it.
+* sticky O(1) state: `_everTimedOut`, `_crashCount`, `_reclaimedCrashCount`,
+  `_unreclaimedCrashCount`, `_anyUnconfirmedTeardown`, `_overflowedRetiredCount`. `_foldSettled`
+  records what a settled bridge proved (crash, whether it was reclaimed, whether its teardown was
+  confirmed), so the diagnostics stay honest for the life of the client without keeping the bridge.
+  A bridge sits in exactly one place (folded, in the list, or current), so nothing is counted twice.
+* **Fail closed at the cap.** `initialize()` throws `TwitchException('busy')` before it replaces the
+  bridge or opens a handle when `_inFlightRetired.length >= maxInFlightRetired`; hung teardowns cannot
+  pile up runtimes and isolates, and the client recovers by itself when they finish. If the list is
+  nevertheless full when a bridge must be retired (only reachable when teardowns hang), the oldest
+  entry is folded **conservatively** (unconfirmed, and an unreclaimed crash if it crashed) and
+  `overflowedRetiredBridges` counts it; it is never reported as healthy.
+
 Diagnostics on `TwitchClient`: `bridgeState`, `closeTimedOut`, `teardownConfirmed`, `workerCrashed`,
-`crashReclaimed`, `whenWorkerTerminated`, `workerExitedCleanly`, `workerId`.
-`debugTerminateWorkerForTest()` (forcefully terminates the worker isolate without calling `close()`)
-and `debugCloseBridgeForTest()` (closes the bridge outside the command queue, to race `initialize`) are
-test-only.
+`crashCount`, `reclaimedCrashCount`, `crashReclaimed`, `pendingRetiredBridges`,
+`overflowedRetiredBridges`, `whenWorkerTerminated`, `workerExitedCleanly`, `workerId`.
+Test-only hooks: `debugTerminateWorkerForTest()` (forcefully terminates the worker isolate, while it is
+`starting` or `open`, without calling `close()`), `debugCloseBridgeForTest()` (closes the bridge
+outside the command queue, to race `initialize`), `debugPauseNextWorkerBeforeHelloForTest()` (spawns
+the next worker `paused: true` so it can be killed before it ran a line),
+`debugFailNextSpawnForTest()` (makes the next `Isolate.spawn` fail after the handle was opened) and
+`debugWaitForWorkerSpawnedForTest()` (completes once that isolate exists).
 
 ## 3. `unsafe` audit inventory (`native/fushi_twitch/src/**`)
 
@@ -248,9 +343,11 @@ Not `unsafe`, but part of the same argument:
 * `CANCEL: LazyLock<Mutex<HashMap<u64, watch::Sender<u64>>>>`: removing the entry drops the sender and
   wakes every cancellable read.
 * `WORKERS: LazyLock<RwLock<HashMap<usize, Arc<Worker>>>>`: the handle registry (section 2.1).
-  `NEXT_HANDLE` is a relaxed counter because uniqueness is re-checked under the write lock.
-* Orderings: every atomic operation of the lifecycle gate (`src/lifecycle.rs`) is `SeqCst`; none is
-  relaxed. The only relaxed atomics are the id counters (`NEXT_WORKER`, `NEXT_HANDLE`).
+  `NEXT_HANDLE` advances with a `SeqCst` `fetch_update` + `checked_add`, so a token is unique because
+  it is never handed out twice, not because of a re-check under the lock.
+* Orderings: every atomic operation of the lifecycle gate (`src/lifecycle.rs`), the token counter and
+  the audit counters is `SeqCst`; none is relaxed. The only relaxed atomic is the worker id counter
+  (`NEXT_WORKER`).
 
 ## 4. Out-of-band `resyncRequired`
 
@@ -326,18 +423,23 @@ Run these in CI. Locally they are heavy; the authoring machine deliberately buil
 | Fuzz | `cargo fuzz run --target x86_64-unknown-linux-gnu <target> -- -max_total_time=45` for `fuzz_call_json`, `fuzz_eventsub_frame`, `fuzz_hls_playlist`, `fuzz_resolver_input` (the explicit target matters: the prebuilt `cargo-fuzz` binary is musl-hosted and would otherwise build for musl) | heavy job |
 | Release gate | `python3 verify_release_artifact.py [--execute] <library>` | `native-twitch.yml` (Linux, macOS, Windows execute; Android static only), heavy job |
 | Dart lifecycle | from `packages/fushi_twitch`: `FUSHI_TWITCH_LIBRARY=<lib> dart test -r expanded test/lifecycle_stress_test.dart` | `native-twitch.yml`, heavy job |
-| Dart stress, heavy | the same with `FUSHI_TWITCH_STRESS_ITERS=1000`, `FUSHI_TWITCH_AUDIT_BUILD=1` and an audit-built library | heavy job |
+| Dart stress, heavy | the same with `FUSHI_TWITCH_STRESS_ITERS=1000`, `FUSHI_TWITCH_CRASH_STRESS_ITERS=50`, `FUSHI_TWITCH_AUDIT_BUILD=1` and an audit-built library | heavy job |
 | twitch-cli smoke | `twitch event websocket start-server` plus `FUSHI_TWITCH_CLI_WS_URL=ws://127.0.0.1:8080/ws dart test ... --name 'twitch-cli EventSub mock'` | heavy job |
 
 Seeds: every pseudo-random choice derives from `FUSHI_TWITCH_SEED` (decimal or `0x` hex; default
 `0x5EEDCAFE20260115`), printed at the start of each harness. Replay a failure by exporting the same
-value. `FUSHI_TWITCH_STRESS_ITERS` sets the iteration count (Rust default 10,000; Dart default 100).
+value. `FUSHI_TWITCH_STRESS_ITERS` sets the iteration count (Rust default 10,000; Dart default 100);
+`FUSHI_TWITCH_CRASH_STRESS_ITERS` sets the cycles of the Dart crash stress (default 20, 50 with an audit
+build).
 The audit leak counters are process-wide, so run the audit-aware Dart stress on its own, not next to
 `client_test.dart`.
 
 Audit-only commands (compiled only with `cfg(any(test, feature = "ffi-audit"))`): `__audit_stats`
 (`liveWorkers`, `liveCstrings`, `totalOpens`, `totalCloses`, `totalAllocs`, `totalFrees`,
-`maxInFlightCalls`, `maxInFlightPolls`, `uncleanDrops`), `__audit_panic` (panic injection) and
+`maxInFlightCalls`, `maxInFlightPolls`, `uncleanDrops`, and the lifecycle counters of section 2.1.1:
+`registeredHandles`, `drainingWorkers`, `totalInvalidations`, `totalRuntimesBuilt`,
+`totalRuntimeShutdownRequested`, `totalRuntimeShutdownCompleted`, `totalRuntimeShutdownUnconfirmed`,
+`backgroundRuntimeDrops`, `liveRuntimeThreads`), `__audit_panic` (panic injection) and
 `__audit_flood` (saturates the real hub through the ABI so tests need no network). `__test_panic` is
 `cfg(test)` only. A release build rejects all four with the generic `command` error, and
 `verify_release_artifact.py` also fails a library that contains any of those names, `ffi-audit`, or
@@ -377,8 +479,13 @@ the simulated-failure messages.
   path only.
 * **Android** libraries are verified statically (exports, audit strings, ELF header) on CI. They are
   not executed on hardware: physical arm64 Android validation is **pending**.
-* **A leak counter of zero is a statement about the counted resources** (workers, C strings), not
-  about all memory.
+* **A leak counter of zero is a statement about the counted resources** (workers, C strings, runtime
+  threads of this library's own runtimes), not about all memory. `liveRuntimeThreads` counts the threads
+  that Tokio reports through its start and stop hooks (worker and blocking-pool threads); it does not
+  see other threads of the process. The Dart crash stress additionally samples the process' OS thread
+  count (Linux `/proc/self/status`, asserting a bounded trend after warm-up) and RSS
+  (`ProcessInfo.currentRss`, asserting growth under 64 MiB); those are trend checks that tolerate
+  allocator and thread-pool noise, not exact accounting.
 * **Passing CI is not a proof of memory safety.** It is evidence from specific executions on specific
   platforms. The soundness of the ABI still rests on the caller contract in section 1.
 
@@ -400,13 +507,70 @@ Recorded from GitHub Actions runs on commit `12f7df1b9d` (`native-twitch.yml` ru
 | twitch-cli EventSub smoke test (`twitch-cli-eventsub` `152133063427`) | `twitch-cli v1.1.24` (SHA-256 verified) live WebSocket `session_welcome`, `+2` PASS |
 | `verify_release_artifact.py` (Linux, Windows, Android) | Linux `libfushi_twitch.so` (`4,643,392` B, `--execute`) PASS; Windows `fushi_twitch.dll` (`4,626,944` B, `--execute`) PASS; Android arm64 `libfushi_twitch.so` (`4,267,984` B, static 6 exports + 0 audit strings) PASS; negative audit `.so` rejected; macOS queued |
 | Physical Android arm64 run | PENDING (hardware) |
-| Milestone 1.5b: Criterion benchmarks, Dart-to-Rust FFI throughput, polling-interval vs batching study, isolated A/B/B2/C transport comparison (coalesced `DartPort` & FRB v2), memory profile | PENDING (Milestone 1.5b, next) |
+| Milestone 1.5b: Criterion benchmarks, Dart-to-Rust FFI throughput, polling-interval vs batching study, isolated A/B/B2/C transport comparison (coalesced `DartPort` & FRB v2), memory profile | PENDING (Milestone 1.5b, next; commitments in section 6.2) |
+
+The macOS job of `native-twitch.yml` was still queued on a `macos-15` runner when those runs were
+recorded; it now uses the `macos-latest` label, and its result is part of the pending evidence below.
+
+### 6.1 Final hardening batch: PENDING CI EXECUTION
+
+Implemented after the runs above and **not executed anywhere yet** (the authoring machine builds
+nothing). CI has to show, and until then none of this is claimed as passing:
+
+* Rust (`cargo fmt --check`, clippy default and `ffi-audit` with `-D warnings`, unit tests,
+  `abi_safety` with and without audit counters, ASan/LSan/TSan with the unchanged scoped suppression):
+  the token-exhaustion and fail-closed-registration unit tests, the runtime-shutdown classification
+  tests (`Completed` for an idle runtime, `Unconfirmed` and never `Completed` for a task busy past a
+  short grace, `Background` always unconfirmed), the open/close counter test, and
+  `a_closing_worker_is_invalidated_then_drained_then_gone_and_every_stage_is_visible`; every audited
+  `abi_safety` scenario now also requires `registeredHandles`, `drainingWorkers` and
+  `totalRuntimeShutdownUnconfirmed` back at their baseline and each requested shutdown to have exactly
+  one verdict.
+* Dart (`dart analyze lib test`, `dart test`, Linux, Windows, macOS): the pre-hello crash test (worker
+  spawned `paused: true`, killed before it ran a line, `initialize()` fails with `worker_crashed`,
+  `crashReclaimed == true`, `teardownConfirmed == false`, `pendingRetiredBridges == 0`), the injected
+  `Isolate.spawn` failure (handle reclaimed, next `initialize()` succeeds), the in-flight cap
+  (`pendingRetiredBridges <= maxInFlightRetired`, `busy` at the cap, drains after release) and the
+  repeated crash and recovery stress (`FUSHI_TWITCH_CRASH_STRESS_ITERS`, default 20, 50 in
+  `stress-10k` with the audit library) with the zero-leak audit deltas, the closed-socket accounting
+  and the printed OS thread and RSS trend.
+* `twitch-validation.yml` `stress-10k` exports `FUSHI_TWITCH_CRASH_STRESS_ITERS: '50'` on the heavy
+  audit Dart step.
+
+### 6.2 Milestone 1.5b commitments (not done here)
+
+Measurements that this design makes necessary and that this batch deliberately does not take:
+
+* **`ftw_open` main-isolate latency**: p50, p95 and p99 of `ftw_open()` called from the UI isolate
+  (registry insert plus runtime and core construction), cold and warm, under load, and the proof that
+  it causes no UI jank (frame-time impact), because the handle is now opened there and no longer in
+  the worker.
+* **Registry contention and `Arc` overhead**: `WORKERS` `RwLock` read-lock cost and `Arc` clone and
+  drop overhead on the `ftw_call` / `ftw_poll_events` hot path under concurrent callers, against a
+  lock-free baseline.
+* **Isolated transport comparison**: the A/B/B2/C benchmark (the current JSON poll, a coalesced
+  `DartPort` transport, and FRB v2), measured in isolation from the lifecycle machinery, together with
+  the Criterion and Dart-to-Rust throughput, polling-interval versus batching and memory-profile
+  items already listed above.
 
 ## 7. Known limitations and follow-ups
 
-* A crashed worker's handle is reclaimed by the reaper once its isolate has exited, except for the
-  pre-hello window (a worker that dies between `ftw_open` and sending its hello): that handle is
-  still leaked and `crashReclaimed` stays `false` (section 2.5).
+* A crashed worker's handle is reclaimed by the reaper once its isolate has exited. The former
+  pre-hello window (a worker that dies between `ftw_open` and sending its hello) is eliminated
+  because `ftw_open` runs on the main isolate before the spawn, and a failed `Isolate.spawn` reclaims
+  its handle (sections 2.3 and 2.5); the cost is that `ftw_open` now runs on the UI isolate, which
+  Milestone 1.5b has to measure (section 6.2).
+* Runtime teardown is only reported as `Completed` when the shutdown returned inside its grace and
+  every counted runtime thread stopped; a runtime that outlives `CLOSE_GRACE`, or that could only be
+  stopped in the background, stays `Unconfirmed` for the life of the process and is visible in the
+  audit counters (section 2.1.1). Production builds do not count threads, so only audit builds can
+  tell the two apart.
+* Handle tokens are never reused and never wrap. After `usize::MAX - 1` opens in one process
+  `ftw_open` returns null for good instead of reissuing a token (unreachable in practice on 64-bit
+  targets; on a 32-bit target about four billion opens in one process is the theoretical limit).
+* `TwitchClient` tracks at most `maxInFlightRetired` (16) retired bridges that have not terminated.
+  At the cap `initialize()` answers `busy` until a hung teardown finishes; if a bridge ever had to be
+  given up on it is counted (`overflowedRetiredBridges`) and reported as unconfirmed, never as clean.
 * A command that ignores cancellation delays `ftw_close` in the worker until it returns; `dispose()`
   reports that honestly instead of waiting.
 * `ftw_close` that finds an operation still running after `CLOSE_GRACE` returns anyway, counts an

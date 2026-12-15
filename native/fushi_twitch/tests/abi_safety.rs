@@ -158,6 +158,11 @@ struct Audit {
     unclean_drops: u64,
     total_opens: u64,
     total_closes: u64,
+    registered_handles: u64,
+    draining_workers: u64,
+    runtimes_requested: u64,
+    runtimes_completed: u64,
+    runtimes_unconfirmed: u64,
 }
 
 #[cfg(feature = "ffi-audit")]
@@ -176,6 +181,12 @@ fn snapshot() -> Option<Audit> {
         unclean_drops: field("uncleanDrops"),
         total_opens: field("totalOpens").saturating_sub(1),
         total_closes: field("totalCloses"),
+        // The probe is registered while it reads, exactly like it is counted as live.
+        registered_handles: field("registeredHandles").saturating_sub(1),
+        draining_workers: field("drainingWorkers"),
+        runtimes_requested: field("totalRuntimeShutdownRequested"),
+        runtimes_completed: field("totalRuntimeShutdownCompleted"),
+        runtimes_unconfirmed: field("totalRuntimeShutdownUnconfirmed"),
     })
 }
 
@@ -207,6 +218,26 @@ fn audited<T>(label: &str, scenario: impl FnOnce() -> T) -> T {
             after.total_opens - before.total_opens,
             after.total_closes - before.total_closes,
             "{label}: opens and closes differ"
+        );
+        assert_eq!(
+            after.registered_handles, before.registered_handles,
+            "{label}: a handle is still registered"
+        );
+        assert_eq!(
+            after.draining_workers, before.draining_workers,
+            "{label}: a worker left the registry but is still draining"
+        );
+        assert_eq!(
+            after.runtimes_unconfirmed, before.runtimes_unconfirmed,
+            "{label}: a runtime shutdown could not be confirmed"
+        );
+        // Every requested shutdown has exactly one outcome (a runtime is only ever "gone" when
+        // it was waited for and all its threads stopped).
+        assert_eq!(
+            after.runtimes_requested - before.runtimes_requested,
+            (after.runtimes_completed - before.runtimes_completed)
+                + (after.runtimes_unconfirmed - before.runtimes_unconfirmed),
+            "{label}: a requested runtime shutdown has no outcome"
         );
     }
     output
@@ -677,6 +708,207 @@ mod audit_build {
             assert_eq!(after.live_cstrings, before.live_cstrings);
             assert!(after.total_closes > before.total_closes);
             assert_eq!(after.unclean_drops, before.unclean_drops);
+        });
+    }
+
+    /// One reading of the lifecycle counters, taken through a probe worker that stays open for
+    /// the whole scenario, so the probe's own constant share cancels out of every difference.
+    #[derive(Debug, Clone, Copy)]
+    struct Stage {
+        registered: u64,
+        draining: u64,
+        live_workers: u64,
+        threads: u64,
+        invalidations: u64,
+        built: u64,
+        requested: u64,
+        completed: u64,
+        unconfirmed: u64,
+        background: u64,
+        unclean: u64,
+    }
+
+    fn stage(probe: &Handle) -> Stage {
+        let stats = probe.call(json!({"op": "__audit_stats"}));
+        let field = |key: &str| {
+            stats["data"][key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("missing audit field {key}: {stats}"))
+        };
+        Stage {
+            registered: field("registeredHandles"),
+            draining: field("drainingWorkers"),
+            live_workers: field("liveWorkers"),
+            threads: field("liveRuntimeThreads"),
+            invalidations: field("totalInvalidations"),
+            built: field("totalRuntimesBuilt"),
+            requested: field("totalRuntimeShutdownRequested"),
+            completed: field("totalRuntimeShutdownCompleted"),
+            unconfirmed: field("totalRuntimeShutdownUnconfirmed"),
+            background: field("backgroundRuntimeDrops"),
+            unclean: field("uncleanDrops"),
+        }
+    }
+
+    fn wait_until(what: &str, limit: Duration, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + limit;
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_closing_worker_is_invalidated_then_drained_then_gone_and_every_stage_is_visible() {
+        audited("staged close", || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener
+                .set_nonblocking(true)
+                .expect("non-blocking listener");
+            let port = listener.local_addr().unwrap().port();
+            let probe = Handle::open();
+            let base = stage(&probe);
+
+            // Stage 1: open and registered.
+            let worker = Handle::open();
+            let configured = worker.call(json!({
+                "op": "configure",
+                "clientId": "abc123",
+                "allowLocalOverrides": true,
+                "oauthBaseUrl": format!("http://127.0.0.1:{port}/oauth2"),
+                "requestTimeoutMs": 60_000,
+                "maxRetries": 0,
+            }));
+            assert!(configured["data"].is_object(), "{configured}");
+            let open = stage(&probe);
+            assert_eq!(open.registered, base.registered + 1);
+            assert_eq!(open.live_workers, base.live_workers + 1);
+            assert_eq!(
+                open.draining, base.draining,
+                "an open worker is not draining"
+            );
+            assert_eq!(open.built, base.built + 1);
+            assert!(
+                open.threads > base.threads,
+                "its runtime threads are counted: {open:?}"
+            );
+            assert_eq!(open.invalidations, base.invalidations);
+
+            let accepted = AtomicBool::new(false);
+            let release = AtomicBool::new(false);
+            // `oauth_device_start` is not cancellable, so closing cannot abort it: the worker
+            // has to drain, which is exactly the stage that is observed here.
+            let (draining, closed_reply, call_reply) = std::thread::scope(|scope| {
+                // Accepts the single connection of the request and then holds it, unanswered,
+                // until released.
+                let server = scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let held = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break Some(stream),
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break None,
+                        }
+                    };
+                    accepted.store(held.is_some(), Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while !release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    drop(held);
+                });
+                let call =
+                    scope.spawn(|| worker.call(json!({"op": "oauth_device_start", "scopes": []})));
+                wait_until(
+                    "the request to reach the server",
+                    Duration::from_secs(10),
+                    || accepted.load(Ordering::SeqCst),
+                );
+
+                // Stage 2: `ftw_close` removes the handle at once and then waits (within its
+                // two second grace) for the admitted call.
+                let closer = scope.spawn(|| worker.close());
+                let mut draining = None;
+                let deadline = Instant::now() + Duration::from_millis(1_200);
+                while draining.is_none() && Instant::now() < deadline {
+                    let now = stage(&probe);
+                    if now.registered == base.registered {
+                        draining = Some(now);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                let closed_reply = worker.call(json!({"op": "init"}));
+                // Released before anything is asserted, so a failure cannot hang the scope.
+                release.store(true, Ordering::SeqCst);
+                closer.join().unwrap();
+                let call_reply = call.join().unwrap();
+                server.join().unwrap();
+                (draining, closed_reply, call_reply)
+            });
+
+            let draining = draining.expect("the handle left the registry while its call ran");
+            assert_eq!(
+                closed_reply["error"], "closed",
+                "a removed handle is answered with data"
+            );
+            assert_eq!(draining.registered, base.registered, "invalidated at once");
+            assert_eq!(draining.invalidations, base.invalidations + 1);
+            assert_eq!(
+                draining.draining,
+                base.draining + 1,
+                "removed but not torn down"
+            );
+            assert_eq!(
+                draining.live_workers, open.live_workers,
+                "still counted as open"
+            );
+            assert!(
+                draining.threads > base.threads,
+                "its runtime is still alive while a call runs: {draining:?}"
+            );
+            assert_eq!(
+                (draining.requested, draining.completed, draining.unconfirmed),
+                (base.requested, base.completed, base.unconfirmed),
+                "no runtime shutdown has been asked for while a call still runs"
+            );
+            assert!(
+                call_reply.is_object(),
+                "the held call still gets its envelope"
+            );
+
+            // Stage 3: the call returned, so the worker is torn down and its runtime is gone.
+            let done = stage(&probe);
+            assert_eq!(done.registered, base.registered);
+            assert_eq!(done.draining, base.draining);
+            assert_eq!(done.live_workers, base.live_workers);
+            assert_eq!(
+                done.threads, base.threads,
+                "every runtime thread has stopped: {done:?}"
+            );
+            assert_eq!(done.invalidations, base.invalidations + 1);
+            assert_eq!(done.requested, base.requested + 1);
+            assert_eq!(
+                done.completed,
+                base.completed + 1,
+                "stopped inside its grace"
+            );
+            assert_eq!(
+                done.unconfirmed, base.unconfirmed,
+                "nothing is merely hoped to be gone"
+            );
+            assert_eq!(done.background, base.background);
+            assert_eq!(
+                done.unclean, base.unclean,
+                "the close never gave up on the call"
+            );
+            drop(worker);
+            drop(probe);
         });
     }
 

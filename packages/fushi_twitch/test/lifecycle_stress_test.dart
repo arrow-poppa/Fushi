@@ -8,6 +8,8 @@
 /// the scheduled heavy job uses 1000). `FUSHI_TWITCH_AUDIT_BUILD=1` marks a
 /// library built with `--features ffi-audit`: the audit counters are then
 /// checked for leaks, otherwise the audit commands must be absent.
+/// `FUSHI_TWITCH_CRASH_STRESS_ITERS` sets the number of crash and recovery
+/// cycles of the crash stress test (default 20, or 50 with an audit build).
 @Timeout(Duration(minutes: 10))
 library;
 
@@ -37,12 +39,18 @@ final String? _cliUrl = Platform.environment['FUSHI_TWITCH_CLI_WS_URL'];
 final int _iterations =
     int.tryParse(Platform.environment['FUSHI_TWITCH_STRESS_ITERS'] ?? '') ??
     100;
+final int _crashIterations =
+    int.tryParse(
+      Platform.environment['FUSHI_TWITCH_CRASH_STRESS_ITERS'] ?? '',
+    ) ??
+    (_auditBuild ? 50 : 20);
 
 void main() {
   setUpAll(() {
     print(
       'FUSHI_TWITCH_SEED=0x${_seed.toRadixString(16)} '
       'FUSHI_TWITCH_STRESS_ITERS=$_iterations '
+      'FUSHI_TWITCH_CRASH_STRESS_ITERS=$_crashIterations '
       'FUSHI_TWITCH_AUDIT_BUILD=${_auditBuild ? 1 : 0}',
     );
   });
@@ -519,6 +527,390 @@ void main() {
     );
   });
 
+  group('handle ownership and bounded retirement', skip: _skip, () {
+    test(
+      'a worker killed before it ran a single line leaves nothing behind: '
+      'the handle was opened by the bridge and is reclaimed from the exit',
+      () async {
+        final env = await _Env.start();
+        final probe = _auditBuild ? _Probe.open() : null;
+        addTearDown(() => probe?.close());
+        final before = probe?.stats() ?? const <String, dynamic>{};
+        final client = env.client();
+        addTearDown(client.dispose);
+
+        client.debugPauseNextWorkerBeforeHelloForTest();
+        final init = _fails(client.initialize());
+        // The isolate exists and is paused at its first instruction: `_worker`
+        // has not run, so it has not opened, looked up or said anything.
+        await client.debugWaitForWorkerSpawnedForTest();
+        expect(client.bridgeState, BridgeLifecycleState.starting);
+        await client.debugTerminateWorkerForTest().timeout(
+          const Duration(seconds: 30),
+        );
+        expect(
+          (await init.timeout(const Duration(seconds: 30))).code,
+          'worker_crashed',
+        );
+
+        expect(client.workerCrashed, isTrue);
+        expect(client.crashCount, 1);
+        expect(
+          client.crashReclaimed,
+          isTrue,
+          reason: 'the handle the bridge opened before the spawn was reclaimed',
+        );
+        expect(
+          client.teardownConfirmed,
+          isFalse,
+          reason: 'nobody confirmed it',
+        );
+        expect(client.pendingRetiredBridges, 0);
+        expect(client.workerId, 0);
+        await client.dispose();
+        expect(client.pendingRetiredBridges, 0);
+        expect(client.crashReclaimed, isTrue);
+        expect(client.teardownConfirmed, isFalse);
+        if (probe != null) {
+          _expectNothingLeft(
+            before,
+            probe.stats(),
+            handles: 1,
+            reason: 'pre-hello crash',
+          );
+        }
+      },
+    );
+
+    test('a failed Isolate.spawn reclaims the handle it had opened and the '
+        'next initialize succeeds', () async {
+      final env = await _Env.start();
+      final probe = _auditBuild ? _Probe.open() : null;
+      addTearDown(() => probe?.close());
+      final before = probe?.stats() ?? const <String, dynamic>{};
+      final client = env.client();
+      addTearDown(client.dispose);
+
+      client.debugFailNextSpawnForTest();
+      expect(
+        (await _fails(
+          client.initialize(),
+        ).timeout(const Duration(seconds: 30))).code,
+        'native',
+      );
+      expect(client.workerCrashed, isFalse, reason: 'no worker ever existed');
+      expect(client.closeTimedOut, isFalse);
+      expect(client.pendingRetiredBridges, 0);
+      if (probe != null) {
+        _expectNothingLeft(
+          before,
+          probe.stats(),
+          handles: 1,
+          reason: 'spawn failure',
+        );
+      }
+
+      await client.initialize();
+      expect(client.bridgeState, BridgeLifecycleState.open);
+      expect(client.workerId, greaterThan(0));
+      await client.dispose();
+      expect(client.teardownConfirmed, isTrue);
+      expect(client.closeTimedOut, isFalse);
+      expect(client.workerCrashed, isFalse);
+      expect(client.pendingRetiredBridges, 0);
+      if (probe != null) {
+        _expectNothingLeft(
+          before,
+          probe.stats(),
+          handles: 2,
+          reason: 'recovery',
+        );
+      }
+    });
+
+    test('hung teardowns cannot pile up: at the cap initialize fails closed '
+        'with busy, and everything drains once the gates release', () async {
+      final env = await _Env.start();
+      {
+        // One real login; every initialize below restores it, which is a
+        // native call the mock holds (and that cannot be cancelled).
+        final seedClient = env.client();
+        await seedClient.initialize();
+        await _signIn(seedClient);
+        await seedClient.dispose();
+        expect(seedClient.teardownConfirmed, isTrue);
+      }
+      final gate = Completer<void>();
+      env.mock.validateGate = gate;
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+      });
+      final probe = _auditBuild ? _Probe.open() : null;
+      addTearDown(() => probe?.close());
+      final before = probe?.stats() ?? const <String, dynamic>{};
+      final client = env.client(
+        options: {'requestTimeoutMs': 60000, 'maxRetries': 0},
+        grace: const Duration(milliseconds: 300),
+      );
+      addTearDown(client.dispose);
+      const cap = TwitchClient.maxInFlightRetired;
+
+      for (var i = 0; i < cap; i++) {
+        final init = _fails(client.initialize());
+        await _until(
+          () => env.mock.validateStalled == i + 1,
+          reason: 'restore #$i held by the mock',
+        );
+        final closed = await client.debugCloseBridgeForTest().timeout(
+          const Duration(seconds: 30),
+        );
+        expect(closed.closeTimedOut, isTrue, reason: '#$i gave up waiting');
+        expect(
+          closed.terminated,
+          isFalse,
+          reason: '#$i is still inside native',
+        );
+        expect(
+          (await init.timeout(const Duration(seconds: 30))).code,
+          'closed',
+        );
+        expect(client.pendingRetiredBridges, i + 1);
+        expect(client.pendingRetiredBridges, lessThanOrEqualTo(cap));
+      }
+      expect(client.closeTimedOut, isTrue);
+      expect(client.teardownConfirmed, isFalse);
+      if (probe != null) {
+        final held = probe.stats();
+        expect(_delta(held, before, 'liveWorkers'), cap);
+        expect(_delta(held, before, 'registeredHandles'), cap);
+        expect(_delta(held, before, 'drainingWorkers'), 0);
+      }
+
+      // At the cap nothing new is started: no isolate, no native handle, and a
+      // clear error instead of a StateError or unbounded growth.
+      final started = env.mock.validateStalled;
+      for (var i = 0; i < 3; i++) {
+        expect((await _fails(client.initialize())).code, 'busy');
+        expect(client.pendingRetiredBridges, cap);
+        expect(client.bridgeState, BridgeLifecycleState.idle);
+      }
+      expect(env.mock.validateStalled, started);
+      expect(client.overflowedRetiredBridges, 0);
+      if (probe != null) {
+        expect(_delta(probe.stats(), before, 'liveWorkers'), cap);
+      }
+
+      // Release: every worker finishes its call, reaches its queued close and
+      // exits, so the list drains by itself.
+      gate.complete();
+      await _until(
+        () => client.pendingRetiredBridges == 0,
+        timeout: const Duration(seconds: 60),
+        reason: 'the retired bridges to drain',
+      );
+      await client.initialize();
+      expect(client.bridgeState, BridgeLifecycleState.open);
+      await client.dispose();
+      expect(client.pendingRetiredBridges, 0);
+      expect(client.closeTimedOut, isTrue, reason: 'history is not erased');
+      expect(client.workerCrashed, isFalse);
+      expect(client.overflowedRetiredBridges, 0);
+      expect(
+        client.teardownConfirmed,
+        isTrue,
+        reason: 'every late close was confirmed by its worker',
+      );
+      if (probe != null) {
+        _expectNothingLeft(
+          before,
+          probe.stats(),
+          handles: cap + 1,
+          reason: 'cap',
+        );
+      }
+    });
+  });
+
+  group('crash stress', skip: _skip, () {
+    test(
+      'repeated pre-hello and in-session crashes recover, deliver and leak '
+      'neither handles, sockets, threads nor memory',
+      timeout: const Timeout(Duration(minutes: 30)),
+      () async {
+        final env = await _Env.start();
+        {
+          final seedClient = env.client();
+          await seedClient.initialize();
+          await _signIn(seedClient);
+          await seedClient.dispose();
+          expect(seedClient.teardownConfirmed, isTrue);
+        }
+        final probe = _auditBuild ? _Probe.open() : null;
+        addTearDown(() => probe?.close());
+        final before = probe?.stats() ?? const <String, dynamic>{};
+        final client = env.client();
+        addTearDown(client.dispose);
+        final tap = _Tap(client);
+        const warmupCycle = 4;
+        int? warmupThreads;
+        double? warmupRss;
+        var crashes = 0, connected = 0, delivered = 0;
+
+        Future<void> deliverOnSuccessor(String id) async {
+          final sockets = env.mock.sockets.length;
+          await client.joinChat('somechannel');
+          await _until(
+            () => env.mock.sockets.length == sockets + 1,
+            reason: '$id: EventSub socket of the successor',
+          );
+          connected++;
+          await _until(
+            () =>
+                tap.sessions.where((e) => e.state == 'connected').length >=
+                connected,
+            reason: '$id: connected',
+          );
+          env.mock.sockets.last.add(jsonEncode(_chat(id, 'alive $id')));
+          await _until(
+            () => tap.messages.any((m) => m.id == id),
+            reason: '$id: message through the successor',
+          );
+          delivered++;
+        }
+
+        await client.initialize();
+        for (var i = 0; i < _crashIterations; i++) {
+          // A live session on the current worker, proven by a delivery.
+          await deliverOnSuccessor('c$i-live');
+          if (i == warmupCycle) {
+            warmupThreads = _osThreads();
+            warmupRss = _rssMiB();
+          }
+          // Crash 1: the worker dies in the middle of the session.
+          await client.debugTerminateWorkerForTest().timeout(
+            const Duration(seconds: 30),
+          );
+          crashes++;
+          expect(
+            client.bridgeState,
+            BridgeLifecycleState.crashed,
+            reason: '#$i',
+          );
+          if (i.isEven) {
+            // Crash 2: its replacement is killed before it ran a single line.
+            client.debugPauseNextWorkerBeforeHelloForTest();
+            final init = _fails(client.initialize());
+            await client.debugWaitForWorkerSpawnedForTest();
+            await client.debugTerminateWorkerForTest().timeout(
+              const Duration(seconds: 30),
+            );
+            crashes++;
+            expect(
+              (await init.timeout(const Duration(seconds: 30))).code,
+              'worker_crashed',
+              reason: '#$i pre-hello',
+            );
+          }
+          await client.initialize();
+          expect(client.bridgeState, BridgeLifecycleState.open, reason: '#$i');
+          expect(
+            client.authenticated,
+            isTrue,
+            reason: 'restored from the vault',
+          );
+          expect(client.crashCount, crashes, reason: '#$i');
+          expect(client.pendingRetiredBridges, 0, reason: '#$i');
+        }
+        await deliverOnSuccessor('final');
+        await client.dispose();
+
+        expect(client.pendingRetiredBridges, 0);
+        expect(client.workerCrashed, isTrue);
+        expect(client.crashCount, crashes);
+        expect(client.reclaimedCrashCount, crashes);
+        expect(client.crashReclaimed, isTrue);
+        expect(
+          client.teardownConfirmed,
+          isFalse,
+          reason: 'crashed workers never confirmed their close',
+        );
+        expect(client.closeTimedOut, isFalse);
+        expect(client.overflowedRetiredBridges, 0);
+        expect(delivered, _crashIterations + 1);
+        expect(tap.messages.map((m) => m.id).toSet(), hasLength(delivered));
+        expect(client.staleEventsDropped, 0);
+
+        // Every EventSub socket the mock accepted, across all the crashes, was
+        // closed by the core that owned it.
+        await _until(
+          () => env.mock.sockets.every(
+            (socket) =>
+                socket.closeCode != null ||
+                socket.readyState == WebSocket.closed,
+          ),
+          timeout: const Duration(seconds: 30),
+          reason: 'every EventSub socket to be closed',
+        );
+        final open = env.mock.sockets
+            .where(
+              (s) => s.closeCode == null && s.readyState != WebSocket.closed,
+            )
+            .length;
+        print(
+          'crash stress: iterations=$_crashIterations crashes=$crashes '
+          'sockets=${env.mock.sockets.length} stillOpen=$open',
+        );
+        expect(open, 0);
+        expect(env.mock.sockets.length, delivered);
+
+        if (probe != null) {
+          // One native handle per start that got as far as `ftw_open`: the
+          // initial one, every crash recovery and every pre-hello attempt.
+          final after = probe.stats();
+          expect(_delta(after, before, 'totalRuntimesBuilt'), greaterThan(0));
+          _expectNothingLeft(
+            before,
+            after,
+            handles: _delta(after, before, 'totalRuntimesBuilt'),
+            reason: 'crash stress',
+          );
+        }
+
+        // Resource trend: sampled after warm-up and after everything is torn
+        // down, with a bounded settle for threads that are on their way out.
+        final startThreads = warmupThreads;
+        if (startThreads != null) {
+          var endThreads = _osThreads()!;
+          final clock = Stopwatch()..start();
+          while (endThreads > startThreads + 4 &&
+              clock.elapsed < const Duration(seconds: 5)) {
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            endThreads = _osThreads()!;
+          }
+          print(
+            'crash stress OS threads: warmup=$startThreads end=$endThreads',
+          );
+          expect(endThreads, lessThanOrEqualTo(startThreads + 4));
+        } else {
+          print(
+            'crash stress OS threads: not sampled (needs Linux and '
+            'more than $warmupCycle iterations)',
+          );
+        }
+        final startRss = warmupRss;
+        final endRss = _rssMiB();
+        if (startRss != null) {
+          print(
+            'crash stress RSS MiB: warmup=${startRss.toStringAsFixed(1)} '
+            'end=${endRss.toStringAsFixed(1)} '
+            'growth=${(endRss - startRss).toStringAsFixed(1)}',
+          );
+          expect(endRss - startRss, lessThan(64));
+        }
+      },
+    );
+  });
+
   group(
     'twitch-cli EventSub mock',
     skip: _cliUrl == null
@@ -601,6 +993,15 @@ void main() {
             'totalOpens',
             'totalCloses',
             'uncleanDrops',
+            'registeredHandles',
+            'drainingWorkers',
+            'totalInvalidations',
+            'totalRuntimesBuilt',
+            'totalRuntimeShutdownRequested',
+            'totalRuntimeShutdownCompleted',
+            'totalRuntimeShutdownUnconfirmed',
+            'backgroundRuntimeDrops',
+            'liveRuntimeThreads',
           ]),
         );
         expect(stats['liveWorkers'], greaterThanOrEqualTo(1));
@@ -663,6 +1064,119 @@ Map<String, dynamic> _auditStats() {
   expect(reply['error'], isNull, reason: 'audit build expected');
   return (reply['data'] as Map).cast<String, dynamic>();
 }
+
+/// One long-lived native handle that only reads the audit counters. Unlike
+/// [_auditStats] (a throw-away handle per reading, whose own open and close
+/// leak into the difference of two readings) its contribution is the same in
+/// every reading, so a difference is exactly what the scenario did.
+final class _Probe {
+  _Probe._(this._handle, this._call, this._release, this._close);
+
+  final Pointer<Void> _handle;
+  final Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>) _call;
+  final void Function(Pointer<Utf8>) _release;
+  final void Function(Pointer<Void>) _close;
+
+  static _Probe open() {
+    final lib = DynamicLibrary.open(_library!);
+    final open = lib
+        .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
+          'ftw_open',
+        );
+    final call = lib
+        .lookupFunction<
+          Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>),
+          Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>)
+        >('ftw_call');
+    final release = lib
+        .lookupFunction<
+          Void Function(Pointer<Utf8>),
+          void Function(Pointer<Utf8>)
+        >('ftw_free');
+    final close = lib
+        .lookupFunction<
+          Void Function(Pointer<Void>),
+          void Function(Pointer<Void>)
+        >('ftw_close');
+    final handle = open();
+    expect(handle.address, isNot(0));
+    return _Probe._(handle, call, release, close);
+  }
+
+  Map<String, dynamic> stats() {
+    final input = jsonEncode({'op': '__audit_stats'}).toNativeUtf8();
+    try {
+      final reply = _call(_handle, input);
+      expect(reply.address, isNot(0));
+      try {
+        final envelope = (jsonDecode(reply.toDartString()) as Map)
+            .cast<String, dynamic>();
+        expect(envelope['error'], isNull, reason: 'audit build expected');
+        return (envelope['data'] as Map).cast<String, dynamic>();
+      } finally {
+        _release(reply);
+      }
+    } finally {
+      malloc.free(input);
+    }
+  }
+
+  void close() => _close(_handle);
+}
+
+int _delta(
+  Map<String, dynamic> after,
+  Map<String, dynamic> before,
+  String key,
+) => (after[key] as int) - (before[key] as int);
+
+/// What must hold after native workers were opened and went away again, in any
+/// way: nothing registered, nothing draining, no worker, no runtime thread, no
+/// string and no unclean drop left, and every runtime shutdown that was asked
+/// for completed inside its grace with all its threads stopped (none merely
+/// "returned"). `handles` is how many native handles the scenario opened.
+void _expectNothingLeft(
+  Map<String, dynamic> before,
+  Map<String, dynamic> after, {
+  required int handles,
+  required String reason,
+}) {
+  for (final key in const [
+    'registeredHandles',
+    'drainingWorkers',
+    'liveWorkers',
+    'liveRuntimeThreads',
+    'liveCstrings',
+    'uncleanDrops',
+    'totalRuntimeShutdownUnconfirmed',
+    'backgroundRuntimeDrops',
+  ]) {
+    expect(_delta(after, before, key), 0, reason: '$reason: $key');
+  }
+  for (final key in const [
+    'totalOpens',
+    'totalCloses',
+    'totalRuntimesBuilt',
+    'totalInvalidations',
+    'totalRuntimeShutdownRequested',
+    'totalRuntimeShutdownCompleted',
+  ]) {
+    expect(_delta(after, before, key), handles, reason: '$reason: $key');
+  }
+}
+
+/// OS threads of this process (Linux only), or `null`.
+int? _osThreads() {
+  if (!Platform.isLinux) return null;
+  final status = File('/proc/self/status').readAsStringSync();
+  final match = RegExp(
+    r'^Threads:\s*(\d+)',
+    multiLine: true,
+  ).firstMatch(status);
+  return match == null ? null : int.parse(match.group(1)!);
+}
+
+double _rssMiB() => ProcessInfo.currentRss / (1024 * 1024);
 
 // ----------------------------------------------------------------- test doubles
 
@@ -746,6 +1260,11 @@ final class _Mock {
   Completer<void>? deviceGate;
   int stalled = 0;
 
+  /// While set, `GET /oauth2/validate` (what `restore` waits for) is held until
+  /// it completes; `validateStalled` counts the requests held so far.
+  Completer<void>? validateGate;
+  int validateStalled = 0;
+
   static Future<_Mock> start() async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final mock = _Mock._(server);
@@ -814,6 +1333,11 @@ final class _Mock {
           }
           return await _reply(response, 200, _tokens());
         case 'GET /oauth2/validate':
+          final gate = validateGate;
+          if (gate != null) {
+            validateStalled++;
+            await gate.future;
+          }
           return await _reply(response, 200, {
             'client_id': 'testclient',
             'login': 'viewer',

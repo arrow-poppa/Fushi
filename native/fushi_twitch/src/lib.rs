@@ -82,7 +82,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -94,13 +94,43 @@ mod sync {
     pub use std::sync::atomic::{AtomicUsize, Ordering};
 }
 
+/// How the shutdown of one worker runtime ended. Returning from a Tokio shutdown call is not proof
+/// that the runtime is gone, so only a shutdown that finished inside its grace *and* left no
+/// runtime thread alive counts as `Completed`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) enum Shutdown {
+    /// `shutdown_timeout` returned inside its grace and every runtime thread had stopped.
+    Completed,
+    /// The grace ran out, or a runtime thread was still alive afterwards: tasks may still run.
+    Unconfirmed,
+    /// `shutdown_background` was the only option: nothing was waited for, nothing is confirmed.
+    Background,
+}
+
 /// Instrumentation for leak and lifecycle audits. Exists only in unit tests and in builds with
 /// the non-default `ffi-audit` feature; production builds get empty inline functions, so no
 /// audit symbol, string or counter reaches a release artifact.
+///
+/// A worker goes through four distinct stages and each has its own counter, so a test can tell
+/// them apart instead of inferring one from another:
+///
+/// 1. *invalidated*: `ftw_close` removed its handle from the registry (`totalInvalidations`,
+///    `registeredHandles` drops); the worker may still be draining an in-flight operation
+///    (`drainingWorkers`).
+/// 2. *shutdown requested*: the last reference went away and `Worker::drop` asked the runtime to
+///    stop (`totalRuntimeShutdownRequested`).
+/// 3. *shutdown completed*: that finished inside its grace and no runtime thread is alive
+///    (`totalRuntimeShutdownCompleted`, `liveRuntimeThreads` back to its baseline).
+/// 4. *shutdown unconfirmed*: it did not, or was only done in the background
+///    (`totalRuntimeShutdownUnconfirmed`, `backgroundRuntimeDrops`).
 #[cfg(any(test, feature = "ffi-audit"))]
 pub(crate) mod audit {
+    use super::Shutdown;
     use serde_json::{Value, json};
-    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
 
     static TOTAL_OPENS: AtomicU64 = AtomicU64::new(0);
     static TOTAL_CLOSES: AtomicU64 = AtomicU64::new(0);
@@ -109,6 +139,102 @@ pub(crate) mod audit {
     static MAX_IN_FLIGHT_CALLS: AtomicU64 = AtomicU64::new(0);
     static MAX_IN_FLIGHT_POLLS: AtomicU64 = AtomicU64::new(0);
     static UNCLEAN_DROPS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_RUNTIMES_BUILT: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_SHUTDOWN_REQUESTED: AtomicU64 = AtomicU64::new(0);
+    static LIVE_RUNTIME_THREADS: AtomicUsize = AtomicUsize::new(0);
+    static SHUTDOWNS: ShutdownCounters = ShutdownCounters::new();
+
+    /// Outcome counters of runtime shutdowns. A type of its own (not three statics) so a unit
+    /// test can check the outcome-to-counter mapping on a private instance, without racing the
+    /// process-wide counters that every other test moves.
+    pub struct ShutdownCounters {
+        completed: AtomicU64,
+        unconfirmed: AtomicU64,
+        background: AtomicU64,
+    }
+
+    impl Default for ShutdownCounters {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl ShutdownCounters {
+        pub const fn new() -> Self {
+            Self {
+                completed: AtomicU64::new(0),
+                unconfirmed: AtomicU64::new(0),
+                background: AtomicU64::new(0),
+            }
+        }
+
+        pub fn record(&self, outcome: Shutdown) {
+            match outcome {
+                Shutdown::Completed => {
+                    self.completed.fetch_add(1, SeqCst);
+                }
+                Shutdown::Unconfirmed => {
+                    self.unconfirmed.fetch_add(1, SeqCst);
+                }
+                // A background shutdown never confirms anything, so it is also unconfirmed.
+                Shutdown::Background => {
+                    self.background.fetch_add(1, SeqCst);
+                    self.unconfirmed.fetch_add(1, SeqCst);
+                }
+            }
+        }
+
+        pub fn completed(&self) -> u64 {
+            self.completed.load(SeqCst)
+        }
+
+        pub fn unconfirmed(&self) -> u64 {
+            self.unconfirmed.load(SeqCst)
+        }
+
+        pub fn background(&self) -> u64 {
+            self.background.load(SeqCst)
+        }
+    }
+
+    /// Counts the OS threads of one worker runtime (worker and blocking-pool threads), through
+    /// the runtime's own start and stop hooks, and in the process-wide gauge.
+    #[derive(Clone, Default)]
+    pub struct ThreadCounter(Arc<AtomicUsize>);
+
+    impl ThreadCounter {
+        pub fn started(&self) {
+            self.0.fetch_add(1, SeqCst);
+            LIVE_RUNTIME_THREADS.fetch_add(1, SeqCst);
+        }
+
+        pub fn stopped(&self) {
+            self.0.fetch_sub(1, SeqCst);
+            LIVE_RUNTIME_THREADS.fetch_sub(1, SeqCst);
+        }
+
+        pub fn live(&self) -> usize {
+            self.0.load(SeqCst)
+        }
+
+        /// Tokio starts its worker threads asynchronously after `build()` returns; wait (bounded)
+        /// until `expected` of them are counted so the gauges are exact from the first read.
+        pub fn wait_started(&self, expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self.live() < expected && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Gives threads that are on their way out a moment to be counted as stopped.
+        pub fn settle(&self, max: Duration) {
+            let deadline = Instant::now() + max;
+            while self.live() != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
 
     pub fn opened() {
         TOTAL_OPENS.fetch_add(1, SeqCst);
@@ -135,14 +261,35 @@ pub(crate) mod audit {
         UNCLEAN_DROPS.fetch_add(1, SeqCst);
     }
 
+    /// A handle left the registry (`ftw_close` won the removal).
+    pub fn invalidated() {
+        TOTAL_INVALIDATIONS.fetch_add(1, SeqCst);
+    }
+
+    /// A worker's Tokio runtime was built.
+    pub fn runtime_built() {
+        TOTAL_RUNTIMES_BUILT.fetch_add(1, SeqCst);
+    }
+
+    /// `Worker::drop` is about to ask the runtime to stop.
+    pub fn runtime_shutdown_requested() {
+        TOTAL_SHUTDOWN_REQUESTED.fetch_add(1, SeqCst);
+    }
+
+    pub fn record_shutdown(outcome: Shutdown) {
+        SHUTDOWNS.record(outcome);
+    }
+
     /// Process-wide counters (camelCase on the wire, like every other envelope).
     pub fn stats() -> Value {
         let opens = TOTAL_OPENS.load(SeqCst);
         let closes = TOTAL_CLOSES.load(SeqCst);
         let allocs = TOTAL_ALLOCS.load(SeqCst);
         let frees = TOTAL_FREES.load(SeqCst);
+        let live = opens.saturating_sub(closes);
+        let registered = crate::registered_workers() as u64;
         json!({
-            "liveWorkers": opens.saturating_sub(closes),
+            "liveWorkers": live,
             "liveCstrings": allocs.saturating_sub(frees),
             "totalOpens": opens,
             "totalCloses": closes,
@@ -151,12 +298,25 @@ pub(crate) mod audit {
             "maxInFlightCalls": MAX_IN_FLIGHT_CALLS.load(SeqCst),
             "maxInFlightPolls": MAX_IN_FLIGHT_POLLS.load(SeqCst),
             "uncleanDrops": UNCLEAN_DROPS.load(SeqCst),
+            // Handles still in the registry, and workers that left it but are not torn down yet.
+            "registeredHandles": registered,
+            "drainingWorkers": live.saturating_sub(registered),
+            "totalInvalidations": TOTAL_INVALIDATIONS.load(SeqCst),
+            "totalRuntimesBuilt": TOTAL_RUNTIMES_BUILT.load(SeqCst),
+            "totalRuntimeShutdownRequested": TOTAL_SHUTDOWN_REQUESTED.load(SeqCst),
+            "totalRuntimeShutdownCompleted": SHUTDOWNS.completed(),
+            "totalRuntimeShutdownUnconfirmed": SHUTDOWNS.unconfirmed(),
+            "backgroundRuntimeDrops": SHUTDOWNS.background(),
+            "liveRuntimeThreads": LIVE_RUNTIME_THREADS.load(SeqCst),
         })
     }
 }
 
 #[cfg(not(any(test, feature = "ffi-audit")))]
 pub(crate) mod audit {
+    use super::Shutdown;
+    use std::time::Duration;
+
     #[inline(always)]
     pub fn opened() {}
     #[inline(always)]
@@ -169,6 +329,30 @@ pub(crate) mod audit {
     pub fn in_flight(_calls: usize, _polls: usize) {}
     #[inline(always)]
     pub fn unclean_drop() {}
+    #[inline(always)]
+    pub fn invalidated() {}
+    #[inline(always)]
+    pub fn runtime_built() {}
+    #[inline(always)]
+    pub fn runtime_shutdown_requested() {}
+    #[inline(always)]
+    pub fn record_shutdown(_outcome: Shutdown) {}
+
+    /// No counting in a production build: a zero-sized stand-in with the same shape. (A tuple
+    /// struct, not a unit struct, so `ThreadCounter::default()` stays lint-clean.)
+    #[derive(Clone, Default)]
+    pub struct ThreadCounter(());
+
+    impl ThreadCounter {
+        #[inline(always)]
+        pub fn live(&self) -> usize {
+            0
+        }
+        #[inline(always)]
+        pub fn wait_started(&self, _expected: usize) {}
+        #[inline(always)]
+        pub fn settle(&self, _max: Duration) {}
+    }
 }
 
 pub const ABI_VERSION: u64 = 1;
@@ -176,8 +360,9 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 static NEXT_WORKER: AtomicU64 = AtomicU64::new(1);
-/// Next handle token. Tokens are never zero (zero is the null handle) and never reused while
-/// their worker is registered.
+/// Next handle token. Tokens are never zero (zero is the null handle) and are **never reused for
+/// the life of the process**: the counter only moves forward and refuses to wrap (see
+/// [`allocate_token_from`]), so a stale token can never name a later worker.
 static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
 /// handle token -> live worker. The registry owns one `Arc`; every in-flight call or poll owns
 /// another, so a worker outlives the operations that are inside it.
@@ -463,6 +648,11 @@ pub struct Worker {
     runtime: Option<tokio::runtime::Runtime>,
     core: Core,
     cancel: watch::Receiver<u64>,
+    /// Live OS threads of `runtime` (a zero-sized stand-in outside audit builds).
+    threads: audit::ThreadCounter,
+    /// Set once the worker was entered in the registry and counted by `audit::opened`, so
+    /// `Drop` only balances it with `audit::closed` when it was counted.
+    registered: AtomicBool,
 }
 
 // `ftw_poll_events` runs on another thread than `ftw_call` against the same `Arc<Worker>`.
@@ -473,26 +663,52 @@ const _: fn() = || {
 
 impl Worker {
     fn new() -> TwResult<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let threads = audit::ThreadCounter::default();
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder
             .worker_threads(2)
             .thread_name("fushi-twitch")
-            .enable_all()
+            .enable_all();
+        #[cfg(any(test, feature = "ffi-audit"))]
+        {
+            let on_start = threads.clone();
+            let on_stop = threads.clone();
+            builder
+                .on_thread_start(move || on_start.started())
+                .on_thread_stop(move || on_stop.stopped());
+        }
+        let runtime = builder
             .build()
             .map_err(|_| TwError::with_message(code::INTERNAL, "runtime could not be built"))?;
-        let core = Core::new()?;
+        audit::runtime_built();
+        threads.wait_started(2);
+        let core = match Core::new() {
+            Ok(core) => core,
+            Err(error) => {
+                // The runtime was already counted as built, so its shutdown is counted too.
+                audit::runtime_shutdown_requested();
+                shut_down_runtime(runtime, &threads);
+                return Err(error);
+            }
+        };
         let id = NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
         let (sender, cancel) = watch::channel(0u64);
-        CANCEL
-            .lock()
-            .map_err(|_| TwError::new(code::INTERNAL))?
-            .insert(id, sender);
-        Ok(Self {
+        let worker = Self {
             id,
             lifecycle: Lifecycle::new(),
             runtime: Some(runtime),
             core,
             cancel,
-        })
+            threads,
+            registered: AtomicBool::new(false),
+        };
+        // Registered last: if this fails, `worker` is dropped and its runtime is shut down (and
+        // counted) like any other.
+        CANCEL
+            .lock()
+            .map_err(|_| TwError::new(code::INTERNAL))?
+            .insert(id, sender);
+        Ok(worker)
     }
 
     /// Admits one `ftw_call`; `None` once the worker is closing or closed.
@@ -619,53 +835,104 @@ impl Drop for Worker {
         // be in flight any more (every operation holds an `Arc`), and every step is idempotent.
         self.start_closing();
         if let Some(runtime) = self.runtime.take() {
-            shut_down_runtime(runtime);
+            audit::runtime_shutdown_requested();
+            shut_down_runtime(runtime, &self.threads);
         }
         self.lifecycle.finish_close();
-        audit::closed();
+        // Only a worker that `register_worker` counted as open is counted as closed.
+        if self.registered.load(Ordering::SeqCst) {
+            audit::closed();
+        }
     }
 }
 
-/// Shuts a worker runtime down, waiting at most `CLOSE_GRACE` for its tasks. Tokio refuses to
-/// block inside an async context, and the last `Arc<Worker>` may be released from one, so there
-/// the shutdown is handed to a short-lived thread that is not joined.
-fn shut_down_runtime(runtime: tokio::runtime::Runtime) {
+/// Shuts a worker runtime down, waiting at most `CLOSE_GRACE` for its tasks, and records how it
+/// ended. Tokio refuses to block inside an async context, and the last `Arc<Worker>` may be
+/// released from one, so there the shutdown is handed to a short-lived thread that is not joined.
+fn shut_down_runtime(runtime: tokio::runtime::Runtime, threads: &audit::ThreadCounter) {
     if tokio::runtime::Handle::try_current().is_err() {
-        runtime.shutdown_timeout(CLOSE_GRACE);
+        audit::record_shutdown(shut_down_runtime_with_grace(runtime, threads, CLOSE_GRACE));
         return;
     }
     let slot = Arc::new(Mutex::new(Some(runtime)));
     let handoff = Arc::clone(&slot);
+    let offloaded = threads.clone();
     let spawned = std::thread::Builder::new()
         .name("fushi-twitch-rt-drop".into())
         .spawn(move || {
             let runtime = handoff.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(runtime) = runtime {
-                runtime.shutdown_timeout(CLOSE_GRACE);
+                audit::record_shutdown(shut_down_runtime_with_grace(
+                    runtime,
+                    &offloaded,
+                    CLOSE_GRACE,
+                ));
             }
         });
     if spawned.is_err() {
         // No thread could be started: stop the runtime without waiting, which is allowed in an
-        // async context, rather than dropping it there (that would panic).
+        // async context, rather than dropping it there (that would panic). Nothing was waited
+        // for, so this is never counted as a completed shutdown.
         let runtime = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(runtime) = runtime {
             runtime.shutdown_background();
+            audit::record_shutdown(Shutdown::Background);
         }
     }
 }
 
-/// Registers a new worker and returns its opaque handle token (never zero, never reused while
-/// the worker is registered). The token is an integer without provenance: it cannot be
-/// dereferenced, only looked up.
+/// `Runtime::shutdown_timeout(grace)` plus an honest verdict. Returning from it only means that
+/// either everything stopped or the grace ran out, and the call cannot say which, so the verdict
+/// is `Completed` only when it came back **inside** the grace and every runtime thread has
+/// stopped (given a tiny bounded moment to be counted). Anything else is `Unconfirmed`.
+fn shut_down_runtime_with_grace(
+    runtime: tokio::runtime::Runtime,
+    threads: &audit::ThreadCounter,
+    grace: Duration,
+) -> Shutdown {
+    let started = Instant::now();
+    runtime.shutdown_timeout(grace);
+    let elapsed = started.elapsed();
+    if elapsed >= grace {
+        return Shutdown::Unconfirmed;
+    }
+    threads.settle(Duration::from_millis(150));
+    if threads.live() == 0 {
+        Shutdown::Completed
+    } else {
+        Shutdown::Unconfirmed
+    }
+}
+
+/// Hands out the next handle token from `counter`, or `None` once it is exhausted. The counter
+/// only moves forward and never wraps: a wrapping `fetch_add` would eventually reissue the token
+/// of a long-closed worker (and `0`, the null handle), turning a stale handle into a live one.
+fn allocate_token_from(counter: &AtomicUsize) -> Option<usize> {
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            current.checked_add(1)
+        })
+        .ok()
+}
+
+/// Registers a new worker and returns its opaque handle token (never zero, never reused). The
+/// token is an integer without provenance: it cannot be dereferenced, only looked up. Returns
+/// null, with the worker torn down cleanly and never counted as open, if the token space is
+/// exhausted.
 fn register_worker(worker: Worker) -> *mut Worker {
+    register_worker_with(worker, &NEXT_HANDLE)
+}
+
+fn register_worker_with(worker: Worker, counter: &AtomicUsize) -> *mut Worker {
+    // Before the lock: a refused worker is dropped here, and tearing a runtime down must never
+    // happen while the registry is locked.
+    let Some(token) = allocate_token_from(counter) else {
+        drop(worker);
+        return std::ptr::null_mut();
+    };
+    worker.registered.store(true, Ordering::SeqCst);
     let worker = Arc::new(worker);
     let mut workers = WORKERS.write().unwrap_or_else(|e| e.into_inner());
-    let token = loop {
-        let candidate = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-        if candidate != 0 && !workers.contains_key(&candidate) {
-            break candidate;
-        }
-    };
     workers.insert(token, worker);
     // Counted under the write lock, so no `remove_worker` (and thus no `audit::closed`) can
     // observe the worker before it has been counted as open.
@@ -690,7 +957,17 @@ fn remove_worker(handle: *mut Worker) -> Option<Arc<Worker>> {
         return None;
     }
     let mut workers = WORKERS.write().unwrap_or_else(|e| e.into_inner());
-    workers.remove(&handle.addr())
+    let removed = workers.remove(&handle.addr());
+    if removed.is_some() {
+        audit::invalidated();
+    }
+    removed
+}
+
+/// Number of handles currently in the registry (audit and tests only).
+#[cfg(any(test, feature = "ffi-audit"))]
+pub(crate) fn registered_workers() -> usize {
+    WORKERS.read().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 fn into_c(value: &Value) -> *mut c_char {
@@ -998,6 +1275,153 @@ mod tests {
         assert!(polled.is_null());
         // SAFETY: as above.
         unsafe { ftw_close(bogus) };
+    }
+
+    #[test]
+    fn tokens_never_wrap_or_repeat_once_the_counter_is_exhausted() {
+        let counter = AtomicUsize::new(usize::MAX - 1);
+        assert_eq!(allocate_token_from(&counter), Some(usize::MAX - 1));
+        for _ in 0..3 {
+            assert_eq!(allocate_token_from(&counter), None, "exhausted forever");
+            assert_eq!(
+                counter.load(Ordering::SeqCst),
+                usize::MAX,
+                "no wrap to 0 or 1"
+            );
+        }
+        let fresh = AtomicUsize::new(1);
+        assert_eq!(allocate_token_from(&fresh), Some(1));
+        assert_eq!(allocate_token_from(&fresh), Some(2));
+    }
+
+    #[test]
+    fn a_registration_without_a_token_fails_closed_and_leaves_nothing_behind() {
+        let worker = Worker::new().expect("a worker can be built");
+        let id = worker.id;
+        assert!(CANCEL.lock().unwrap().contains_key(&id));
+        assert!(!worker.registered.load(Ordering::SeqCst));
+        let exhausted = AtomicUsize::new(usize::MAX);
+        let handle = register_worker_with(worker, &exhausted);
+        assert!(handle.is_null(), "no token, no handle");
+        assert!(
+            !CANCEL.lock().unwrap().contains_key(&id),
+            "the refused worker's cancel entry is removed by its drop"
+        );
+        assert_eq!(exhausted.load(Ordering::SeqCst), usize::MAX);
+    }
+
+    #[test]
+    fn open_and_close_move_the_lifecycle_counters_in_order() {
+        let before = audit::stats();
+        let worker = Handle::open();
+        let during = audit::stats();
+        // SAFETY: the handle is only looked up.
+        unsafe { ftw_close(worker.0) };
+        let after = audit::stats();
+        // Parallel tests only ever add to these process-wide counters, so each must have grown.
+        for (key, from, to) in [
+            ("totalRuntimesBuilt", &before, &during),
+            ("totalInvalidations", &during, &after),
+            ("totalRuntimeShutdownRequested", &during, &after),
+        ] {
+            assert!(
+                after[key].as_u64() > before[key].as_u64()
+                    && to[key].as_u64() >= from[key].as_u64(),
+                "{key} did not advance: {before} -> {after}"
+            );
+        }
+        for key in [
+            "registeredHandles",
+            "drainingWorkers",
+            "totalRuntimeShutdownCompleted",
+            "totalRuntimeShutdownUnconfirmed",
+            "backgroundRuntimeDrops",
+            "liveRuntimeThreads",
+        ] {
+            assert!(after.get(key).is_some(), "stats lacks {key}");
+        }
+    }
+
+    /// A runtime wired to `threads` exactly like `Worker::new` wires its own.
+    fn counted_runtime(threads: &audit::ThreadCounter) -> tokio::runtime::Runtime {
+        let on_start = threads.clone();
+        let on_stop = threads.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .on_thread_start(move || on_start.started())
+            .on_thread_stop(move || on_stop.stopped())
+            .build()
+            .expect("a runtime can be built");
+        threads.wait_started(2);
+        runtime
+    }
+
+    #[test]
+    fn an_idle_runtime_that_stops_inside_its_grace_is_completed() {
+        let threads = audit::ThreadCounter::default();
+        assert!(threads.live() == 0);
+        let runtime = counted_runtime(&threads);
+        assert!(threads.live() > 0, "the runtime threads are counted");
+        let outcome = shut_down_runtime_with_grace(runtime, &threads, Duration::from_secs(10));
+        assert_eq!(outcome, Shutdown::Completed);
+        assert_eq!(
+            threads.live(),
+            0,
+            "completed means every thread has stopped"
+        );
+        let counters = audit::ShutdownCounters::new();
+        counters.record(outcome);
+        assert_eq!(
+            (
+                counters.completed(),
+                counters.unconfirmed(),
+                counters.background()
+            ),
+            (1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_shutdown_that_outlives_its_grace_is_unconfirmed_and_never_completed() {
+        let threads = audit::ThreadCounter::default();
+        let runtime = counted_runtime(&threads);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        // A blocking task that stays busy far beyond the short grace used below.
+        runtime.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            std::thread::sleep(Duration::from_millis(700));
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the busy task started");
+        let outcome = shut_down_runtime_with_grace(runtime, &threads, Duration::from_millis(50));
+        assert_eq!(outcome, Shutdown::Unconfirmed);
+        let counters = audit::ShutdownCounters::new();
+        counters.record(outcome);
+        assert_eq!(counters.unconfirmed(), 1);
+        assert_eq!(
+            counters.completed(),
+            0,
+            "returning from the call proves nothing"
+        );
+        assert_eq!(counters.background(), 0);
+        // The busy thread does finish eventually; the gauge then drains by itself.
+        threads.settle(Duration::from_secs(10));
+        assert_eq!(threads.live(), 0);
+    }
+
+    #[test]
+    fn a_background_shutdown_is_always_unconfirmed_and_never_completed() {
+        let counters = audit::ShutdownCounters::new();
+        counters.record(Shutdown::Background);
+        counters.record(Shutdown::Background);
+        assert_eq!(counters.background(), 2);
+        assert_eq!(counters.unconfirmed(), 2);
+        assert_eq!(counters.completed(), 0);
+        counters.record(Shutdown::Completed);
+        assert_eq!(counters.completed(), 1);
+        assert_eq!(counters.unconfirmed(), 2);
     }
 
     #[test]

@@ -30,13 +30,13 @@ place the CI results are recorded. The safety contract of the boundary itself is
 `packages/fushi_twitch/pubspec.yaml`, the root `pubspec.yaml` and `pubspec.lock`,
 `native/fushi_stremio/**`, `native-stremio.yml`, `native-twitch.yml`, `twitch-validation.yml`,
 `fushi/lib/**`. `criterion` and `flutter_rust_bridge` (`=2.13.0`, `default-features = false`) exist only
-inside `bench_compare/`. The production library still exports exactly the six `ftw_*` symbols; the
-`guard` job of the workflow checks that, that the manifests contain none of the benchmark names, that
-the commit which introduced the workflow touched none of the protected paths, and that the plain
-release library passes `verify_release_artifact.py --execute`. `ffi-audit` is never enabled in any
-benchmark build (each library is built with its own `cargo build -p`, so features never unify).
-
-No production transport was migrated. The comparison is evidence for a later decision (section 8).
+inside `bench_compare/`. During Milestone 1.5b, the production library exported only the six ABI v1
+`ftw_*` symbols and no production transport had been migrated yet; the `guard` job checks that
+neither benchmark crate enters the production manifests and that the release artifact exports match
+the active ABI (updated in Milestone 1.5c commit `57bc5f7264` to verify the 10 additive ABI v2
+exports). `ffi-audit` is never enabled in any benchmark build (each library is built with its own
+`cargo build -p`, so features never unify). Real production-bridge B2 vs A verification results added
+in Milestone 1.5c appear in section 9.1.
 
 ## 2. Layer 1: what the boundary costs today
 
@@ -362,7 +362,7 @@ Pre-registered criteria (written before the runs existed): moving a production t
   5. **Justified surface vs B:** B2 beats B in CPU (`4.7%` vs `8.0%` at `w=0`; `3.7%` vs `5.7%` at `w=33`), tail latency (`49 µs` vs `429 µs`), allocations (`~8x` fewer), and wire size (`-42%`), at a binary cost of only `+13.4 KB` over A (`+12.5 KB` over B) with zero codegen and zero `.asTypedList` violation.
 * **Formally rejected: Variant C (`flutter_rust_bridge` v2.13.0).**
   Variant C is slower than B2 at every rate/window (`10.0%` vs `4.7%` CPU at `w=0`; `534 µs` vs `49 µs` p99), inflates the `.so` by `+450.4 KB` over A (`+356.0 KB` over prod), adds `+10` OS threads (`14–15` vs `4–5`), retains `100.8 KB` GC-deferred external buffers post-load (`allo-isolate`), requires `cargo-expand` + `libclang-dev` + dual DTO/model layers, and conflicts with Fushi's C ABI and `ffi_typed_list_view_guard_test.dart` conventions.
-* **Next step:** Promote B2 into `native/fushi_twitch` and `packages/fushi_twitch` in **Milestone 1.5c** before Milestone 2, preserving M1.5a safety guarantees, keeping Variant A temporarily as a runtime/ABI fallback, validating ABI v2 compatibility, fuzzing `FTB1`, and benchmarking the real production bridge (B2 vs A).
+* **Promoted & verified in Milestone 1.5c (`57bc5f7264`):** Variant B2 is now promoted additively into production (`ABI_VERSION = 2`, 10 exports) with Variant A retained as fallback, all M1.5a/c safety and fuzzing gates passed (`twitch-ffi-safety.md` section 6.3), and the real unmodified `TwitchClient` B2 vs A benchmark is verified below (section 9.1).
 
 ## 9. Verified observations & resolved issues
 
@@ -370,9 +370,32 @@ Pre-registered criteria (written before the runs existed): moving a production t
   * **FRB `polisher/add_mod_to_lib.rs` raw substring check:** FRB v2.13.0 scans `src/lib.rs` with `.contains("mod frb_generated;")` even inside `//!` doc comments and prepends a duplicate module line if absent; removing that literal from comments and pinning `cargo-expand 1.0.130 --locked` made codegen deterministic.
   * **Phased golden `verify`:** pushing all 3 golden phases at once overflowed capacity-8 `retained` before Phase 0 drained; draining phase-by-phase with a Variant C emitter-park barrier fixed `verify` without weakening `droppedRetained == 4`.
   * **`C shutdown` `Arc` cycle and GC-deferred `allo-isolate` buffers:** guarding `Notifier::set_hook` under `self.slot` mutex, switching `Ctx.hooks` to `Mutex<Option<Vec<_>>>`, cleaning `gates()` in `DoneGuard::drop`, and calling `_forceGc()` before measuring settled Rust `live_bytes` eliminated intermittent `> 32 KiB` live-byte residuals (`post_gc_2nd = 0 B`, `post_gc_all = 96 B`, `active_contexts_after = 0`).
-* **Open harness bug carried into M1.5c:** `tool/bench_bridge.dart` `client` mode failed (`TwitchException(no_pending_flow)`) due to calling `client.pollDeviceLogin()` twice unconditionally while the mock authorized on poll 1; will be fixed in M1.5c alongside real-bridge B2 vs A benchmarks.
+* **Harness bug resolved & verified in Milestone 1.5c (`533df2d9f9` / `57bc5f7264`):** `tool/bench_bridge.dart` `client` mode was fixed so it polls device login only until authorized; run `49744738586` passed all `198/198` AOT and `15/15` JIT cells with `0` failures.
 * **Committed lockfiles inside `bench_compare/`:** `bench_compare/Cargo.lock` and `dart/pubspec.lock` remain uncommitted in M1.5b (archived inside CI run `49457710139` `locks/`); production manifests remained completely untouched.
 * **Shared-runner noise:** three counterbalanced repetitions (`273` cells) kept ratios tight and reproducible under `FUSHI_TWITCH_SEED=0x5EEDCAFE20260115`.
+
+### 9.1 Milestone 1.5c Real `TwitchClient` Verification (`57bc5f7264`, Run `49744738586`)
+
+After promoting Variant B2 to production ABI v2, `twitch-benchmarks.yml` ([run `49744738586`](https://github.com/arrow-poppa/Fushi/actions/runs/49744738586), seed `0x5EEDCAFE20260115`, Linux x64 `ubuntu-24.04`) ran `guard` and `layer1-bridge` against the shipped release `libfushi_twitch.so` (`4,668,880` B, **`+22,320` B / `+22.3 KB`** over M1.5a's `4,646,560` B). Additionally, push [run `49743025366`](https://github.com/arrow-poppa/Fushi/actions/runs/49743025366) (`533df2d9f9`) passed `guard` and `compare` Stage 1 (A/B/B2/C compilation, `verify`, and `stress`), confirming `chat.rs` broke nothing in `bench_compare/`.
+
+* **Matrix integrity:** `198/198` AOT cells (`156` raw + `42` real `TwitchClient`) and `15/15` JIT VM-service cells passed with **`0` failures**, **`0` dropped messages**, **`0` unaccounted**, **`0` `binary_decode_failures`**, **`0` `stale_wakeups_ignored`**, `negotiated_abi == 2`, and `active_event_transport == requested` on every cell.
+* **Main-isolate `ftw_open` / `ftw_close` (AOT, ABI v2):** `dlopen` `p50=207 / p95=241 / p99=241 µs` (`n=15`); `ftw_open` cold `p50=147 / p95=194 / p99=194 µs` (`n=15`); `ftw_open` warm `p50=41 / p95=57 / p99=74 µs` (`n=200`, max `190 µs`); `ftw_close` warm `p50=25 / p95=41 / p99=67 µs` (`n=200`).
+
+| Real `TwitchClient` scenario (AOT, Linux x64) | Metric | **B2 (`dartPortBinary`)** | **A (`timerJsonFallback`)** |
+|---|---|---|---|
+| `idle` (15 s, w=16 / w=33 ms) | binary polls, wakeups, CPU % | **`0` / `0`, `1.80%` / `1.93%`** | `0` / `0` (JSON timer), `2.20%` / `2.07%` |
+| `burst 100/s`, w=16 ms | e2e p50 / p95 / p99, CPU % | **`7.18 / 17.13 / 17.20 ms`**, **`4.75%`** | `17.29 / 106.41 / 116.40 ms`, `5.75%` |
+| `burst 500/s`, w=16 ms | e2e p50 / p95 / p99, CPU % | **`9.04 / 17.03 / 17.05 ms`**, **`5.00%`** | `20.28 / 115.98 / 124.15 ms`, `6.75%` |
+| `burst 1000/s`, w=16 ms | e2e p50 / p95 / p99, CPU % | **`9.05 / 16.99 / 17.04 ms`**, **`5.75%`** | `19.41 / 115.67 / 123.82 ms`, `6.50%` |
+| `sustained 1000/s`, w=16 ms | e2e p50 / p95 / p99, CPU % | **`9.04 / 17.00 / 17.04 ms`**, **`10.00%`** | `9.35 / 17.29 / 17.39 ms`, `12.75%` |
+| `burst 100/s`, w=33 ms | e2e p50 / p95 / p99, CPU % | **`23.89 / 34.04 / 34.06 ms`**, **`4.25%`** | `133.24 / 218.32 / 247.26 ms`, `5.00%` |
+| `burst 500/s`, w=33 ms | e2e p50 / p95 / p99, CPU % | **`18.06 / 34.00 / 34.05 ms`**, **`5.75%`** | `120.87 / 208.97 / 230.18 ms`, `6.00%` |
+| `burst 1000/s`, w=33 ms | e2e p50 / p95 / p99, CPU % | **`18.08 / 33.08 / 34.08 ms`**, **`5.50%`** | `122.94 / 212.89 / 234.86 ms`, `6.00%` |
+| `sustained 1000/s`, w=33 ms | e2e p50 / p95 / p99, CPU % | **`17.29 / 33.08 / 34.08 ms`**, **`10.50%`** | `17.85 / 33.66 / 34.68 ms`, `12.00%` |
+| `sustained 1000/s`, w=50 ms | e2e p50 / p95 / p99, CPU % | **`26.12 / 49.12 / 51.10 ms`**, **`10.00%`** | `26.94 / 49.94 / 51.93 ms`, `11.75%` |
+| JIT VM-service memory (`w=33 ms`, `100`–`1000/s`) | `dart_heap_used`, `dart_external_bytes` | **`20.96–24.04 MB`**, **`5.70 MB`** | `24.04–27.78 MB`, `10.62 MB` (~1.86x external) |
+
+Real-client measurements corroborate the M1.5b isolated comparison: on the production `TwitchClient` worker isolate, `dartPortBinary` eliminates `timerJsonFallback`'s `116–247 ms` idle-backoff burst tail spikes (~6.8x–7.3x lower burst p99 at `w=16/33 ms`), cuts sustained `1000 msg/s` CPU by `1.5–2.75` percentage points across all three batch windows, and reduces Dart VM external memory pressure by ~46% under JIT.
 
 ## 10. Running it
 

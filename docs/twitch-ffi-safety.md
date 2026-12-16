@@ -33,12 +33,15 @@ selecting **Variant B2** (coalesced `DartPort` + `FTB1` compact binary codec).
 Dart decoder, with the timer-driven JSON lane (the former Variant A) kept as the fallback. Section 8
 is the design; sections 1, 3 and 5 to 7 carry its ABI rows, `unsafe` inventory, harnesses and limits.
 
-> **Milestone 1.5c evidence status: everything below that is specific to it is `PENDING CI EXECUTION`.**
-> It was written under the same compile-in-CI-only rule, and this time nothing of it has been
-> compiled, analyzed or run anywhere yet: no `cargo`, `dart analyze`, `dart test` or fuzz execution,
-> on the authoring machine or on CI. Only formatting (`cargo fmt --check`, `dart format`), the
-> Python gate scripts' byte-compilation and YAML parsing were run locally. Section 6.3 lists exactly
-> which CI jobs must go green before any claim in section 8 can be called verified.
+> **Milestone 1.5c evidence status: VERIFIED ON CI.** Everything below was compiled, tested,
+> fuzzed, and benchmarked exclusively on GitHub Actions (compile-in-CI-only rule) at commit
+> `57bc5f7264` with deterministic seed `0x5EEDCAFE20260115`:
+> * `native-twitch.yml` [run `49744703473`](https://github.com/arrow-poppa/Fushi/actions/runs/49744703473) (5/5 PASS: `guards`, Linux, Windows, macOS arm64, Android static 10 exports),
+> * `twitch-validation.yml` [run `49744732760`](https://github.com/arrow-poppa/Fushi/actions/runs/49744732760) (9/9 PASS: `clippy-audit`, `abi-audit`, `loom` 9/9, `miri` 16/16, `asan-lsan`, `tsan`, `stress-10k` + dual-lane Dart stress, 5-target `fuzz` 7.07M runs, `twitch-cli`),
+> * `twitch-benchmarks.yml` [run `49744738586`](https://github.com/arrow-poppa/Fushi/actions/runs/49744738586) (`guard` + `layer1-bridge` real `TwitchClient` B2 vs A: 198/198 AOT + 15/15 JIT cells, 0 failures/drops), plus Stage 1 `compare` [run `49743025366`](https://github.com/arrow-poppa/Fushi/actions/runs/49743025366) on `533df2d9f9` confirming `chat.rs` kept `bench_compare` green.
+>
+> Section 6.3 records the exact verified results. Only **physical Android arm64** hardware
+> execution remains **PENDING** (deferred to Milestone 4).
 
 ## 1. ABI contract and ownership
 
@@ -548,11 +551,11 @@ the simulated-failure messages.
 
 ## 6. Results and benchmarks
 
-**Scope of this section.** The table and the Milestone 1.5b notes below are the evidence of the runs
-that verified **ABI v1** (six exports, `167`/`171` unit tests, the JSON lane). Milestone 1.5c changes
-those numbers (ten exports, new unit, ABI, Miri, loom and Dart tests, two lanes) and has **not run on
-any CI yet**: its required evidence is listed in section 6.3, every line marked
-`PENDING CI EXECUTION`. Nothing in the table below is a claim about the Milestone 1.5c code.
+**Scope of this section.** The table and the Milestone 1.5b notes below record the baseline CI runs
+that verified **ABI v1** (six exports, `167`/`171` unit tests, the JSON lane). The **Milestone 1.5c
+(ABI v2)** verification runs (ten exports, `211` unit tests, `32` audit `abi_safety` tests, `9`
+loom models, `16` Miri tests, 5 fuzz targets, dual-lane Dart tests, and real-client B2 vs A
+benchmarks) are recorded in **section 6.3**.
 
 Recorded from GitHub Actions runs on commit `d179449b3d` (`native-twitch.yml` run `49433697877` and `twitch-validation.yml` run `49433706072`), commit `6761044049` (`native-twitch.yml` run `49447699703` including macOS arm64; `twitch-benchmarks.yml` run `49447700064`), and commit `60a021c09a` (`twitch-benchmarks.yml` runs `49456316516` and `49457710139`), all with deterministic seed `0x5EEDCAFE20260115`. These runs demonstrate behaviour under the covered harnesses on CI runners; they are not an absolute proof of memory safety (section 5.3).
 
@@ -576,7 +579,7 @@ Recorded from GitHub Actions runs on commit `d179449b3d` (`native-twitch.yml` ru
 ### 6.1 Pending targets & external runner status
 
 * **`native (macos, macos-latest)` — RESOLVED:** after earlier hosted macOS arm64 capacity cancellations (`49425817674`, `152165053747`), [run `49447699703`](https://github.com/arrow-poppa/Fushi/actions/runs/49447699703) (`6761044049`, job `152213182916`) acquired `macos-latest` and passed all Rust unit (`171`), `abi_safety` (`15`), release-gate Mach-O `--execute` (`4,186,832` B), `dart analyze`, and Dart lifecycle/crash tests (`+61 ~2`, `20`-iter/`30`-crash stress RSS `+1.0 MiB`).
-* **Physical Android arm64 hardware (sole remaining pending target):** CI only validates cross-compiled ELF AArch64 headers, the exported `ftw_*` symbols (6 through Milestone 1.5b, `4,270,504` B; 10 from Milestone 1.5c, `PENDING CI EXECUTION`), and absence of audit strings. Runtime execution and end-to-end device benchmarks run later on real hardware (Milestone 4).
+* **Physical Android arm64 hardware (sole remaining pending target):** CI only validates cross-compiled ELF AArch64 headers, the exported `ftw_*` symbols (6 through Milestone 1.5b, `4,270,504` B; 10 in Milestone 1.5c, `4,299,800` B, static PASS in run `49744703473`), and absence of audit strings. Runtime execution and end-to-end device benchmarks run later on real hardware (Milestone 4).
 
 ### 6.2 Milestone 1.5b commitments (verified)
 
@@ -586,28 +589,32 @@ All three architectural measurements triggered by M1.5a have been completed on C
 * **Registry contention and `Arc` overhead — VERIFIED:** `WORKERS` `RwLock` lookup adds `+20 ns` (`50 ns` vs `30 ns` p50) single-threaded and `+0.40 µs` on idle `ftw_poll_events` (`3.37 µs` vs `2.97 µs`), remaining negligible relative to JSON serialization (`24–3,319 µs`).
 * **Isolated transport comparison (A / B / B2 / C) — VERIFIED:** All four transports passed `verify` (`A==B==B2==C`, `11/11`) and `stress` (`20/20`). Variant **B2** (`DartPort` coalesced wakeup + `FTB1` binary codec) won cleanly on idle wakeups (`0` vs `116–882`), sustained/burst tail latency (`49 µs` at w=0; eliminates A's `113–237 ms` burst spikes), CPU (`3.7–4.2%` vs `5.7–6.0%`), Rust allocs (`-87%`), and binary footprint (`+13.4 KB` vs A). Variant **C** (FRB v2.13.0) was rejected (`10.0%` CPU at w=0, `+450.4 KB` vs A, `14–15` OS threads, `100.8 KB` GC-deferred residuals). **Milestone 1.5c** promotes B2 next while keeping Variant A temporarily as fallback and preserving every M1.5a guarantee.
 
-### 6.3 Milestone 1.5c: required CI evidence (`PENDING CI EXECUTION`)
+### 6.3 Milestone 1.5c: verified CI evidence (commit `57bc5f7264`)
 
-None of this has been compiled or executed. Each line names what has to be green, and where, before
-the Milestone 1.5c claims in section 8 may be called verified.
+Recorded from GitHub Actions runs on commit [`57bc5f7264`](https://github.com/arrow-poppa/Fushi/commit/57bc5f7264f64b6f48f18bdef3d8a8a9e88b4375)
+with deterministic seed `0x5EEDCAFE20260115` (plus `533df2d9f9` push run `49743025366` for `compare` Stage 1):
 
-| Where | What it must show | Status |
+| Where | Verified CI result | Status |
 |---|---|---|
-| `native-twitch.yml` `guards` | No `flutter_rust_bridge`, Material or Cupertino import anywhere in `packages/fushi_twitch/lib`; the workspace and worktree-root guards stay clean. | PENDING CI EXECUTION |
-| `native-twitch.yml` `native` (Linux, Windows, macOS arm64) | `cargo fmt --check`; clippy `-D warnings` (every `unsafe` block documented, one operation each); the unit tests of `codec`, `notifier` and `dart_port`, the ABI v2 cases of `abi_safety` and (Linux) `miri_abi`; `verify_release_artifact.py --execute` with **exactly ten** exports (`verify_pe_exports.py` on Windows); `dart analyze lib test` with no warning; `dart test -r expanded`: `ftb1_codec_test.dart`, `client_test.dart` and `lifecycle_stress_test.dart` on both lanes. | PENDING CI EXECUTION |
-| `native-twitch.yml` `native` (Android) | Static check only: ten exports, no audit string, ELF AArch64 header. | PENDING CI EXECUTION |
-| `twitch-validation.yml` `clippy-audit`, `abi-audit` | `-D warnings` with `ffi-audit`; the audit counters of ABI v2 (`liveBinBuffers`, the wakeup counters) are exact after the doorbell and binary-poll tests. | PENDING CI EXECUTION |
-| `twitch-validation.yml` `loom` | The wakeup-gate models: no lost wakeup against a racing rearm, no post after `close`, attach and detach racing with close. | PENDING CI EXECUTION |
-| `twitch-validation.yml` `miri` | The new `miri_abi` cases (made-up token on the binary lane, `ftw_free_bin` round trip, `FTB1` round trips and malformed frames, the C callback gate). | PENDING CI EXECUTION |
-| `twitch-validation.yml` `sanitizers` | ASan, LSan and TSan with the new tests; the single `tsan.supp` rule stays the only suppression. | PENDING CI EXECUTION |
-| `twitch-validation.yml` `stress-10k` | The Dart reopen and crash stress on both lanes with an audit build: no live worker, C string or binary buffer left, no failed post, bounded threads and RSS. | PENDING CI EXECUTION |
-| `twitch-validation.yml` `fuzz` | Five targets; the new `fuzz_ftb1_codec` finds no panic, no undocumented error tag and no round-trip change. | PENDING CI EXECUTION |
-| `twitch-benchmarks.yml` `guard` | The production manifests stay free of benchmark dependencies; the exports gate counts ten. | PENDING CI EXECUTION |
-| `twitch-benchmarks.yml` `layer1-bridge` | The production client measured once per transport (`dartPortBinary`, `timerJsonFallback`), idle and at 100, 500 and 1,000 messages per second, sustained and bursty, each cell carrying `transport` and `active_event_transport`. The numbers go into `twitch-ffi-benchmarks.md` only after the run exists. | PENDING CI EXECUTION |
+| `native-twitch.yml` `guards` (`49744703473` / `153241413516`) | No `flutter_rust_bridge`, Material or Cupertino import in `packages/fushi_twitch/lib`; workspace and worktree-root guards clean. | PASS |
+| `native-twitch.yml` `native (linux)` (`153241413884`) | `cargo fmt`, clippy `-D warnings`; `211` unit (`2.11s`), `22` `abi_safety` (`2` ignored, `0.68s`), `16` `miri_abi`; `libfushi_twitch.so` (`4,668,880` B, exact 10 exports, `--execute` incl. binary poll & doorbell); `dart analyze` clean; `dart test` `+113 ~3` (both lanes, 20-iter/30-crash stress). | PASS |
+| `native-twitch.yml` `native (windows)` (`153241413837`) | `211` unit (`2.25s`), `22` `abi_safety` (`2` ignored, `0.73s`); `fushi_twitch.dll` (`4,657,664` B, `verify_pe_exports.py` + `--execute` incl. ctypes doorbell); `dart analyze` clean; `dart test` `+113 ~3` (both lanes). | PASS |
+| `native-twitch.yml` `native (macos)` (`153241414099`) | `211` unit (`2.09s`), `22` `abi_safety` (`2` ignored, `0.93s`); `libfushi_twitch.dylib` (`4,220,160` B Mach-O, exact 10 exports, `--execute` incl. ctypes doorbell); `dart analyze` clean; `dart test` `+113 ~3` (both lanes). | PASS |
+| `native-twitch.yml` `native (android)` (`153241413946`) | Static check: `libfushi_twitch.so` (`4,299,800` B ELF AArch64), exact 10 exports, 0/7 audit strings. | PASS (static) |
+| `twitch-validation.yml` `clippy-audit`, `abi-audit` (`49744732760` / `153241545421`, `153241545368`) | Default & `--features ffi-audit` clippy `-D warnings` clean; `211` unit (`2.12s`) + `32` `abi_safety` (`2` ignored, `1.05s`) with exact ABI v2 audit counters (`liveBinBuffers`, wakeup counters). | PASS |
+| `twitch-validation.yml` `loom` (`153241544936`) | `9 passed; 0 failed` (`0.18s`, preemption bound 3), covering all 5 lifecycle models + all 4 doorbell wakeup-gate models. | PASS |
+| `twitch-validation.yml` `miri` (`153241545241`) | `16 passed; 0 failed` (`31.69s`, `-Zmiri-strict-provenance`), covering binary-lane made-up tokens, `ftw_free_bin`, `FTB1` round trips & malformed frames, and C callback gate. | PASS |
+| `twitch-validation.yml` `sanitizers` (`153241545291`, `153241545422`) | ASan+LSan: `211` unit (`3.67s`) + `32` `abi_safety` (`4.32s`), 0 UAF / 0 leaks. TSan (`tsan.supp`): `211` unit (`8.73s`, `2` suppressions) + `32` `abi_safety` (`13.01s`, `6` suppressions) on `race:tokio::runtime::io::driver::dispatch_event`, 0 `fushi_twitch` races. | PASS |
+| `twitch-validation.yml` `stress-10k` (`153241545339`) | 10,000 C-ABI iterations (`2.18s`); release `.so` (`4,668,880` B) accepted & audit `.so` (`4,682,144` B) rejected; dual-lane plain Dart (`+29 ~3`, 14 s) & audit Dart 1,000-cycle + 50-crash/75-crash (`+30 ~2`, 36 s, `stillOpen=0`, 0 audit leaks, bounded threads/RSS on both `auto` and `timerJsonFallback`). | PASS |
+| `twitch-validation.yml` `fuzz` (`153241545239`) | 5 targets × ~46 s (`7,068,724` total runs, 0 crashes): `fuzz_call_json` `416,326`, `fuzz_eventsub_frame` `2,426,846`, `fuzz_hls_playlist` `484,294`, `fuzz_resolver_input` `1,126,735`, `fuzz_ftb1_codec` `2,614,523` (plus `4,361,479` runs on `533df2d9f9` run `49743054068`). | PASS |
+| `twitch-validation.yml` `twitch-cli-eventsub` (`153241545318`) | `twitch-cli v1.1.24` live WebSocket `session_welcome`, `+2` PASS. | PASS |
+| `twitch-benchmarks.yml` `guard` & `layer1-bridge` (`49744738586`) | Production manifests clean, 10 exports verified; unmodified `TwitchClient` measured per transport (`dartPortBinary`, `timerJsonFallback`): `198/198` AOT + `15/15` JIT cells, `0` failures, `0` drops (`twitch-ffi-benchmarks.md` section 9.1). Also push run `49743025366` (`533df2d9f9`) passed `guard` + `compare` Stage 1 (`verify` + `stress` across A/B/B2/C). | PASS |
 | Physical Android arm64 | Runtime behaviour of the doorbell and the binary lane on a device. | PENDING (hardware, Milestone 4) |
 
-The timeouts of the workflows were not changed although the Dart reopen and crash stress now run once
-per lane; read the first run's duration before deciding whether they need raising.
+**First-run CI findings resolved before green (`533df2d9f9` -> `57bc5f7264`):**
+* **Loom causal-ordering bug in `src/notifier.rs`:** `a_refused_post_never_leaves_the_doorbell_stuck` caught that clearing `pending` with a plain `store(false, Ordering::Release)` left a concurrent coalesced `notify()`'s `swap(true, AcqRel)` causally unordered against the clear; changing the five clears to `swap(false, Ordering::AcqRel)` fixed the model (`9/9` PASS).
+* **Compile/lint hygiene:** wrapped `Handle::attach_port` and `Handle::rearm_events` in `tests/abi_safety.rs` (avoiding Rust 2021+ disjoint field capture of `*mut Worker` in `thread::scope`) and replaced `.err().expect(...)` with `.expect_err(...)` in `src/codec.rs` (`clippy::err_expect`).
+* **Dual-lane stress runtime:** the audit Dart stress finished in `36 s` across both lanes, well inside existing workflow timeouts.
 
 ## 7. Known limitations and follow-ups
 
@@ -638,12 +645,11 @@ per lane; read the first run's duration before deciding whether they need raisin
   measure.
 * The handle-registry race (`Arc` count versus in-flight count) is checked by tests and sanitizers,
   not by a loom model.
-* **Milestone 1.5c residual risks** (all `PENDING CI EXECUTION`, details in section 8.9): the encoder
+* **Milestone 1.5c residual risks** (details in section 8.9): the encoder
   does not enforce the 16 MiB frame cap that the decoders do; the events of a rejected binary frame
   are lost for good (the core hands each event out once) and are only *signalled* as a resync; a
   required binary lane (`dartPortBinary`) halts instead of falling back; the fallback of `auto` is
-  one-way for the life of the client; and the timeouts of the validation workflows were not revisited
-  although the Dart stress now runs once per lane.
+  one-way for the life of the client; while the dual-lane Dart stress completed in 36 s in run `49744732760` (comfortably within existing workflow timeouts).
 
 ## 8. Event transport (Milestone 1.5c: Variant B2 in production)
 
@@ -837,7 +843,14 @@ credential record never reaches `Debug`.
 * **Strict mode halts** (8.6) and **the `auto` fallback is one-way** (8.5).
 * **`receivedAt` is `null`** for a timestamp outside `DateTime`'s range on the binary lane; the JSON
   lane throws there.
-* **No execution evidence yet.** Everything in this section is `PENDING CI EXECUTION` (section 6.3),
-  and the physical Android arm64 behaviour of the doorbell is pending Milestone 4.
-* **The benchmark selection is from the isolated comparison** (M1.5b). The production client's own
-  numbers per transport come from the Layer 1 matrix of `twitch-benchmarks.yml`, also pending.
+* **Physical Android arm64 pending Milestone 4.** All desktop platforms (Linux, Windows, macOS
+  arm64), Android static ABI checks, Loom (`9/9`), Miri (`16/16`), ASan/LSan, TSan, 10k/dual-lane
+  stress, 5-target fuzzing (`7,068,724` runs, 0 crashes), and `twitch-cli` are verified on CI
+  (`57bc5f7264`, section 6.3); runtime behaviour of the doorbell and binary lane on physical
+  Android arm64 hardware stays deferred to Milestone 4.
+* **Production-bridge B2 vs A verified on CI.** `twitch-benchmarks.yml` `layer1-bridge`
+  ([run `49744738586`](https://github.com/arrow-poppa/Fushi/actions/runs/49744738586),
+  [`twitch-ffi-benchmarks.md`](twitch-ffi-benchmarks.md) section 9.1) verified the real unmodified
+  `TwitchClient` across `198` AOT and `15` JIT cells (`0` failures, `0` drops), confirming ~7x
+  lower burst p99 latency, lower sustained 1,000 msg/s CPU, and ~46% lower JIT external memory
+  for `dartPortBinary` versus `timerJsonFallback` on Linux x64.

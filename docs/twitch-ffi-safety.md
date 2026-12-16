@@ -11,17 +11,23 @@ and the Dart client tracks retired bridges in a bounded list.
 
 > **Evidence status.** Everything below was implemented under a compile-in-CI-only rule: no
 > `cargo build/test/clippy`, `flutter test` or `dart analyze` was run on the authoring machine. All
-> Linux, Windows, Android static-ABI, audit, Miri, loom, ASan/LSan, TSan (with the single documented
-> suppression in section 5.3), 10k/50-cycle stress, fuzz, and `twitch-cli` suites are **VERIFIED
-> ON CI** for commit `d179449b3d` (`native-twitch.yml` run `49433697877` and
-> `twitch-validation.yml` run `49433706072`, seed `0x5EEDCAFE20260115`, section 6). Two targets
-> remain **PENDING**: `native (macos)` (`macos-latest` was cancelled by GitHub Actions after ~15 min
-> queued with no hosted macOS arm64 runner acquired, section 6.1) and **physical Android arm64**
-> hardware execution (deferred to Milestone 4). Passing CI is evidence, not a proof of memory
-> safety (section 5.3).
+> **Linux, Windows, macOS arm64**, Android static-ABI, audit, Miri, loom, ASan/LSan, TSan (with the
+> single documented suppression in section 5.3), 10k/50-cycle stress, fuzz, and `twitch-cli` suites
+> are **VERIFIED ON CI**:
+> * Commit `d179449b3d`: `native-twitch.yml` [run `49433697877`](https://github.com/arrow-poppa/Fushi/actions/runs/49433697877)
+>   and `twitch-validation.yml` [run `49433706072`](https://github.com/arrow-poppa/Fushi/actions/runs/49433706072)
+>   (seed `0x5EEDCAFE20260115`, section 6).
+> * Commit `6761044049`: `native-twitch.yml` [run `49447699703`](https://github.com/arrow-poppa/Fushi/actions/runs/49447699703)
+>   passed 5/5 jobs including `native (macos)` (`152213182916`, resolving the earlier macOS runner
+>   capacity outage).
+>
+> Only **physical Android arm64** hardware execution remains **PENDING** (deferred to Milestone 4).
+> Passing CI is evidence, not a proof of memory safety (section 5.3).
 
-Milestone 1.5b (Criterion and Dart-to-Rust throughput benchmarks) is a separate piece of work and is
-not part of this page.
+Milestone 1.5b (Criterion, main-isolate `ftw_open`, registry contention, and isolated A / B / B2 / C
+transport benchmarks) is **VERIFIED ON CI** in [`twitch-ffi-benchmarks.md`](twitch-ffi-benchmarks.md),
+selecting **Variant B2** (coalesced `DartPort` + `FTB1` compact binary codec) for promotion in
+**Milestone 1.5c** (next, before Milestone 2) while preserving all guarantees on this page.
 
 ## 1. ABI contract and ownership
 
@@ -495,45 +501,37 @@ the simulated-failure messages.
 
 ## 6. Results and benchmarks
 
-Recorded from GitHub Actions runs on commit `d179449b3d` (`native-twitch.yml` run `49433697877` and `twitch-validation.yml` run `49433706072`, deterministic seed `0x5EEDCAFE20260115`). These runs demonstrate behaviour under the covered harnesses on CI runners; they are not an absolute proof of memory safety (section 5.3).
+Recorded from GitHub Actions runs on commit `d179449b3d` (`native-twitch.yml` run `49433697877` and `twitch-validation.yml` run `49433706072`), commit `6761044049` (`native-twitch.yml` run `49447699703` including macOS arm64; `twitch-benchmarks.yml` run `49447700064`), and commit `60a021c09a` (`twitch-benchmarks.yml` runs `49456316516` and `49457710139`), all with deterministic seed `0x5EEDCAFE20260115`. These runs demonstrate behaviour under the covered harnesses on CI runners; they are not an absolute proof of memory safety (section 5.3).
 
 | Check | Result |
 |---|---|
-| `guards` (`152165053218`) | PASS (Twitch-scoped workspace & worktree-root guards clean) |
-| `cargo fmt --check`, clippy (default and `ffi-audit`) | Format clean; default clippy (`1.78s`) & `--features ffi-audit` (`1.55s`) `-D warnings` clean (`clippy-audit` `152165293391`, `native (linux)` `152165053789`) |
-| Rust unit tests and `abi_safety` (Linux, Windows, macOS) | Linux (`152165053789`): `167` unit (`2.03s`) + `15` `abi_safety` (`2` ignored, `0.66s`) + `11` `miri_abi` PASS; Windows (`152165053709`): `167` unit (`2.10s`) + `15` `abi_safety` (`2` ignored, `0.68s`) PASS; macOS (`152165053747`): PENDING (cancelled after ~15 min queued without runner acquisition, section 6.1) |
+| `guards` (`152165053218`, `152213182535`) | PASS (Twitch-scoped workspace & worktree-root guards clean) |
+| `cargo fmt --check`, clippy (default and `ffi-audit`) | Format clean; default clippy (`1.78s`) & `--features ffi-audit` (`1.55s`) `-D warnings` clean (`clippy-audit` `152165293391`, `native (linux)` `152165053789`, `152213183220`) |
+| Rust unit tests and `abi_safety` (Linux, Windows, macOS) | Linux (`152165053789`): `167` unit (`2.03s`) + `15` `abi_safety` (`2` ignored, `0.66s`) + `11` `miri_abi` PASS; Windows (`152165053709`): `167` unit (`2.10s`) + `15` `abi_safety` (`2` ignored, `0.68s`) PASS; macOS arm64 (`49447699703` / `152213182916`, `6761044049`): `171` unit (`2.06s`) + `15` `abi_safety` (`2` ignored, `0.80s`) PASS |
 | `abi_safety` with audit counters (`abi-audit` `152165293142`) | `--lib`: `167 passed; 0 failed` (`2.05s`); `abi_safety`: `21 passed; 0 failed; 2 ignored` (`0.94s`) PASS (including token exhaustion, fail-closed registration, shutdown classification, and 3-stage close visibility) |
 | Loom lifecycle model (`loom` `152165293401`, `loom_check/`) | `5 passed; 0 failed` (`0.13s`, preemption bound 3) |
 | Miri subset (`miri` `152165293690`, `-Zmiri-strict-provenance`) | `11 passed; 0 failed` (`16.69s`, including non-provenance token rejection) |
 | ASan + LSan, TSan (`152165293509`, `152165293388`) | ASan+LSan: `167` unit (`2.47s`) + `21` `abi_safety` (`2` ignored, `4.15s`) PASS, 0 UAF / 0 leaks; TSan (`tsan.supp`): `167` unit (`7.52s`, `220` matched suppressions on `race:tokio::runtime::io::driver::dispatch_event`) + `21` `abi_safety` (`2` ignored, `12.97s`, `6` suppressions on `dispatch_event`) PASS, 0 `fushi_twitch` races |
 | C ABI stress, 10,000 iterations (`stress-10k` `152165293375`) | `10,000` iterations (`2,245` opens / `2,245` closes, `2.71s`) PASS, `liveWorkers = 0`, `registeredHandles = 0`, `drainingWorkers = 0`, `uncleanDrops = 0`, `totalRuntimeShutdownUnconfirmed = 0` |
-| Dart lifecycle tests and stress (`152165053789`, `152165053709`, `152165293375`) | `dart analyze` `No issues found!`; Linux `+61 ~2` PASS (`20` crash iters: `30` crashes, `21` sockets, `stillOpen=0`, OS threads `warmup=27 end=25`, RSS `227.5 MiB`, `+0.1 MiB`); Windows `+61 ~2` PASS (`20` crash iters: `30` crashes, `21` sockets, `stillOpen=0`, RSS `220.8 -> 220.5 MiB`, `-0.3 MiB`); `stress-10k` plain `+17 ~2` (`20` crash iters / `30` crashes / `21` sockets / `stillOpen=0`, threads `26 -> 25`, RSS `186.4 -> 187.4 MiB`, `+1.0 MiB`) & audit 1,000-cycle + 50-crash-cycle `+17 ~2` (`75` crashes, `51` sockets, `stillOpen=0`, threads `30 -> 26`, RSS `198.0 -> 199.2 MiB`, `+1.2 MiB`, zero audit leaks) PASS |
+| Dart lifecycle tests and stress (`152165053789`, `152165053709`, `152213182916`, `152165293375`) | `dart analyze` `No issues found!`; Linux `+61 ~2` PASS (`20` crash iters: `30` crashes, `21` sockets, `stillOpen=0`, OS threads `warmup=27 end=25`, RSS `227.5 MiB`, `+0.1 MiB`); Windows `+61 ~2` PASS (`20` crash iters: `30` crashes, `21` sockets, `stillOpen=0`, RSS `220.8 -> 220.5 MiB`, `-0.3 MiB`); macOS arm64 (`152213182916`) `+61 ~2` PASS (`20` crash iters: `30` crashes, `21` sockets, `stillOpen=0`, RSS `213.1 -> 214.1 MiB`, `+1.0 MiB`); `stress-10k` plain `+17 ~2` (`186.4 -> 187.4 MiB`, `+1.0 MiB`) & audit 1,000-cycle + 50-crash-cycle `+17 ~2` (`75` crashes, `51` sockets, `stillOpen=0`, threads `30 -> 26`, RSS `198.0 -> 199.2 MiB`, `+1.2 MiB`, zero audit leaks) PASS |
 | Fuzz, four targets (`fuzz` `152165293346`, `--target x86_64-unknown-linux-gnu`) | `8,296,826` total runs (~46 s/target, 0 crashes): `fuzz_call_json` `868,797` (`533` MB peak RSS), `fuzz_eventsub_frame` `4,637,300` (`536` MB), `fuzz_hls_playlist` `956,173` (`575` MB), `fuzz_resolver_input` `1,834,556` (`593` MB) |
 | twitch-cli EventSub smoke test (`twitch-cli-eventsub` `152165293532`) | `twitch-cli v1.1.24` (SHA-256 verified) live WebSocket `session_welcome`, `+2` PASS |
-| `verify_release_artifact.py` (Linux, Windows, Android) | Linux `libfushi_twitch.so` (`4,646,560` B, `--execute`) PASS; Windows `fushi_twitch.dll` (`4,623,872` B, `--execute`) PASS; Android arm64 `libfushi_twitch.so` (`4,270,504` B, static 6 exports + 0 audit strings) PASS; audit `.so` (`4,656,200` B) rejected (`simulated audit failure`); macOS PENDING (section 6.1) |
-| Physical Android arm64 run | PENDING (hardware) |
-| Milestone 1.5b: Criterion benchmarks, Dart-to-Rust FFI throughput, polling-interval vs batching study, isolated A/B/B2/C transport comparison (coalesced `DartPort` & FRB v2), memory profile | PENDING (Milestone 1.5b, next; commitments in section 6.2) |
+| `verify_release_artifact.py` (Linux, Windows, macOS, Android) | Linux `libfushi_twitch.so` (`4,646,560` B, `--execute`) PASS; Windows `fushi_twitch.dll` (`4,623,872` B, `--execute`) PASS; macOS arm64 `libfushi_twitch.dylib` (`4,186,832` B Mach-O, exact 6 exports, `--execute` `152213182916`) PASS; Android arm64 `libfushi_twitch.so` (`4,270,504` B, static 6 exports + 0 audit strings) PASS; audit `.so` (`4,656,200` B) rejected (`simulated audit failure`) |
+| Physical Android arm64 run | PENDING (hardware, Milestone 4) |
+| Milestone 1.5b: Criterion benchmarks, Dart-to-Rust FFI throughput, polling-interval vs batching study, isolated A/B/B2/C transport comparison (coalesced `DartPort` & FRB v2), memory profile | **VERIFIED ON CI** (`49447700064`, `49456316516`, `49457710139`; [`twitch-ffi-benchmarks.md`](twitch-ffi-benchmarks.md)): `273/273` matrix cells (`0` failed, `0` drops), `verify` `4/4`, `stress` `20/20`, `vm-heap-probe` `8/8`. **Variant B2** selected for M1.5c promotion; FRB (Variant C) formally rejected. |
 
 ### 6.1 Pending targets & external runner status
 
-* **`native (macos, macos-latest)` (`152165053747`)**: queued from `00:56:22Z` to `01:11:24Z` without runner acquisition (`runner_name: ""`), then cancelled by GitHub Actions with `"The job was not acquired by Runner of type hosted even after multiple attempts"` / `"Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times"`. Identical hosted macOS capacity exhaustion affected `native-twitch.yml` (`49425817674`, `macos-15`) and `native-stremio.yml` (`49153982921`, `macos-15`). Do **not** claim macOS execution until a hosted macOS runner executes the workflow.
-* **Physical Android arm64 hardware**: CI only validates cross-compiled ELF AArch64 headers, 6 `ftw_*` symbols, and absence of audit strings (`4,270,504` B). Runtime execution and end-to-end device benchmarks run later on real hardware (Milestone 4).
+* **`native (macos, macos-latest)` — RESOLVED:** after earlier hosted macOS arm64 capacity cancellations (`49425817674`, `152165053747`), [run `49447699703`](https://github.com/arrow-poppa/Fushi/actions/runs/49447699703) (`6761044049`, job `152213182916`) acquired `macos-latest` and passed all Rust unit (`171`), `abi_safety` (`15`), release-gate Mach-O `--execute` (`4,186,832` B), `dart analyze`, and Dart lifecycle/crash tests (`+61 ~2`, `20`-iter/`30`-crash stress RSS `+1.0 MiB`).
+* **Physical Android arm64 hardware (sole remaining pending target):** CI only validates cross-compiled ELF AArch64 headers, 6 `ftw_*` symbols, and absence of audit strings (`4,270,504` B). Runtime execution and end-to-end device benchmarks run later on real hardware (Milestone 4).
 
-### 6.2 Milestone 1.5b commitments (not done here)
+### 6.2 Milestone 1.5b commitments (verified)
 
-Measurements that this design makes necessary and that this batch deliberately does not take:
+All three architectural measurements triggered by M1.5a have been completed on CI in [`twitch-ffi-benchmarks.md`](twitch-ffi-benchmarks.md) (`49447700064`, `49457710139`):
 
-* **`ftw_open` main-isolate latency**: p50, p95 and p99 of `ftw_open()` called from the UI isolate
-  (registry insert plus runtime and core construction), cold and warm, under load, and the proof that
-  it causes no UI jank (frame-time impact), because the handle is now opened there and no longer in
-  the worker.
-* **Registry contention and `Arc` overhead**: `WORKERS` `RwLock` read-lock cost and `Arc` clone and
-  drop overhead on the `ftw_call` / `ftw_poll_events` hot path under concurrent callers, against a
-  lock-free baseline.
-* **Isolated transport comparison**: the A/B/B2/C benchmark (the current JSON poll, a coalesced
-  `DartPort` transport, and FRB v2), measured in isolation from the lifecycle machinery, together with
-  the Criterion and Dart-to-Rust throughput, polling-interval versus batching and memory-profile
-  items already listed above.
+* **`ftw_open` main-isolate latency — VERIFIED:** Dart AOT cold (`15` processes) `p50 137 / p95 192 / p99 192 µs`; Dart AOT warm (`200` runs) `p50 34 / p95 52 / p99 63 µs` (`max 142 µs`); Rust warm idle `p50 78.8 / p95 99.8 / p99 110.3 µs`; Rust warm under 2-thread background load `p50 78.5 / p95 92.8 / p99 114.3 µs` (<0.2 ms; mobile frame-pacing check stays M4).
+* **Registry contention and `Arc` overhead — VERIFIED:** `WORKERS` `RwLock` lookup adds `+20 ns` (`50 ns` vs `30 ns` p50) single-threaded and `+0.40 µs` on idle `ftw_poll_events` (`3.37 µs` vs `2.97 µs`), remaining negligible relative to JSON serialization (`24–3,319 µs`).
+* **Isolated transport comparison (A / B / B2 / C) — VERIFIED:** All four transports passed `verify` (`A==B==B2==C`, `11/11`) and `stress` (`20/20`). Variant **B2** (`DartPort` coalesced wakeup + `FTB1` binary codec) won cleanly on idle wakeups (`0` vs `116–882`), sustained/burst tail latency (`49 µs` at w=0; eliminates A's `113–237 ms` burst spikes), CPU (`3.7–4.2%` vs `5.7–6.0%`), Rust allocs (`-87%`), and binary footprint (`+13.4 KB` vs A). Variant **C** (FRB v2.13.0) was rejected (`10.0%` CPU at w=0, `+450.4 KB` vs A, `14–15` OS threads, `100.8 KB` GC-deferred residuals). **Milestone 1.5c** promotes B2 next while keeping Variant A temporarily as fallback and preserving every M1.5a guarantee.
 
 ## 7. Known limitations and follow-ups
 

@@ -6,13 +6,16 @@ streams) would be worth migrating to. This page is the methodology, the equivale
 place the CI results are recorded. The safety contract of the boundary itself is
 [`twitch-ffi-safety.md`](twitch-ffi-safety.md); nothing here changes it.
 
-> **Evidence status: PENDING CI EXECUTION.** Everything on this page was implemented under the
-> compile-in-CI-only rule. **No benchmark, test, `cargo`, `flutter`, `dart` (other than `dart format`)
-> or `flutter_rust_bridge_codegen` command was run on the authoring machine**; the only local checks
-> were `cargo fmt --check`, `dart format --set-exit-if-changed`, a YAML parse and `git diff --check`.
-> The code has therefore never been compiled. Every number table below says `PENDING CI EXECUTION`
-> and must be filled from the workflow artifacts, not from this text. Section 9 lists what is most
-> likely to need a fix on the first run.
+> **Evidence status: VERIFIED ON CI.** Everything below was compiled and executed exclusively on
+> GitHub Actions (compile-in-CI-only rule: no `cargo build/check/test`, `flutter`, `dart
+> analyze/test/compile`, or `flutter_rust_bridge_codegen` ran on the authoring machine). Results in
+> Section 7 come directly from the uploaded CI artifacts of `twitch-benchmarks.yml`:
+> Layer 1 ([run `49447700064`](https://github.com/arrow-poppa/Fushi/actions/runs/49447700064) on commit `6761044049`),
+> Layer 2 Stage 1 gates ([run `49456316516`](https://github.com/arrow-poppa/Fushi/actions/runs/49456316516) on commit `60a021c09a`), and
+> Layer 2 Stage 2 full counterbalanced comparison ([run `49457710139`](https://github.com/arrow-poppa/Fushi/actions/runs/49457710139) on commit `60a021c09a`),
+> all with deterministic seed `0x5EEDCAFE20260115` on GitHub-hosted `ubuntu-24.04`.
+> Passing these benchmarks selects **Variant B2** (coalesced `DartPort` + `FTB1` binary codec) for
+> promotion in Milestone 1.5c and formally rejects `flutter_rust_bridge` (Section 8).
 
 ## 1. What was added, and what was not touched
 
@@ -21,7 +24,7 @@ place the CI results are recorded. The safety contract of the boundary itself is
 | `native/fushi_twitch/src/chat.rs` | **rlib-only** typed poll: `HubEvent`, `TypedPollOutput`, `EventHub::poll_typed`, `EventHub::new_unclamped`, and the shared `HubState::drain` both `poll` and `poll_typed` now run through. No new dependency, no new export. |
 | `native/fushi_twitch/bench_compare/` | A standalone Cargo workspace (own `[workspace]`, own CI-generated `Cargo.lock`): `ftw_bench` (criterion + `rust_microbench`), `transport_common`, `transport_a`, `transport_b`, `transport_b2`, `transport_c_frb`; and `dart/`, a standalone Dart package (not a member of the repository pub workspace) with the comparison harness. |
 | `packages/fushi_twitch/tool/bench_bridge.dart` | The production-path baseline (only `package:ffi`, already a dependency). |
-| `.github/workflows/twitch-benchmarks.yml` | `workflow_dispatch` only. |
+| `.github/workflows/twitch-benchmarks.yml` | `workflow_dispatch` (Layer 1 + Layer 2 Stage 2 matrix) and path-scoped `push` on `feat/twitch-native-client` (Stage 1 compilation, `verify`, and `stress` gates with `require_c=true`); pins `cargo-expand 1.0.130`. |
 
 **Zero production contamination.** Not modified: `native/fushi_twitch/Cargo.toml`, `Cargo.lock`,
 `packages/fushi_twitch/pubspec.yaml`, the root `pubspec.yaml` and `pubspec.lock`,
@@ -127,9 +130,10 @@ Rust rearm()  (Dart found the hub empty)            hub empty
 * **Shutdown.** The post happens under the same mutex that `Notifier::close()` takes to mark the port
   closed, so no wakeup can be posted after `bc_close` returns. The `shutdown` stress scenario checks it
   by comparing every received post time with the moment `bc_close` returned.
-* **Copy safety (B2).** `tx_poll_bin` returns a heap buffer and its length. Dart copies it into a
-  fresh `Uint8List` and calls `tx_free_bin(ptr, len)` before decoding; the `asTypedList` view never
-  escapes the call, so no Dart object ever aliases freed Rust memory.
+* **Copy safety (B2).** `tx_poll_bin` returns a boxed byte buffer and its length. Dart copies it
+  into a Dart-owned `Uint8List` (aligned `Uint64` loads plus `Uint8` tail, never calling
+  `Pointer.asTypedList` per `fushi/test/build/ffi_typed_list_view_guard_test.dart`) and calls
+  `tx_free_bin(ptr, len)` before decoding, so no Dart object ever aliases freed Rust memory.
 
 ### 3.2 C: the credit gate
 
@@ -230,59 +234,114 @@ nothing else (the other steps then run with `--skip-c`).
 
 ## 7. Results
 
-All cells below are **PENDING CI EXECUTION**. Fill them from the `layer1-rust`, `layer1-bridge` and
-`compare` artifacts of a `twitch-benchmarks.yml` run and record the run id and commit here.
+Verified from the uploaded `layer1-rust`, `layer1-bridge` and `compare` artifacts of
+`twitch-benchmarks.yml`:
 
-Run: _PENDING_ | commit: _PENDING_ | runner: GitHub-hosted `ubuntu-24.04` (shared CPU: compare ratios,
-do not quote absolutes) | seed `0x5EEDCAFE20260115`.
+* **Layer 1 (`layer1-rust` `152214262245`, `layer1-bridge` `152214262276`):**
+  [run `49447700064`](https://github.com/arrow-poppa/Fushi/actions/runs/49447700064) on commit
+  `6761044049` (`guard` PASS).
+* **Layer 2 Stage 1 gates:**
+  [run `49456316516`](https://github.com/arrow-poppa/Fushi/actions/runs/49456316516) on commit
+  `60a021c09a` (`guard` PASS; A/B/B2/C compiled with pinned `cargo-expand 1.0.130`; `verify` 4/4 PASS
+  `A==B==B2==C`; `stress` 20/20 PASS; `bench` and `vm-heap-probe` skipped on `push` by design).
+* **Layer 2 Stage 2 full counterbalanced matrix (`compare` `152248320205`):**
+  [run `49457710139`](https://github.com/arrow-poppa/Fushi/actions/runs/49457710139) on commit
+  `60a021c09a` (`workflow_dispatch`, 3 counterbalanced reps, `idle_seconds=15`, `load_seconds=4`,
+  `273/273` cells PASS, `0` failed, `0` dropped messages across all matrix cells; `verify` 4/4 PASS;
+  `stress` 20/20 PASS; `vm-heap-probe` 8/8 PASS).
+
+Runner: GitHub-hosted `ubuntu-24.04` (4 vCPU, Linux `7.0.0-1018-aws`, Dart `3.14.0`, Rust `1.98.1` —
+shared CPU: compare ratios, not absolutes) | seed `0x5EEDCAFE20260115`.
 
 ### 7.1 Layer 1
 
-| Item | p50 | p95 | p99 | Status |
+#### Main-isolate lifecycle & runtime costs (`tool/bench_bridge.dart` AOT + `rust_microbench`)
+
+| Item | Samples | p50 | p95 | p99 | Max / Notes | Status |
+|---|---|---|---|---|---|---|
+| `dlopen` main isolate, cold (new process, AOT) | 15 | 188 µs | 246 µs | 246 µs | max 246 µs (`libfushi_twitch.so` `4,652,304` B) | PASS |
+| `ftw_open` main isolate, cold (new process, AOT) | 15 | 137 µs | 192 µs | 192 µs | max 192 µs | PASS |
+| `ftw_open` main isolate, warm (in-process AOT) | 200 | 34 µs | 52 µs | 63 µs | max 142 µs (<0.9% of 16.6 ms frame budget) | PASS |
+| `ftw_close` main isolate, warm (AOT) | 200 | 25 µs | 47 µs | 69 µs | max 87 µs | PASS |
+| Rust `ftw_open_cold` (first call) | 1 | 226.8 µs | 226.8 µs | 226.8 µs | 97 allocs, 57,331 B | PASS |
+| Rust `ftw_open_warm` (idle) | 200 | 78.8 µs | 99.8 µs | 110.3 µs | 92.0 allocs, 56,843 B | PASS |
+| Rust `ftw_open_warm` (`background_load_2_threads`) | 200 | 78.5 µs | 92.8 µs | 114.3 µs | max 117.1 µs | PASS |
+| Rust `ftw_close_idle` | 200 | 69.9 µs | 87.4 µs | 134.8 µs | max 167.4 µs | PASS |
+
+#### Registry `WORKERS` `RwLock` & `Arc` contention (`rust_microbench`)
+
+| Operation | 1 thread (p50 / p95 / p99) | 2 threads (p50 / p95 / p99) | 4 threads (p50 / p95 / p99) | 8 threads (p50 / p95 / p99) |
 |---|---|---|---|---|
-| `ftw_open` main isolate, cold (new process) | | | | PENDING CI EXECUTION |
-| `ftw_open` main isolate, warm | | | | PENDING CI EXECUTION |
-| `ftw_open` under background load (Rust) | | | | PENDING CI EXECUTION |
-| `ftw_poll_events` idle, 1 / 2 / 4 / 8 threads, vs direct `Arc` and `RwLock` baselines | | | | PENDING CI EXECUTION |
-| `poll()` JSON vs `poll_typed()` vs typed + binary (per batch size) | | | | PENDING CI EXECUTION |
-| JSON vs binary encode / decode, payload bytes (per profile) | | | | PENDING CI EXECUTION |
-| Production client, e2e latency per window and load | | | | PENDING CI EXECUTION |
-| Raw matrix: interval x window, idle CPU % and wakeups/s | | | | PENDING CI EXECUTION |
-| 100 msg/s soak RSS slope (only with `soak_seconds`) | | | | PENDING CI EXECUTION |
+| `direct_arc_clone_only` (baseline) | 30 / 40 / 41 ns | 60 / 61 / 61 ns | 80 / 100 / 101 ns | 71 / 100 / 101 ns |
+| `registry_lookup_only` (`RwLock<HashMap<usize, Arc<_>>>`) | 50 / 60 / 61 ns (+20 ns) | 130 / 210 / 231 ns | 271 / 571 / 761 ns | 221 / 512 / 702 ns |
+| `baseline_direct_arc_poll_idle` (`max_events=8`) | 2.97 / 3.10 / 3.16 µs | 4.63 / 5.29 / 5.81 µs | 9.25 / 10.63 / 19.89 µs | 9.74 / 10.65 / 14.40 µs |
+| `ftw_poll_events_idle` (`max_events=8`) | 3.37 / 3.47 / 3.54 µs (+0.40 µs) | 4.89 / 5.41 / 6.38 µs | 9.90 / 10.97 / 18.19 µs | 9.85 / 10.95 / 15.51 µs |
+| `ftw_call_free_roundtrip` (`chat_metrics`) | 5.80 / 5.96 / 6.21 µs | 8.45 / 9.14 / 11.01 µs | 17.05 / 18.56 / 27.31 µs | 17.20 / 18.65 / 27.75 µs |
+
+#### Hub drain & codec microbenchmarks (`rust_microbench`, single thread, exact p50)
+
+| Benchmark | Items / profile | Time p50 | Allocs / op | Bytes allocated / op | Payload bytes | Criterion estimate (`median/mean` ref) |
+|---|---|---|---|---|---|---|
+| `hub/poll` (`idle`) | `0` | 60 ns | 0 | 0 B | — | `poll_json_value` & `poll_typed` identical (`60 ns`) |
+| `hub/poll_json_string` vs `poll_typed` vs `poll_typed_binary` | `1` item | 24.13 µs / 0.19 µs / 1.00 µs | 263 / 4 / 5 | 26.6 KB / 1.5 KB / 2.5 KB | — | Criterion `poll_typed/1`: `428 ns` (`poll_typed_binary/1`: `1.47 µs`) |
+| `hub/poll_json_string` vs `poll_typed` vs `poll_typed_binary` | `16` items | 196.33 µs / 1.12 µs / 6.96 µs | 2,012 / 19 / 20 | 187.8 KB / 9.8 KB / 13.9 KB | — | `poll_typed_binary` **~28x faster, ~100x fewer allocs** |
+| `hub/poll_json_string` vs `poll_typed` vs `poll_typed_binary` | `64` items | 793.16 µs / 3.95 µs / 25.92 µs | 7,655 / 67 / 68 | 714.1 KB / 37.8 KB / 54.2 KB | — | **~30.6x faster** than JSON stringification |
+| `hub/poll_json_string` vs `poll_typed` vs `poll_typed_binary` | `256` items | 3,319.35 µs / 14.96 µs / 132.61 µs | 30,356 / 259 / 260 | 2.83 MB / 150 KB / 215.5 KB | — | **~25.0x faster** than JSON stringification |
+| `codec` JSON encode / decode vs Binary encode / decode | `mixed/16` | 18.18 / 44.76 µs vs 2.67 / 8.91 µs | 1+546 vs 1+174 | 8.2+47.4 KB vs 4.1+10.6 KB | 5,529 B vs 2,549 B | Criterion `binary_encode/16`: `2.62 µs` |
+| `codec` JSON encode / decode vs Binary encode / decode | `japanese_utf8/16` | 27.97 / 70.92 µs vs 4.20 / 15.52 µs | 1+866 vs 1+295 | 16.4+77.3 KB vs 8.2+16.3 KB | 8,797 B vs 4,221 B | ~6.7x faster encode, 2.08x smaller |
+| `codec` JSON encode / decode vs Binary encode / decode | `native_gif/16` | 31.67 / 85.27 µs vs 4.47 / 15.40 µs | 1+1,007 vs 1+291 | 16.4+84.5 KB vs 8.2+18.2 KB | 9,859 B vs 4,295 B | **~7.1x faster encode, 2.30x smaller** |
+| `codec` JSON encode / decode vs Binary encode / decode | `emotes/16` | 26.24 / 69.16 µs vs 3.77 / 13.05 µs | 1+823 vs 1+259 | 16.4+68.5 KB vs 4.1+15.6 KB | 8,219 B vs 3,887 B | 2.11x smaller wire size |
+| `codec` JSON encode / decode vs Binary encode / decode | `emoji_zwj/16` | 18.92 / 50.55 µs vs 2.72 / 10.27 µs | 1+591 vs 1+195 | 8.2+52.5 KB vs 4.1+13.2 KB | 6,663 B vs 3,307 B | 2.01x smaller wire size |
+| `codec` JSON encode / decode vs Binary encode / decode | `moderation/16` | 5.63 / 13.39 µs vs 0.87 / 2.70 µs | 1+177 vs 1+49 | 2.0+15.0 KB vs 1.0+3.0 KB | 1,581 B vs 593 B | 2.67x smaller wire size |
+| `cstring/alloc_copy_free` | `256 B` / `4 KB` / `64 KB` / `1 MB` | 90 ns / 421 ns / 5.98 µs / 116.65 µs | 1 / 1 / 1 / 1 | 257 B / 4 KB / 64 KB / 1 MB | — | Criterion matches exact medians |
+
+#### Production bridge baseline (`tool/bench_bridge.dart`, `layer1-bridge`)
+
+* **`raw` mode AOT (`156/156` cells PASS, `0` dropped messages):**
+  * **Idle (`w=16 ms`, `15 s`):** `int=16 ms` -> `901` polls / `1.67%` CPU; `int=33 ms` -> `451` polls / `1.47%` CPU; `int=50 ms` -> `301` polls / `1.53%` CPU; `int=100 ms` -> `152` polls / `1.27%` CPU.
+  * **Sustained `1000 msg/s` (`w=16 ms`):** `int=16 ms` -> e2e `p50/p95/p99` `9.31 / 17.20 / 17.33 ms`, `11.00%` CPU, `267` polls; `int=33 ms` -> `17.86 / 33.59 / 34.60 ms`, `10.50%` CPU, `134` polls; `int=50 ms` -> `26.85 / 49.85 / 51.82 ms`, `10.25%` CPU, `90` polls; `int=100 ms` -> `52.78 / 98.76 / 103.52 ms`, `10.75%` CPU, `46` polls.
+  * **Burst `1000 msg/s` (`w=16 ms`, 100 ms on / 400 ms off):** `int=16 ms` -> `10.34 / 20.42 / 26.76 ms` (`5.00%` CPU); `int=33 ms` -> `19.61 / 34.63 / 42.81 ms` (`4.50%` CPU); `int=50 ms` -> `28.79 / 51.80 / 60.03 ms` (`5.25%` CPU).
+* **JIT VM-service heap (`w=33 ms, int=33 ms`, `raw` mode `5/5` cells PASS):**
+  * Idle: `17.32 MB` Dart heap used, `5.05 MB` external, `9.07%` CPU.
+  * Sustained `1000 msg/s`: `20.39 MB` Dart heap used, `6.88 MB` external, `21.49%` CPU, e2e `p50 18.66 ms`.
+* **`client` mode limitation (3 AOT cells / 1 JIT cell):** failed setup with `TwitchException(no_pending_flow)` because `tool/bench_bridge.dart` called `client.pollDeviceLogin()` twice unconditionally while the loopback mock authorized on the first poll, clearing the pending device flow. Fixed and extended to B2 vs A in Milestone 1.5c.
+* **Soak (`--soak-seconds`):** `0` (skipped in this run).
 
 ### 7.2 Layer 2
 
-| Check | A | B | B2 | C |
-|---|---|---|---|---|
-| `verify`: structural equality with A | baseline | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| `stress paused` | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| `stress burstwaves` | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| `stress lostwakeup` (2000 messages, 100%, 0 stranded) | n/a | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| `stress reopen` | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| `stress shutdown` (20 cycles) | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
+All 4 variants (`A`, `B`, `B2`, `C`) compiled, passed `verify` (4/4), passed `stress` (20/20), and passed all `273/273` counterbalanced matrix cells (`0` drops) and all `8/8` JIT `vm-heap-probe` cells in [run `49457710139`](https://github.com/arrow-poppa/Fushi/actions/runs/49457710139).
 
-| Load / window | Metric | A | B | B2 | C |
+| Check (`verify` & `stress`) | A | B | B2 | C (FRB) |
+|---|---|---|---|---|
+| `verify`: structural equality with A (11/11 checks: 3 phases, 7 fragments, 4 items, 4 events, UTF-16/UTF-8 offsets, `resyncRequired`, `droppedRetained == 4`) | baseline (`PASS`) | `identical` (`PASS`) | `identical` (`PASS`) | `identical` (`PASS`) |
+| `stress paused` (750 ms stall at 1000 msg/s, cap 64/16) | PASS (`dropped 697`, RSS `+5,456 kB`) | PASS (`posted_during_stall=0`, `825` coalesced, RSS `+5,448 kB`) | PASS (`posted_during_stall=0`, `825` coalesced, RSS `+2,956 kB`) | PASS (`max_in_flight=1`, `credit_waits=20`, RSS `+5,784 kB`) |
+| `stress burstwaves` (1,500 wave msgs -> 0 drop; 2,000 spike -> 512 delivered / 1,488 dropped) | PASS | PASS (`91` wakeups, `3,420` coalesced) | PASS (`96` wakeups, `3,404` coalesced) | PASS |
+| `stress lostwakeup` (2,000 staggered msgs, 0 stranded, 0 dropped) | n/a (`PASS`, 72 polls) | PASS (`0` stranded, `1,997` wakeups, `1` rearm repost) | PASS (`0` stranded, `1,997` wakeups, `0` rearm reposts) | PASS (`0` stranded) |
+| `stress reopen` (close leaked resync state, reopen clean) | PASS (`7/7`) | PASS (`7/7`) | PASS (`7/7`) | PASS (`7/7`) |
+| `stress shutdown` (20 concurrent cycles; `late_notifications=0`, `active_contexts=0`, 0 leaked threads) | PASS (`post_gc 0 / 0 B`) | PASS (`post_gc 0 / 0 B`) | PASS (`post_gc 0 / 0 B`) | PASS (`post_gc 2nd 0 B / all +96 B`; `pre_gc 2nd -26,464 B`, 15 OS threads) |
+
+Medians over 3 counterbalanced repetitions (`seed 0x5EEDCAFE20260115`):
+
+| Load / window | Metric | A (`nextPollMs` / best fixed) | B (`DartPort` + JSON) | B2 (`DartPort` + `FTB1`) | C (FRB `StreamSink`) |
 |---|---|---|---|---|---|
-| idle | wakeups or polls per second, CPU % | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| 100 msg/s, 33 ms | e2e p50 / p95 / p99, CPU % | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| 1000 msg/s, 33 ms | e2e p50 / p95 / p99, CPU %, RSS peak | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| 1000 msg/s waves | drops, resync epochs, max queue depth | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| Dart heap (JIT) | used / capacity / external bytes | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
-| Library size | bytes, delta vs plain `libfushi_twitch.so`; `nm -D` export list | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION | PENDING CI EXECUTION |
+| `idle` (15 s, w=16) | wakeups/polls, CPU %, Rust allocs, PSS peak, threads | `116` polls (`int=0`: `1.2%`, `2,983` / `0.43 MB`) · `882` (`int=16`: `1.7%`, `21,015` / `3.07 MB`), `4` thr | **`0`**, `1.2%`, `173` (`0.02 MB`), `12,249 kB`, `4` thr | **`0`**, **`1.2%`**, **`173` (`0.02 MB`)**, **`12,225 kB`**, **`4` thr** | `0`, `1.5%`, `330` (`0.09 MB`), `14,822 kB`, **`14` thr** |
+| `sustained 1000/s`, w=0 ms | e2e p50 / p95 / p99, CPU %, Rust allocs, PSS peak, threads | `1,050 / 1,482 / 1,557 µs`, `7.5%`, `703,929` (`67.3 MB`), `13,679 kB`, `5` thr | `44 / 66 / 429 µs`, `8.0%`, `799,299` (`77.4 MB`), `23,124 kB`, `5` thr | **`18 / 23 / 49 µs`**, **`4.7%`**, **`96,198` (`14.4 MB`)**, **`15,501 kB`**, `5` thr (`payload 360 B`) | `41 / 56 / 534 µs`, `10.0%`, `173,623` (`22.1 MB`), `26,057 kB`, **`15` thr** |
+| `sustained 1000/s`, w=16 ms | e2e p50 / p95 / p99, CPU %, Rust allocs, wakeups (coal.), payload | `9.09 / 16.60 / 17.26 ms`, `6.0%`, `617,243` (`57.3 MB`), `235` polls, `7,449 B` | `8.96 / 16.82 / 17.09 ms`, `6.2%`, `623,416` (`58.2 MB`), `235` (`3,843` coal.), `7,444 B` | **`8.44 / 16.25 / 16.54 ms`**, **`4.2%`**, **`79,519` (`10.7 MB`)**, `235` (`3,768` coal.), **`4,300 B`** | `9.21 / 17.23 / 17.33 ms`, `4.7%`, `135,373` (`16.3 MB`), `4,001`, `15` thr |
+| `sustained 1000/s`, w=33 ms | e2e p50 / p95 / p99, CPU %, Rust allocs, PSS peak, payload | `17.71 / 32.84 / 34.20 ms`, `5.7%`, `611,580` (`56.0 MB`), `15,633 kB`, `14,510 B` | `17.67 / 32.77 / 34.23 ms`, `5.7%`, `614,636` (`56.2 MB`), `14,888 kB`, `14,463 B` | **`17.22 / 32.33 / 33.70 ms`**, **`3.7%`**, **`78,895` (`10.7 MB`)**, `16,896 kB`, **`8,462 B`** | `17.52 / 33.38 / 34.49 ms`, `4.2%`, `134,284` (`16.4 MB`), `17,482 kB`, `15` thr |
+| `sustained 100/s`, w=33 ms | e2e p50 / p95 / p99, CPU %, wakeups/polls | `13.97 / 33.92 / 33.95 ms`, `3.7%`, `200` polls | `13.76 / 33.73 / 33.75 ms`, `3.7%`, `100` wakeups | **`14.20 / 33.31 / 33.52 ms`**, **`3.2%`**, **`100` wakeups** | `14.53 / 34.30 / 34.33 ms`, `3.7%`, `400` wakeups |
+| `burst 1000/s`, w=16 ms | e2e p50 / p95 / p99, CPU %, Rust allocs, PSS peak | **`17.49 / 113.13 / 121.13 ms`** (`int=0` backoff tail spike) · `10.11 / 20.54 / 26.87 ms` (`int=16`), `3.7%`, `124,495` (`11.7 MB`), `13,657 kB` | `8.95 / 16.79 / 16.99 ms`, `3.7%`, `125,106` (`11.8 MB`), `14,131 kB` (`49` wakeups / `763` coal.) | **`8.64 / 16.44 / 16.77 ms`**, **`3.2%`**, **`16,115` (`2.23 MB`)**, **`12,520 kB`** (`49` wakeups / `752` coal.) | `9.30 / 17.23 / 17.33 ms`, `3.7%`, `27,483` (`3.43 MB`), `16,104 kB`, `15` thr |
+| `burst 1000/s`, w=33 ms | e2e p50 / p95 / p99, CPU %, wakeups/polls | **`125.36 / 215.44 / 237.30 ms`** (`int=0`) · `20.94 / 39.14 / 46.30 ms` (`int=16`), `3.7–4.2%` | `18.02 / 32.99 / 34.13 ms`, `3.5%`, `24` (`793` coal.) | **`17.76 / 32.84 / 33.99 ms`**, **`3.2%`**, **`24`** (`778` coal.) | `18.39 / 33.45 / 34.47 ms`, `3.5%`, `801` |
+| `vm-heap-probe` (JIT, `1000/s, w=33`) | Dart heap used / cap / ext; CPU %; Rust `live_bytes_after` | `17.18 / 18.16 / 2.69 MB`, `13.3%`, `84 B` | `17.31 / 18.69 / 3.15 MB`, `13.3%`, `84 B` | **`17.05 / 18.69 / 5.11 MB`**, **`11.3%`**, **`84 B`** | `19.77 / 21.31 / 3.29 MB`, `13.3%`, **`100,844 B`** (`265.7 MB` RSS, `22` thr) |
+| Library `.so` size (`libfushi_twitch.so` = `4,652,304` B) | bytes, delta vs A (`4,557,856` B), `nm -D` count | `4,557,856 B` (`0 B` / `-94.4 KB` vs prod), `24` syms | `4,558,784 B` (`+928 B` vs A), `26` syms | **`4,571,256 B` (`+13,400 B` vs A)**, `27` syms | `5,008,296 B` (`+450,440 B` vs A / `+355,992 B` vs prod), `48` syms |
 
 ### 7.3 Targets that are not covered
 
-* **macOS**: not validated; hosted macOS arm64 capacity was unavailable for the earlier milestone
-  (`twitch-ffi-safety.md` section 6.1). The benchmark workflow runs on Linux only. It does not block
-  this milestone.
-* **Physical Android arm64**: nothing here runs on a device. Mobile numbers, thermal behaviour and the
-  frame-time (jank) proof for `ftw_open` belong to Milestone 4 on real hardware.
-* **Windows**: not exercised (`/proc` sampling, `.so` names).
+* **macOS:** `native-twitch.yml` ([run `49447699703`](https://github.com/arrow-poppa/Fushi/actions/runs/49447699703), job `152213182916`) now **verified macOS arm64** (`libfushi_twitch.dylib` `4,186,832 B` Mach-O `--execute` PASS, `171` unit + `15` `abi_safety` + `+61 ~2` Dart tests). The benchmark workflow itself runs on Linux only (`/proc` sampling and `.so` naming); macOS and Windows performance numbers are not measured here.
+* **Physical Android arm64:** nothing here runs on a device. Mobile numbers, thermal behaviour and the frame-time (jank) proof for `ftw_open` belong to Milestone 4 on real hardware.
 
-## 8. How a decision should be read (proposal, to be confirmed)
+## 8. Decision outcome (verified)
 
-Chosen before the numbers exist, so that the data cannot pick its own criteria. Moving a production
-transport is justified only if, against A with its best interval, on a stable run:
+Pre-registered criteria (written before the runs existed): moving a production transport was justified only if, against A with its best interval:
 
 1. idle wakeups per second drop by at least 90 % (B, B2, C) with no loss of delivery,
 2. p99 end-to-end latency at 100 msg/s is not worse by more than 10 %, and at 1000 msg/s it is better,
@@ -292,40 +351,28 @@ transport is justified only if, against A with its best interval, on a stable ru
    copy of the models (DTOs); B / B2 add one raw port, a coalescing protocol and (B2) a second wire
    format with its own decoder.
 
-Ties go to A (no new moving parts). If B2 beats B only in `decode_us`, compare it against the size of
-the Dart decoder that must then be maintained next to the Rust one.
+### Verified verdict (2026-12-16)
 
-## 9. Known limitations and first-run risks
+* **Selected for production promotion in Milestone 1.5c: Variant B2 (`DartPort` coalesced wakeup + `FTB1` compact binary codec).**
+  B2 passes all five criteria cleanly:
+  1. **100% idle wakeup elimination:** `0` wakeups and `173` Rust allocs in 15 s idle vs `116–882` polls (`2,983–21,015` allocs) in A.
+  2. **Lower p99 latency & elimination of burst tail spikes:** `1000/s` w=0 ms p50/p95/p99 `18 / 23 / 49 µs` vs A `1,050 / 1,482 / 1,557 µs` and B `44 / 66 / 429 µs`; `burst 1000/s` w=16 ms p99 drops from A(`int=0`) `121.13 ms` (`int=16` `26.87 ms`) to `16.77 ms`; `100/s` w=33 ms p99 `33.52 ms` (better than A `33.95 ms`).
+  3. **Substantially lower CPU and native allocations:** at `1000/s` sustained (`w=16 / 33 ms`), CPU drops ~30–35% (`4.2% / 3.7%` vs A `6.0% / 5.7%` and B `6.2% / 5.7%`), Rust allocs drop ~87% (`79k` vs `612k–623k`), allocated bytes drop ~81% (`10.7 MB` vs `56–58 MB`), while OS threads (`4–5`) and PSS remain minimal.
+  4. **100% `verify` (11/11) and `stress` (5/5) pass:** identical semantics to A (`A vs B2: identical`), zero dropped/stranded messages in `lostwakeup`, smallest RSS growth under stall (`+2,956 kB`), zero post-close notifications, zero `live_bytes` growth.
+  5. **Justified surface vs B:** B2 beats B in CPU (`4.7%` vs `8.0%` at `w=0`; `3.7%` vs `5.7%` at `w=33`), tail latency (`49 µs` vs `429 µs`), allocations (`~8x` fewer), and wire size (`-42%`), at a binary cost of only `+13.4 KB` over A (`+12.5 KB` over B) with zero codegen and zero `.asTypedList` violation.
+* **Formally rejected: Variant C (`flutter_rust_bridge` v2.13.0).**
+  Variant C is slower than B2 at every rate/window (`10.0%` vs `4.7%` CPU at `w=0`; `534 µs` vs `49 µs` p99), inflates the `.so` by `+450.4 KB` over A (`+356.0 KB` over prod), adds `+10` OS threads (`14–15` vs `4–5`), retains `100.8 KB` GC-deferred external buffers post-load (`allo-isolate`), requires `cargo-expand` + `libclang-dev` + dual DTO/model layers, and conflicts with Fushi's C ABI and `ffi_typed_list_view_guard_test.dart` conventions.
+* **Next step:** Promote B2 into `native/fushi_twitch` and `packages/fushi_twitch` in **Milestone 1.5c** before Milestone 2, preserving M1.5a safety guarantees, keeping Variant A temporarily as a runtime/ABI fallback, validating ABI v2 compatibility, fuzzing `FTB1`, and benchmarking the real production bridge (B2 vs A).
 
-* **Nothing was compiled or executed locally.** Expect compile errors; fix them from the CI log.
-* **flutter_rust_bridge 2.13.0 specifics are inferred, not verified**: the `flutter_rust_bridge.yaml`
-  keys (`rust_input`, `rust_root`, `dart_output`, `dart_root`), the generated Dart names
-  (`startStream({required ctx, required maxEvents})`, `ackBatch({required ctx})`,
-  `stopStream({required ctx})`, `RustLib.init(externalLibrary: ExternalLibrary.open(path))`), the
-  `use crate::frb_generated::StreamSink` import, and the explicit feature list
-  (`anyhow`, `dart-opaque`, `log`, `portable-atomic`, `rust-async`, `thread-pool`, `user-utils`).
-  `mod frb_generated;` is deliberately not committed (codegen injects it). The workflow isolates C so
-  a failure here only drops C.
-* **Shutdown accounting.** "No leaked threads" is asserted exactly for the threads this benchmark
-  creates (`bench-producer`: 0 after the cycles; `bench-frb`, the shared bridge runtime of C:
-  unchanged from the warm-up cycle). The total OS thread count includes Dart VM helper threads, so it
-  is reported (`os_threads_baseline/after`, `named_threads_*`) and not asserted. "Settled
-  `live_bytes`" is the growth over the second half of the 20 cycles (tolerance 32 KiB of allocator
-  noise, so a leak of about 3 KiB per cycle or more fails); growth over all cycles is reported too.
-* `unsafe` blocks inside `unsafe fn` and `#[unsafe(no_mangle)]` inside `macro_rules!` for the
-  edition-2021 variant crates are untested; whether a variant library re-exports `ftw_*` from its
-  statically linked core is unknown, and is why the `nm -D` lists are recorded.
-* `bench_bridge` assumes that a `configure` patch carrying only `batchWindowMs` reconfigures the live
-  hub, and that `oauth_device_poll` needs no wait between its two calls (`deviceMinPollMs: 0` is set).
-* Shared-runner noise: use repetitions and compare ratios. The in-process mock and producer add CPU
-  to every cell equally.
-* Variant A at a fixed interval ignores the hub's `nextPollMs` hint (that is the point); the `0`
-  interval is the production behaviour.
-* The resync check needs retained overflow, so the stress producer interleaves deletions; message
-  drops alone never raise `resyncRequired` (by design of the hub).
-* Caching: `bench_compare/Cargo.lock` and `dart/pubspec.lock` are not committed. The ones CI resolved
-  are uploaded as artifacts and should be committed (or pinned) before numbers are compared across
-  runs.
+## 9. Verified observations & resolved issues
+
+* **Build & harness fixes discovered during CI stabilization (`d0e8bfae3b`, `60a021c09a`):**
+  * **FRB `polisher/add_mod_to_lib.rs` raw substring check:** FRB v2.13.0 scans `src/lib.rs` with `.contains("mod frb_generated;")` even inside `//!` doc comments and prepends a duplicate module line if absent; removing that literal from comments and pinning `cargo-expand 1.0.130 --locked` made codegen deterministic.
+  * **Phased golden `verify`:** pushing all 3 golden phases at once overflowed capacity-8 `retained` before Phase 0 drained; draining phase-by-phase with a Variant C emitter-park barrier fixed `verify` without weakening `droppedRetained == 4`.
+  * **`C shutdown` `Arc` cycle and GC-deferred `allo-isolate` buffers:** guarding `Notifier::set_hook` under `self.slot` mutex, switching `Ctx.hooks` to `Mutex<Option<Vec<_>>>`, cleaning `gates()` in `DoneGuard::drop`, and calling `_forceGc()` before measuring settled Rust `live_bytes` eliminated intermittent `> 32 KiB` live-byte residuals (`post_gc_2nd = 0 B`, `post_gc_all = 96 B`, `active_contexts_after = 0`).
+* **Open harness bug carried into M1.5c:** `tool/bench_bridge.dart` `client` mode failed (`TwitchException(no_pending_flow)`) due to calling `client.pollDeviceLogin()` twice unconditionally while the mock authorized on poll 1; will be fixed in M1.5c alongside real-bridge B2 vs A benchmarks.
+* **Committed lockfiles inside `bench_compare/`:** `bench_compare/Cargo.lock` and `dart/pubspec.lock` remain uncommitted in M1.5b (archived inside CI run `49457710139` `locks/`); production manifests remained completely untouched.
+* **Shared-runner noise:** three counterbalanced repetitions (`273` cells) kept ratios tight and reproducible under `FUSHI_TWITCH_SEED=0x5EEDCAFE20260115`.
 
 ## 10. Running it
 

@@ -11,7 +11,7 @@ name: Twitch validation
 #   heavy (scheduled, or workflow_dispatch with the matching input)
 #     sanitizers    AddressSanitizer + LeakSanitizer and ThreadSanitizer
 #     stress-10k    10,000 C-ABI lifecycle iterations and 1,000 isolate + runtime cycles from Dart
-#     fuzz          the four cargo-fuzz targets, 45 s each
+#     fuzz          the five cargo-fuzz targets (including the FTB1 binary codec), 45 s each
 #     twitch-cli-eventsub  smoke test against the official twitch-cli EventSub WebSocket mock
 #
 # `ffi-audit` is a test-only feature. It is never a default feature and is only ever built here, in
@@ -31,7 +31,7 @@ on:
         type: boolean
         default: false
       fuzz:
-        description: 'Run the four cargo-fuzz targets'
+        description: 'Run the five cargo-fuzz targets'
         type: boolean
         default: false
       twitch_cli:
@@ -322,7 +322,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/logs"
-          for target in fuzz_call_json fuzz_eventsub_frame fuzz_hls_playlist fuzz_resolver_input; do
+          for target in fuzz_call_json fuzz_eventsub_frame fuzz_hls_playlist fuzz_resolver_input fuzz_ftb1_codec; do
             echo "::group::$target"
             cargo fuzz run --target x86_64-unknown-linux-gnu "$target" -- \
               -max_total_time=45 -rss_limit_mb=2048 -print_final_stats=1 2>&1 \

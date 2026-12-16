@@ -11,6 +11,7 @@ Exit status 0 when all required symbols are exported, 1 otherwise.
 import struct
 import sys
 
+# ABI v2: the six v1 functions plus the four of the DartPort + FTB1 event transport.
 REQUIRED = (
     "ftw_open",
     "ftw_call",
@@ -18,6 +19,10 @@ REQUIRED = (
     "ftw_cancel",
     "ftw_free",
     "ftw_close",
+    "ftw_attach_port",
+    "ftw_rearm_events",
+    "ftw_poll_events_bin",
+    "ftw_free_bin",
 )
 
 

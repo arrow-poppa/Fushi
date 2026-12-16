@@ -728,6 +728,9 @@ final class ChatBadge {
     : setId = _s(data['setId']),
       id = _s(data['id']),
       info = _s(data['info']);
+
+  /// Built by the binary decoder (`decodeFtb1Poll`), which has no JSON tree.
+  const ChatBadge._(this.setId, this.id, this.info);
   final String setId, id, info;
 }
 
@@ -738,6 +741,15 @@ final class ChatReply {
       parentUserLogin = _so(data['parentUserLogin']),
       parentMessageBody = _so(data['parentMessageBody']),
       threadMessageId = _so(data['threadMessageId']);
+
+  /// Built by the binary decoder; empty optional strings are already `null`.
+  const ChatReply._({
+    required this.parentMessageId,
+    this.parentUserId,
+    this.parentUserLogin,
+    this.parentMessageBody,
+    this.threadMessageId,
+  });
   final String parentMessageId;
   final String? parentUserId,
       parentUserLogin,
@@ -896,6 +908,25 @@ final class NormalizedChatMessage {
       bits = _io(data['bits']),
       receivedAt = _epoch(data['receivedAtMs']),
       truncated = _b(data['truncated']);
+
+  /// Built by the binary decoder; mirrors [NormalizedChatMessage.fromJson].
+  const NormalizedChatMessage._({
+    required this.id,
+    required this.channelId,
+    required this.channelLogin,
+    required this.userId,
+    required this.login,
+    required this.displayName,
+    required this.color,
+    required this.badges,
+    required this.fragments,
+    required this.text,
+    required this.messageType,
+    required this.reply,
+    required this.bits,
+    required this.receivedAt,
+    required this.truncated,
+  });
   final String id, channelId, channelLogin, userId, login, displayName, text;
   final String messageType;
   final String? color;
@@ -982,6 +1013,13 @@ final class ChatBatchEvent {
     : sessionId = _s(data['sessionId']),
       generation = _i(data['generation']),
       items = List.unmodifiable(_rows(data['items']).map(ChatItem.fromJson));
+
+  /// Built by the binary decoder.
+  const ChatBatchEvent._({
+    required this.sessionId,
+    required this.generation,
+    required this.items,
+  });
   final String sessionId;
   final int generation;
   final List<ChatItem> items;
@@ -996,6 +1034,15 @@ final class ChatSessionEvent {
       state = _s(data['state']),
       detail = _so(data['detail']);
   const ChatSessionEvent.local({
+    required this.sessionId,
+    required this.generation,
+    required this.channel,
+    required this.state,
+    this.detail,
+  });
+
+  /// Built by the binary decoder; an empty `detail` is already `null`.
+  const ChatSessionEvent._({
     required this.sessionId,
     required this.generation,
     required this.channel,
@@ -1034,6 +1081,24 @@ final class ChatSessionMetrics {
       malformed = _i(data['malformed']),
       resyncEpochs = _i(data['resyncEpochs']),
       resyncRequired = _b(data['resyncRequired']);
+
+  /// Built by the binary decoder.
+  const ChatSessionMetrics._({
+    required this.queueDepth,
+    required this.maxQueueDepth,
+    required this.droppedMessages,
+    required this.droppedRetained,
+    required this.eventsProcessed,
+    required this.duplicates,
+    required this.staleRejected,
+    required this.batchesEmitted,
+    required this.delivered,
+    required this.reconnects,
+    required this.keepaliveTimeouts,
+    required this.malformed,
+    required this.resyncEpochs,
+    required this.resyncRequired,
+  });
   final int queueDepth,
       maxQueueDepth,
       droppedMessages,
@@ -1071,10 +1136,23 @@ final class ChatResyncEvent {
       droppedRetained = _i(data['droppedRetained']),
       replaySupported = _b(data['replaySupported']);
 
+  /// Built by the binary decoder, and by the client when it has to report a
+  /// loss of its own (see [epoch]).
+  const ChatResyncEvent._({
+    required this.sessionId,
+    required this.generation,
+    required this.epoch,
+    required this.reason,
+    required this.droppedRetained,
+    required this.replaySupported,
+  });
+
   final String sessionId, reason;
   final int generation;
 
   /// Monotonic for the lifetime of the native worker: the n-th overflow burst.
+  /// `0` marks a resync the Dart side raised itself (the core's own epochs
+  /// start at 1), see `TwitchClient.binaryDecodeFailures`.
   final int epoch;
 
   /// Retained events lost since the previous resync event.

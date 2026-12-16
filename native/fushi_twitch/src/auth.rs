@@ -12,13 +12,14 @@
 use crate::config::Ctx;
 use crate::error::{TwError, TwResult, code, malformed};
 use crate::net::{join_base, map_reqwest_error, parse_json_body, read_limited, status_error};
+use crate::notifier::EventNotifier;
 use crate::util::{ct_eq, lock, now_ms, random_bytes};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use url::Url;
 
 const OAUTH_BODY_LIMIT: usize = 256 * 1024;
@@ -94,6 +95,9 @@ pub struct AuthManager {
     inner: Mutex<Inner>,
     /// Serializes refreshes: refresh tokens of public clients are single use.
     gate: tokio::sync::Mutex<()>,
+    /// The wakeup gate of the `DartPort` event transport, set once by the worker. A credential
+    /// change must reach the Dart vault even when no chat event follows it.
+    notifier: OnceLock<Arc<EventNotifier>>,
 }
 
 /// Outcome of one device-code token poll.
@@ -212,7 +216,30 @@ impl AuthManager {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             gate: tokio::sync::Mutex::new(()),
+            notifier: OnceLock::new(),
         })
+    }
+
+    /// Connects the manager to the wakeup gate. Only the first call has an effect (`false` when
+    /// a notifier was attached before).
+    pub fn attach_notifier(&self, notifier: Arc<EventNotifier>) -> bool {
+        self.notifier.set(notifier).is_ok()
+    }
+
+    /// Announces a credential change. Always called **after** the `inner` guard was dropped:
+    /// the gate's own mutex is a leaf and stays out from under this one.
+    fn notify(&self) {
+        if let Some(notifier) = self.notifier.get() {
+            notifier.notify();
+        }
+    }
+
+    /// True while a poll has a credential change to report. Unlike [`take_dirty`], it does not
+    /// consume anything.
+    ///
+    /// [`take_dirty`]: Self::take_dirty
+    pub fn has_dirty(&self) -> bool {
+        lock(&self.inner).dirty != Dirty::Clean
     }
 
     pub fn status(&self) -> Value {
@@ -358,6 +385,8 @@ impl AuthManager {
             }
         }
         inner.dirty = Dirty::Updated;
+        drop(inner);
+        self.notify();
         Ok(())
     }
 
@@ -367,6 +396,8 @@ impl AuthManager {
         inner.device = None;
         inner.pkce = None;
         inner.dirty = Dirty::Cleared;
+        drop(inner);
+        self.notify();
     }
 
     // ---------------------------------------------------------------- device code flow
@@ -550,6 +581,7 @@ impl AuthManager {
         match self.validate(ctx).await {
             Ok(status) => {
                 lock(&self.inner).dirty = Dirty::Updated;
+                self.notify();
                 Ok(status)
             }
             Err(error) => {
@@ -923,6 +955,43 @@ mod tests {
         assert_eq!(manager.take_dirty(), Some(Value::Null));
         assert!(!manager.is_authenticated());
         assert!(manager.export_record().is_none());
+    }
+
+    #[test]
+    fn credential_changes_ring_the_doorbell_and_has_dirty_does_not_consume() {
+        use crate::dart_port::testing::{fake_post, posts_to};
+        let port = 9_301;
+        let manager = AuthManager::new();
+        let notifier = Arc::new(EventNotifier::new());
+        assert!(notifier.attach_port(Some(fake_post), port));
+        assert!(manager.attach_notifier(notifier.clone()));
+        assert!(
+            !manager.attach_notifier(Arc::new(EventNotifier::new())),
+            "only the first notifier is attached"
+        );
+        assert!(!manager.has_dirty());
+
+        manager
+            .set_tokens(&json!({"access_token": "a", "refresh_token": "r"}), "c", 1)
+            .unwrap();
+        assert_eq!(posts_to(port), 1, "a login rings");
+        assert!(manager.has_dirty());
+        assert!(manager.has_dirty(), "has_dirty must not consume the change");
+        assert_eq!(manager.take_dirty().unwrap()["accessToken"], "a");
+        assert!(!manager.has_dirty());
+
+        // Dart drained and rearmed: the next change rings again.
+        notifier.rearm(|| manager.has_dirty());
+        assert_eq!(posts_to(port), 1);
+        manager.clear_session();
+        assert_eq!(posts_to(port), 2, "clearing the credentials rings");
+        assert!(manager.has_dirty());
+        assert_eq!(manager.take_dirty(), Some(Value::Null));
+
+        // A manager nobody listens to must not care.
+        let silent = AuthManager::new();
+        silent.clear_session();
+        assert!(silent.has_dirty());
     }
 
     #[test]

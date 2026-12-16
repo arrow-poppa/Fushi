@@ -8,6 +8,27 @@ typedef _FreeD = void Function(Pointer<Utf8>);
 typedef _CloseC = Void Function(Pointer<Void>);
 typedef _CloseD = void Function(Pointer<Void>);
 
+// ABI v2: the `DartPort` doorbell and the `FTB1` binary poll.
+typedef _AttachC = Uint32 Function(Pointer<Void>, Pointer<Void>, Int64);
+typedef _AttachD = int Function(Pointer<Void>, Pointer<Void>, int);
+typedef _RearmC = Void Function(Pointer<Void>);
+typedef _RearmD = void Function(Pointer<Void>);
+typedef _PollBinC =
+    Pointer<Uint8> Function(Pointer<Void>, Uint32, Pointer<Uint64>);
+typedef _PollBinD =
+    Pointer<Uint8> Function(Pointer<Void>, int, Pointer<Uint64>);
+typedef _FreeBinC = Void Function(Pointer<Uint8>, Uint64);
+typedef _FreeBinD = void Function(Pointer<Uint8>, int);
+
+/// The four entry points ABI v2 adds. A library either has all of them or the
+/// transport is not available.
+const _binaryLaneSymbols = [
+  'ftw_attach_port',
+  'ftw_rearm_events',
+  'ftw_poll_events_bin',
+  'ftw_free_bin',
+];
+
 /// Sent by the worker after `ftw_close` returned: the only proof that the
 /// native handle was released.
 const String _workerClosed = 'ftw_closed';
@@ -149,14 +170,32 @@ Future<bool> _reclaimUnspawnedHandle(String? path, int address) async {
   }
 }
 
+/// The binary transport's entry points, looked up once per library load.
+final class _BinaryLane {
+  const _BinaryLane(this.attach, this.rearm, this.poll, this.free);
+  final _AttachD attach;
+  final _RearmD rearm;
+  final _PollBinD poll;
+  final _FreeBinD free;
+}
+
 /// What [_Bridge._openHandle] hands back: the open handle and the entry points
 /// the main isolate keeps for polling and cancellation.
 final class _OpenedHandle {
-  const _OpenedHandle(this.handle, this.poll, this.free, this.cancel);
+  const _OpenedHandle(
+    this.handle,
+    this.poll,
+    this.free,
+    this.cancel,
+    this.lane,
+  );
   final Pointer<Void> handle;
   final _PollD poll;
   final _FreeD free;
   final void Function(int, int) cancel;
+
+  /// `null` when the library lacks any of the ABI v2 entry points.
+  final _BinaryLane? lane;
 }
 
 final class _Bridge {
@@ -164,8 +203,12 @@ final class _Bridge {
     this.path, {
     this.closeGrace = const Duration(seconds: 5),
     this.onCrash,
+    this.transport = TwitchEventTransport.auto,
   });
   final String? path;
+
+  /// Which lane the client asked events to travel on.
+  final TwitchEventTransport transport;
 
   /// How long [close] waits for the worker to confirm `ftw_close` and exit.
   final Duration closeGrace;
@@ -180,6 +223,18 @@ final class _Bridge {
   /// Test-only: make the next [start] behave as if `Isolate.spawn` threw, after
   /// the handle was already opened. Set before [start].
   bool debugFailSpawn = false;
+
+  /// Test-only: pretend the library lacks the ABI v2 entry points (a library
+  /// built before the binary transport existed). Set before [start].
+  bool debugHideBinaryLane = false;
+
+  /// Test-only: treat this as the ABI version `init` reported. Set before
+  /// [start].
+  int? debugAbiOverride;
+
+  /// Test-only: the next binary frame is damaged right after it was copied and
+  /// released, so the decoder rejects it.
+  bool debugCorruptNextBinaryPoll = false;
 
   BridgeLifecycleState _state = BridgeLifecycleState.idle;
   BridgeLifecycleState get state => _state;
@@ -239,7 +294,26 @@ final class _Bridge {
   _PollD? _poll;
   _FreeD? _free;
 
+  // The binary transport. `_lane` exists as soon as the library provides it;
+  // `_useBinary` is the negotiated decision once `init` answered.
+  _BinaryLane? _lane;
+  bool _useBinary = false;
+  int _abi = 0;
+
+  // The doorbell: the receive port the library posts to, and what it takes to
+  // detach it again even after `_handle` was cleared.
+  ReceivePort? _wakeupPort;
+  _BinaryLane? _wakeupLane;
+  Pointer<Void> _wakeupHandle = nullptr;
+
   bool get started => _state == BridgeLifecycleState.open;
+
+  /// ABI version the library reported, `0` before `init` answered.
+  int get abi => _abi;
+
+  /// True while events are meant to be read through the binary lane: the
+  /// library offers it, the transport allows it and the bridge is open.
+  bool get usesBinaryLane => _useBinary && _state == BridgeLifecycleState.open;
 
   /// Completes when the worker isolate is gone (exited, crashed or never
   /// spawned) and, after a crash, once the reaper finished.
@@ -267,6 +341,11 @@ final class _Bridge {
     final _OpenedHandle opened;
     try {
       opened = _openHandle();
+    } on TwitchException {
+      // A library that cannot serve the requested transport (`abi`) is turned
+      // away before `ftw_open`: no handle exists, so there is nothing to leak.
+      _noHandle();
+      rethrow;
     } catch (_) {
       _noHandle();
       throw const TwitchException('native');
@@ -281,6 +360,7 @@ final class _Bridge {
     _poll = opened.poll;
     _free = opened.free;
     _signal = opened.cancel;
+    _lane = opened.lane;
     final port = ReceivePort();
     _port = port;
     port.listen(_onMessage);
@@ -336,9 +416,8 @@ final class _Bridge {
       if (_closeRequested || _state != BridgeLifecycleState.open) {
         throw const TwitchException('closed');
       }
-      if (data is! Map || _asJson(data)['abi'] != 1) {
-        throw const TwitchException('abi');
-      }
+      if (data is! Map) throw const TwitchException('abi');
+      _negotiate(_asJson(data));
       _id = workerId;
     } catch (_) {
       await close();
@@ -371,7 +450,57 @@ final class _Bridge {
       NativeFunction<Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>)>
     >('ftw_call');
     dylib.lookup<NativeFunction<_CloseC>>('ftw_close');
-    return _OpenedHandle(open(), poll, free, cancel);
+    // ABI v2. A library without all four entry points still serves the JSON
+    // lane, unless the caller insisted on the binary one: then it is refused
+    // here, before a handle exists.
+    final lane = debugHideBinaryLane ? null : _lookupBinaryLane(dylib);
+    if (lane == null && transport == TwitchEventTransport.dartPortBinary) {
+      throw const TwitchException('abi');
+    }
+    return _OpenedHandle(open(), poll, free, cancel, lane);
+  }
+
+  _BinaryLane? _lookupBinaryLane(DynamicLibrary dylib) {
+    if (!_binaryLaneSymbols.every(dylib.providesSymbol)) return null;
+    return _BinaryLane(
+      dylib.lookupFunction<_AttachC, _AttachD>('ftw_attach_port'),
+      dylib.lookupFunction<_RearmC, _RearmD>('ftw_rearm_events'),
+      dylib.lookupFunction<_PollBinC, _PollBinD>('ftw_poll_events_bin'),
+      dylib.lookupFunction<_FreeBinC, _FreeBinD>('ftw_free_bin'),
+    );
+  }
+
+  /// Reads what `init` says the library can do and settles the transport.
+  ///
+  /// ABI v1 (JSON lane only) and v2 (JSON lane plus the binary lane) are both
+  /// accepted; anything else is `abi`. The binary lane is used only when the
+  /// library advertises `dart_port_v1` and `ftb1_v1`, speaks `FTB1` version 1
+  /// and provided every entry point. `auto` quietly settles for the JSON lane
+  /// otherwise; an explicit `dartPortBinary` fails with `abi`; an explicit
+  /// `timerJsonFallback` never looks.
+  void _negotiate(_Json info) {
+    final Object? reported = debugAbiOverride ?? info['abi'];
+    if (reported is! int || (reported != 1 && reported != 2)) {
+      throw const TwitchException('abi');
+    }
+    final capabilities = info['capabilities'];
+    final capable =
+        reported == 2 &&
+        _lane != null &&
+        capabilities is List &&
+        capabilities.contains('dart_port_v1') &&
+        capabilities.contains('ftb1_v1') &&
+        info['ftb1Version'] == ftb1Version;
+    switch (transport) {
+      case TwitchEventTransport.timerJsonFallback:
+        _useBinary = false;
+      case TwitchEventTransport.auto:
+        _useBinary = capable;
+      case TwitchEventTransport.dartPortBinary:
+        if (!capable) throw const TwitchException('abi');
+        _useBinary = true;
+    }
+    _abi = reported;
   }
 
   /// `Isolate.spawn` failed after the handle was opened: no worker exists, so
@@ -465,6 +594,7 @@ final class _Bridge {
 
   void _onExit() {
     _exited = true;
+    detachWakeup();
     switch (_state) {
       case BridgeLifecycleState.open || BridgeLifecycleState.starting:
         _crash();
@@ -531,6 +661,9 @@ final class _Bridge {
         // Best effort: the reaper closes the handle anyway.
       }
     }
+    // The doorbell goes first, so nothing is posted to a port that is closed
+    // from here on.
+    detachWakeup();
     _state = BridgeLifecycleState.crashed;
     workerCrashed = true;
     _handle = nullptr;
@@ -597,6 +730,118 @@ final class _Bridge {
     } finally {
       release(raw);
     }
+  }
+
+  /// The binary twin of [poll]: one `FTB1` frame, copied and released, then
+  /// decoded. Synchronous too, so at most one poll is ever in flight.
+  ///
+  /// Returns `null` when the bridge is not open, the binary lane is not in use
+  /// or the core answered with nothing. Throws [Ftb1FormatException] for a frame
+  /// that must be rejected; by then the native buffer is already released, and
+  /// it is released on every path, also when the frame is too large to copy.
+  Ftb1PollResult? pollBinary(int maxEvents) {
+    if (_state != BridgeLifecycleState.open || !_useBinary) return null;
+    final lane = _lane;
+    final handle = _handle;
+    if (lane == null || handle == nullptr) return null;
+    final length = calloc<Uint64>();
+    try {
+      final frame = lane.poll(handle, maxEvents, length);
+      if (frame == nullptr) return null;
+      final reported = length.value;
+      final Uint8List bytes;
+      try {
+        if (reported < 0 || reported > ftb1MaxFrameBytes) {
+          throw const Ftb1FormatException('limit', 0);
+        }
+        bytes = copyNativeBytes(frame, reported);
+      } finally {
+        lane.free(frame, reported);
+      }
+      if (debugCorruptNextBinaryPoll) {
+        debugCorruptNextBinaryPoll = false;
+        if (bytes.isNotEmpty) bytes[0] ^= 0xFF;
+      }
+      return decodeFtb1Poll(bytes);
+    } finally {
+      calloc.free(length);
+    }
+  }
+
+  /// Registers the coalescing doorbell: from now on the library posts one
+  /// message to a port of this isolate per burst of changes, and [onWakeup]
+  /// runs for it. Nothing is announced by the attach itself; [rearmEvents]
+  /// does that. Returns `false` when the library refused (no port is left
+  /// open then) or the binary lane is not in use. [debugRefuse] makes it
+  /// refuse, for tests.
+  bool attachWakeup(void Function() onWakeup, {bool debugRefuse = false}) {
+    final lane = _lane;
+    final handle = _handle;
+    if (_state != BridgeLifecycleState.open ||
+        !_useBinary ||
+        lane == null ||
+        handle == nullptr) {
+      return false;
+    }
+    detachWakeup();
+    final port = ReceivePort();
+    _wakeupPort = port;
+    port.listen((Object? _) {
+      // A message that was queued before the port was replaced or closed must
+      // not wake a lane that is gone.
+      if (identical(_wakeupPort, port)) onWakeup();
+    });
+    final accepted = debugRefuse
+        ? 0
+        : lane.attach(
+            handle,
+            NativeApi.postCObject.cast<Void>(),
+            port.sendPort.nativePort,
+          );
+    if (accepted != 1) {
+      _wakeupPort = null;
+      port.close();
+      return false;
+    }
+    _wakeupLane = lane;
+    _wakeupHandle = handle;
+    return true;
+  }
+
+  /// Stops the doorbell, synchronously and idempotently: the library forgets
+  /// the port first (it holds a lock while it posts, so nothing is in flight
+  /// once this returns), then the port is closed. Safe after the handle was
+  /// closed: the token is only looked up.
+  void detachWakeup() {
+    final port = _wakeupPort;
+    final lane = _wakeupLane;
+    final handle = _wakeupHandle;
+    _wakeupPort = null;
+    _wakeupLane = null;
+    _wakeupHandle = nullptr;
+    if (lane != null && handle != nullptr) {
+      try {
+        lane.attach(handle, nullptr, 0);
+      } catch (_) {
+        // The port is closed below either way: a post to it is just dropped.
+      }
+    }
+    port?.close();
+  }
+
+  /// "Everything delivered so far was drained": re-enables the doorbell and
+  /// announces whatever arrived meanwhile. Call it only after a poll that left
+  /// nothing queued.
+  void rearmEvents() {
+    final lane = _lane;
+    final handle = _handle;
+    if (_state != BridgeLifecycleState.open ||
+        !_useBinary ||
+        lane == null ||
+        handle == nullptr) {
+      return;
+    }
+    lane.rearm(handle);
   }
 
   /// Marks every read issued before now as stale and interrupts the one that is
@@ -676,7 +921,9 @@ final class _Bridge {
       case BridgeLifecycleState.open:
         // From here on nothing can start a new call or poll. Clearing the
         // pointers only blocks use: it neither frees the handle nor claims
-        // that it was freed.
+        // that it was freed. The doorbell is detached first, while the handle
+        // is still there to detach it from, and its port is closed right away.
+        detachWakeup();
         _state = BridgeLifecycleState.closing;
         final sender = _sender;
         _sender = null;

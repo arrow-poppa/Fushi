@@ -1,4 +1,4 @@
-# Twitch native client: FFI safety, lifecycle and validation (Milestone 1.5a)
+# Twitch native client: FFI safety, lifecycle and validation (Milestones 1.5a to 1.5c)
 
 Scope: `native/fushi_twitch` (Rust C ABI) and `packages/fushi_twitch` (pure-Dart `dart:ffi` bridge).
 This page is the contract between the two sides, the audit trail for every `unsafe` block, and the
@@ -26,13 +26,26 @@ and the Dart client tracks retired bridges in a bounded list.
 
 Milestone 1.5b (Criterion, main-isolate `ftw_open`, registry contention, and isolated A / B / B2 / C
 transport benchmarks) is **VERIFIED ON CI** in [`twitch-ffi-benchmarks.md`](twitch-ffi-benchmarks.md),
-selecting **Variant B2** (coalesced `DartPort` + `FTB1` compact binary codec) for promotion in
-**Milestone 1.5c** (next, before Milestone 2) while preserving all guarantees on this page.
+selecting **Variant B2** (coalesced `DartPort` + `FTB1` compact binary codec).
+
+**Milestone 1.5c promotes Variant B2 to production** and is the state this page describes: ABI v2
+(four additive symbols, ten in total), the coalescing `DartPort` doorbell, the `FTB1` frame and its
+Dart decoder, with the timer-driven JSON lane (the former Variant A) kept as the fallback. Section 8
+is the design; sections 1, 3 and 5 to 7 carry its ABI rows, `unsafe` inventory, harnesses and limits.
+
+> **Milestone 1.5c evidence status: everything below that is specific to it is `PENDING CI EXECUTION`.**
+> It was written under the same compile-in-CI-only rule, and this time nothing of it has been
+> compiled, analyzed or run anywhere yet: no `cargo`, `dart analyze`, `dart test` or fuzz execution,
+> on the authoring machine or on CI. Only formatting (`cargo fmt --check`, `dart format`), the
+> Python gate scripts' byte-compilation and YAML parsing were run locally. Section 6.3 lists exactly
+> which CI jobs must go green before any claim in section 8 can be called verified.
 
 ## 1. ABI contract and ownership
 
-Exactly six symbols are exported, and `native/fushi_twitch/verify_release_artifact.py` fails any
-library that exports fewer, more, or any audit symbol.
+Exactly ten symbols are exported: the six of ABI v1 (unchanged) and the four additive symbols of ABI
+v2 (`ftw_attach_port`, `ftw_rearm_events`, `ftw_poll_events_bin`, `ftw_free_bin`, section 8.1).
+`native/fushi_twitch/verify_release_artifact.py` (and `verify_pe_exports.py`, `verify_abi.sh`) fail
+any library that exports fewer, more, or any audit symbol.
 
 | Symbol | Ownership | Pointer requirements | Null behaviour | Recoverable misuse | Undefined behaviour |
 |---|---|---|---|---|---|
@@ -42,6 +55,10 @@ library that exports fewer, more, or any audit symbol.
 | `ftw_cancel(id, generation)` | No pointers. | None. | Not applicable. | Any `id`, from any thread; an unknown or closed id is a no-op. | None. |
 | `ftw_free(ptr)` | Takes ownership of a string returned by `ftw_call` or `ftw_poll_events`. | `ptr` must be null or such a pointer, not yet freed. | `null` is a no-op, so a possibly-null poll result may be freed unconditionally. | None. | Freeing a foreign pointer or the same pointer twice. |
 | `ftw_close(worker)` | Removes the registry entry and releases its reference; the worker is torn down when the last reference (an operation still inside it) goes away. | `worker` may be **any value**. Calls and polls admitted earlier are waited for, together with the references they hold, for up to `CLOSE_GRACE` (2 s). | `null` is a no-op. | Closing a closed, repeated, concurrently closed or made-up handle (no-op); closing while calls that started earlier are still running (waited for, then returns; the late operation finishes the teardown). | None. |
+| `ftw_attach_port(worker, post, port) -> u32` (v2) | No ownership moves: the library keeps a copy of `post` (a function pointer) and `port` (an `int64`) in the worker's notifier slot. | `worker` may be **any value** (registry lookup only). `post`, when not null, must be `Dart_PostCObject` (Dart passes `NativeApi.postCObject`) or a function with its exact contract, and must stay callable while it is attached. | A null `post` or `port == 0` **detaches** and returns `0`; a null, closing, closed or made-up `worker` returns `0`. `1` means attached. | Attaching again (the port is replaced), detaching when nothing is attached, attaching to a closed handle (`0`). A port that was closed on the Dart side only makes the post fail: nothing is queued or retried (section 8.7). | A `post` that is not callable (a code address that is freed, foreign or not `Dart_PostCObject`-compatible). |
+| `ftw_rearm_events(worker)` (v2) | No pointers. | `worker` may be **any value**. | A null, closing, closed or made-up `worker`, or a worker without an attached port, is a no-op. | Calling it when nothing was polled (its re-check announces whatever is pending: at most one extra wakeup). | None. |
+| `ftw_poll_events_bin(worker, max_events, out_len) -> *mut u8` (v2) | Returns a heap buffer (`Box<[u8]>`, exactly `*out_len` bytes, an `FTB1` frame), owned by the caller until `ftw_free_bin(ptr, len)`. **Never** released with `ftw_free`. | `worker` may be **any value**. `out_len` must be null or valid for an aligned write of one `u64`. May run on a different thread than `ftw_call`, also while another thread closes the worker. | `out_len == null` returns **null** and writes nothing. A null, closing, closed or made-up `worker` and a contained panic return **null** with `*out_len == 0`. | Polling a closing or closed worker (null). | A dangling or misaligned `out_len`; reading past `*out_len`; releasing the buffer with another allocator or function. |
+| `ftw_free_bin(ptr, len)` (v2) | Takes ownership of a buffer returned by `ftw_poll_events_bin`. | `ptr` must be null or such a pointer that was not freed yet, and `len` the length reported for it. | `null` is a no-op; so is a `len` no returned buffer can have (zero, or beyond the address space): refused, never rebuilt into an allocation. | None. | A foreign pointer, the same pointer twice, or a different `len` (the allocation layout would not match). |
 
 ### 1.1 The null asymmetry is deliberate
 
@@ -51,11 +68,20 @@ report: an empty or closing hub is a normal state, and the Dart poller maps `nul
 `ftw_free(null)` being a no-op lets both be released with one code path. The harnesses pin all three
 behaviours (`tests/abi_safety.rs`, `tests/miri_abi.rs`, `verify_release_artifact.py --execute`).
 
+The binary poll (`ftw_poll_events_bin`, ABI v2) follows the poll, not the call: an empty or closing
+hub is a normal state, so it answers **null with `*out_len == 0`** (the length is written first, so
+no path leaves it undefined) and the Dart bridge maps that to "nothing to decode". A null `out_len`
+is the one case where nothing is written at all. `ftw_free_bin(null, _)` is a no-op for the same
+reason as `ftw_free(null)`.
+
 ### 1.2 What the library cannot detect
 
-Only two caller preconditions are left, both about *buffers*: an `input` that is not a valid
-NUL-terminated string readable for the whole call, and a string that is freed twice or was not
-allocated by this library. Both are inherent to a C string API and cannot be checked in process.
+Only a few caller preconditions are left, all about *buffers* or the one function pointer: an `input`
+that is not a valid NUL-terminated string readable for the whole call; a string that is freed twice or
+was not allocated by this library; an `out_len` that is not valid for an aligned `u64` write; a
+binary buffer that is freed twice, with another length, or with `ftw_free`; and a `post` that is not
+callable. They are inherent to a C API that hands out heap buffers and takes a callback, and cannot
+be checked in process. Everything about *handles* stays checkable (below).
 
 Worker handles are no longer a precondition. Before the registry, a stale handle was a dangling `Box`
 pointer: a call that started after `ftw_close` was entered, a second `ftw_close`, or a made-up pointer
@@ -166,7 +192,7 @@ requested and completed once, and `Unconfirmed` did not move. The outcome-to-cou
 stateDiagram-v2
     [*] --> idle
     idle --> starting: start() (ftw_open on the main isolate, then Isolate.spawn)
-    starting --> open: hello (the worker's SendPort) + init abi == 1
+    starting --> open: hello (the worker's SendPort) + init abi 1 or 2
     starting --> closed: library or ftw_open failed (nothing to close), or Isolate.spawn failed and the handle was reclaimed
     starting --> crashed: worker dies before its hello (also paused at its first instruction)
     starting --> closing: close() before init completed (the hello's worker is told to close)
@@ -195,8 +221,10 @@ stateDiagram-v2
 * The state becomes `closed` (and `teardownConfirmed` becomes `true`) only when **both** proofs are in:
   the confirmation (`ftw_closed`) **and** the isolate exit. Either may arrive first, also after a
   timeout. `close()` waits for both within one `closeGrace` budget.
-* **Pre-hello ownership.** `start()` resolves all six entry points (so a library that lacks one is
-  rejected before a handle exists), calls `ftw_open()` **on the main isolate** and records
+* **Pre-hello ownership.** `start()` resolves every entry point the bridge needs (the six of ABI v1,
+  so a library that lacks one is rejected before a handle exists; the four of ABI v2 are looked up
+  at the same point and only a required binary lane, `dartPortBinary`, rejects a library without
+  them, section 8.1), calls `ftw_open()` **on the main isolate** and records
   `_openedHandleAddress = handle.address` synchronously, before anything awaits and before any
   isolate exists. `ftw_open` is a registry insert plus a runtime build, not a blocking operation; its
   main-isolate latency is a Milestone 1.5b measurement (section 6.2). The address, not the worker's
@@ -328,22 +356,37 @@ clippy with `-D warnings` for default features and for `--features ffi-audit`.
 
 | # | Location | Operation | Invariant relied on | Violation cannot be reached from safe Rust? |
 |---|---|---|---|---|
-| 1 | `ftw_open`, `ftw_cancel` | `#[unsafe(no_mangle)]` only (no unsafe operation) | Exported names are unique. | The six-symbol gate in `verify_release_artifact.py` fails on any collision or extra export. |
+| 1 | `ftw_open`, `ftw_cancel`, `ftw_attach_port`, `ftw_rearm_events` | `#[unsafe(no_mangle)]` only (no unsafe operation) | Exported names are unique. | The ten-symbol gate in `verify_release_artifact.py` fails on any collision or extra export. |
 | 2 | `ftw_call` | `CStr::from_ptr(input)` | Non-null (checked), NUL-terminated, readable, not mutated during the call. Bytes are only read. | No: contract with the caller. |
 | 3 | `ftw_free` | `CString::from_raw(value)` | Non-null (checked); produced by `CString::into_raw` in `into_c`; freed once. | No: double free is UB (contract). |
-| 4 | `src/lib.rs` `#[cfg(test)]` | `unsafe impl Send/Sync for Handle` | The handle is an integer token that is only used through the thread-safe ABI. | Test code only. |
-| 5 | `src/lib.rs` `#[cfg(test)]` helpers and tests | calls to the six ABI functions, `CStr::from_ptr` | Handles come from `ftw_open`; closing is idempotent. | Test code only; not in the shipped library. |
+| 4 | `ftw_poll_events_bin` (v2) | `out_len.write(0)` | `out_len` is non-null (checked on the line before) and, by contract, valid for an aligned write of one `u64`. Nothing was allocated yet. | No: contract with the caller. |
+| 5 | `ftw_poll_events_bin` (v2) | `out_len.write(len)` | The same pointer and contract as row 4, written once the buffer exists; the first write already proved the pointer usable. | No: contract with the caller. |
+| 6 | `ftw_free_bin` (v2) | `Box::from_raw(frame)` | `ptr` is non-null and `len` is non-zero and fits `usize` (both checked); by contract the pair came from `Box::into_raw` of a `Box<[u8]>` of exactly `len` bytes in `ftw_poll_events_bin`, and is freed once. | No: a foreign pointer, a double free or a wrong length is UB (contract). |
+| 7 | `dart_port.rs` `DartCObject::int64` (v2) | Read of the union member `as_int64` | The `kind` tag was checked to be `Dart_CObject_kInt64` on the line before, and this type only ever writes that member (`from_int64`). | Yes: `kind` is private and only `from_int64` builds a value outside the module's own tests. |
+| 8 | `dart_port.rs` `DartPort::post_int` (v2) | Call of the stored `Dart_PostCObject` function pointer | `post` is the VM's function (or a test double with the same contract); the message is a valid, exclusively borrowed `DartCObject` that lives for the whole call, and the VM copies it. A closed port only makes the call return `false`. | No: the pointer is supplied by the caller of `ftw_attach_port` (contract). |
+| 9, 10 | `dart_port.rs` | `unsafe impl Send for DartPort`, `unsafe impl Sync for DartPort` (v2) | A `DartPort` is a function pointer and an integer with no interior state, and `Dart_PostCObject` is documented as callable from any thread. | Yes: the fields are private and the type is `Copy`. |
+| 11 | `src/lib.rs` `#[cfg(test)]` | `unsafe impl Send/Sync for Handle` | The handle is an integer token that is only used through the thread-safe ABI. | Test code only. |
+| 12 | `src/lib.rs`, `dart_port::testing` `#[cfg(test)]` helpers and tests | calls to the ten ABI functions, `CStr::from_ptr`, `slice::from_raw_parts`, `&*message` in `fake_post` | Handles come from `ftw_open`; closing is idempotent; the fake receives a live message. | Test code only; not in the shipped library. |
 
-The shipped library therefore has **two** `unsafe` blocks (rows 2 and 3, both about C strings). The
-worker handle path has none: the former `&*worker` and `Box::from_raw` (and the leak branch that
-protected the latter) were replaced by the registry (section 2.1), and the `unsafe extern "C"`
-signatures stay only to keep the exported ABI and its call sites unchanged. `ftw_free`, `ftw_close` and
-the others still wrap their bodies in `catch_unwind`.
+The shipped library therefore has **seven** `unsafe` blocks (rows 2 to 8) and **two** `unsafe impl`s
+(rows 9 and 10), up from two blocks before Milestone 1.5c: the three C-string and binary-buffer
+ownership blocks and the two `out_len` writes are the caller contract of a heap-buffer API, the
+union read and the post call are the whole `Dart_PostCObject` surface, and the two impls make that
+surface shareable. The worker handle path still has none: the former `&*worker` and `Box::from_raw`
+(and the leak branch that protected the latter) were replaced by the registry (section 2.1), and the
+`unsafe extern "C"` signatures stay only to keep the exported ABI and its call sites unchanged.
+`ftw_free`, `ftw_free_bin`, `ftw_close` and the others still wrap their bodies in `catch_unwind`
+(`ftw_poll_events_bin`'s first write sits before it, but only a non-null `out_len` reaches it).
+`#![deny(clippy::undocumented_unsafe_blocks)]` and `#![deny(clippy::multiple_unsafe_ops_per_block)]`
+still hold crate-wide, so every block above has a `// SAFETY:` comment and exactly one unsafe
+operation (the ABI tests use small helpers instead of an `unsafe` inside `assert!`).
 
 Test and fuzz code with `unsafe` (not part of the artifact): `tests/abi_safety.rs` (the same ABI
-calls plus a `Send/Sync` wrapper), `tests/miri_abi.rs` (null-path calls, made-up tokens built with
-`without_provenance`, `CString::into_raw` round trips), `fuzz/fuzz_targets/fuzz_call_json.rs`
-(`ftw_call`/`ftw_free` on one leaked worker).
+calls plus a `Send/Sync` wrapper, the binary poll with a made-up token and a null `out_len`, and the
+doorbell against a counting `Dart_PostCObject` double), `tests/miri_abi.rs` (null-path calls, made-up
+tokens built with `without_provenance`, `CString::into_raw` round trips, the binary buffer round
+trip), `fuzz/fuzz_targets/fuzz_call_json.rs` (`ftw_call`/`ftw_free` on one leaked worker). The new
+`fuzz/fuzz_targets/fuzz_ftb1_codec.rs` contains no `unsafe`.
 
 Not `unsafe`, but part of the same argument:
 
@@ -430,9 +473,10 @@ Run these in CI. Locally they are heavy; the authoring machine deliberately buil
 | ASan + LSan | `RUSTFLAGS="-Zsanitizer=address -Cforce-frame-pointers=yes" cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --features ffi-audit --lib`, then the same with `--test abi_safety` (two invocations, two logs) | heavy job |
 | TSan | the same two invocations with `-Zsanitizer=thread` and `TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:suppressions=$PWD/tsan.supp:print_suppressions=1"` | heavy job |
 | C ABI stress | `cargo test --release --locked --features ffi-audit --test abi_safety stress_10k_lifecycle_iterations -- --ignored --nocapture` | heavy job |
-| Fuzz | `cargo fuzz run --target x86_64-unknown-linux-gnu <target> -- -max_total_time=45` for `fuzz_call_json`, `fuzz_eventsub_frame`, `fuzz_hls_playlist`, `fuzz_resolver_input` (the explicit target matters: the prebuilt `cargo-fuzz` binary is musl-hosted and would otherwise build for musl) | heavy job |
+| Fuzz | `cargo fuzz run --target x86_64-unknown-linux-gnu <target> -- -max_total_time=45` for `fuzz_call_json`, `fuzz_eventsub_frame`, `fuzz_hls_playlist`, `fuzz_resolver_input` and (Milestone 1.5c) `fuzz_ftb1_codec`, which feeds arbitrary bytes to the `FTB1` decoder and re-encodes whatever it accepted (the explicit target matters: the prebuilt `cargo-fuzz` binary is musl-hosted and would otherwise build for musl) | heavy job |
 | Release gate | `python3 verify_release_artifact.py [--execute] <library>` | `native-twitch.yml` (Linux, macOS, Windows execute; Android static only), heavy job |
-| Dart lifecycle | from `packages/fushi_twitch`: `FUSHI_TWITCH_LIBRARY=<lib> dart test -r expanded test/lifecycle_stress_test.dart` | `native-twitch.yml`, heavy job |
+| Dart lifecycle | from `packages/fushi_twitch`: `FUSHI_TWITCH_LIBRARY=<lib> dart test -r expanded test/lifecycle_stress_test.dart`. Since Milestone 1.5c the reopen stress, the crash stress and the multi-client tests run **once per event lane** (`auto`, which is the binary lane, and `timerJsonFallback`), so their runtime roughly doubles; the `event transport` group covers negotiation, the ABI matrix, a refused doorbell and the decode-failure fallback | `native-twitch.yml`, heavy job |
+| Dart codec | from `packages/fushi_twitch`: `dart test -r expanded test/ftb1_codec_test.dart`. Pure Dart, no native library: frames are built by a test-side writer from the same JSON-shaped data the JSON lane delivers, so the binary decoder is compared field by field with the JSON models, and every malformed shape, limit and secret-hygiene rule is pinned | `native-twitch.yml` (every platform that runs `dart test`) |
 | Dart stress, heavy | the same with `FUSHI_TWITCH_STRESS_ITERS=1000`, `FUSHI_TWITCH_CRASH_STRESS_ITERS=50`, `FUSHI_TWITCH_AUDIT_BUILD=1` and an audit-built library | heavy job |
 | twitch-cli smoke | `twitch event websocket start-server` plus `FUSHI_TWITCH_CLI_WS_URL=ws://127.0.0.1:8080/ws dart test ... --name 'twitch-cli EventSub mock'` | heavy job |
 
@@ -449,7 +493,7 @@ Audit-only commands (compiled only with `cfg(any(test, feature = "ffi-audit"))`)
 `maxInFlightCalls`, `maxInFlightPolls`, `uncleanDrops`, and the lifecycle counters of section 2.1.1:
 `registeredHandles`, `drainingWorkers`, `totalInvalidations`, `totalRuntimesBuilt`,
 `totalRuntimeShutdownRequested`, `totalRuntimeShutdownCompleted`, `totalRuntimeShutdownUnconfirmed`,
-`backgroundRuntimeDrops`, `liveRuntimeThreads`), `__audit_panic` (panic injection) and
+`backgroundRuntimeDrops`, `liveRuntimeThreads`, and the ABI v2 counters `liveBinBuffers`, `totalBinAllocs`, `totalBinFrees`, `wakeupsPosted`, `wakeupsCoalesced`, `wakeupsPostFailed`, `wakeupsSuppressedClosed`), `__audit_panic` (panic injection) and
 `__audit_flood` (saturates the real hub through the ABI so tests need no network). `__test_panic` is
 `cfg(test)` only. A release build rejects all four with the generic `command` error, and
 `verify_release_artifact.py` also fails a library that contains any of those names, `ffi-audit`, or
@@ -464,8 +508,11 @@ the simulated-failure messages.
   not run `ftw_open` (a Tokio runtime needs epoll and clocks, which Miri does not emulate), so it never
   exercises a live registry entry, sockets, TLS, or Dart loading the cdylib; the live registry is
   covered by `abi_safety` and the sanitizers.
-* **Loom checks the lifecycle gate only** (`src/lifecycle.rs`, included verbatim into the test), not
-  Tokio, the hub, the `CANCEL` map or the handle registry. It runs with a preemption bound of 3, in
+* **Loom checks the lifecycle gate and, since Milestone 1.5c, the wakeup gate** (`src/lifecycle.rs`,
+  `src/notifier.rs` and `src/dart_port.rs`, included verbatim into the test: a change racing with a
+  rearm is drained or announced and never lost, nothing is posted once `close` returned, attach and
+  detach racing with close leave the gate shut), not Tokio, the hub, the `CANCEL` map or the handle
+  registry. It runs with a preemption bound of 3, in
   the isolated `loom_check` crate so loom never enters the production dependency graph or lockfile.
   The registry's `Arc` / strong-count handshake is *not* model-checked; it is covered by the
   `abi_safety` race tests (calls and polls still running while `ftw_close` runs, an in-flight read
@@ -501,6 +548,12 @@ the simulated-failure messages.
 
 ## 6. Results and benchmarks
 
+**Scope of this section.** The table and the Milestone 1.5b notes below are the evidence of the runs
+that verified **ABI v1** (six exports, `167`/`171` unit tests, the JSON lane). Milestone 1.5c changes
+those numbers (ten exports, new unit, ABI, Miri, loom and Dart tests, two lanes) and has **not run on
+any CI yet**: its required evidence is listed in section 6.3, every line marked
+`PENDING CI EXECUTION`. Nothing in the table below is a claim about the Milestone 1.5c code.
+
 Recorded from GitHub Actions runs on commit `d179449b3d` (`native-twitch.yml` run `49433697877` and `twitch-validation.yml` run `49433706072`), commit `6761044049` (`native-twitch.yml` run `49447699703` including macOS arm64; `twitch-benchmarks.yml` run `49447700064`), and commit `60a021c09a` (`twitch-benchmarks.yml` runs `49456316516` and `49457710139`), all with deterministic seed `0x5EEDCAFE20260115`. These runs demonstrate behaviour under the covered harnesses on CI runners; they are not an absolute proof of memory safety (section 5.3).
 
 | Check | Result |
@@ -523,7 +576,7 @@ Recorded from GitHub Actions runs on commit `d179449b3d` (`native-twitch.yml` ru
 ### 6.1 Pending targets & external runner status
 
 * **`native (macos, macos-latest)` — RESOLVED:** after earlier hosted macOS arm64 capacity cancellations (`49425817674`, `152165053747`), [run `49447699703`](https://github.com/arrow-poppa/Fushi/actions/runs/49447699703) (`6761044049`, job `152213182916`) acquired `macos-latest` and passed all Rust unit (`171`), `abi_safety` (`15`), release-gate Mach-O `--execute` (`4,186,832` B), `dart analyze`, and Dart lifecycle/crash tests (`+61 ~2`, `20`-iter/`30`-crash stress RSS `+1.0 MiB`).
-* **Physical Android arm64 hardware (sole remaining pending target):** CI only validates cross-compiled ELF AArch64 headers, 6 `ftw_*` symbols, and absence of audit strings (`4,270,504` B). Runtime execution and end-to-end device benchmarks run later on real hardware (Milestone 4).
+* **Physical Android arm64 hardware (sole remaining pending target):** CI only validates cross-compiled ELF AArch64 headers, the exported `ftw_*` symbols (6 through Milestone 1.5b, `4,270,504` B; 10 from Milestone 1.5c, `PENDING CI EXECUTION`), and absence of audit strings. Runtime execution and end-to-end device benchmarks run later on real hardware (Milestone 4).
 
 ### 6.2 Milestone 1.5b commitments (verified)
 
@@ -532,6 +585,29 @@ All three architectural measurements triggered by M1.5a have been completed on C
 * **`ftw_open` main-isolate latency — VERIFIED:** Dart AOT cold (`15` processes) `p50 137 / p95 192 / p99 192 µs`; Dart AOT warm (`200` runs) `p50 34 / p95 52 / p99 63 µs` (`max 142 µs`); Rust warm idle `p50 78.8 / p95 99.8 / p99 110.3 µs`; Rust warm under 2-thread background load `p50 78.5 / p95 92.8 / p99 114.3 µs` (<0.2 ms; mobile frame-pacing check stays M4).
 * **Registry contention and `Arc` overhead — VERIFIED:** `WORKERS` `RwLock` lookup adds `+20 ns` (`50 ns` vs `30 ns` p50) single-threaded and `+0.40 µs` on idle `ftw_poll_events` (`3.37 µs` vs `2.97 µs`), remaining negligible relative to JSON serialization (`24–3,319 µs`).
 * **Isolated transport comparison (A / B / B2 / C) — VERIFIED:** All four transports passed `verify` (`A==B==B2==C`, `11/11`) and `stress` (`20/20`). Variant **B2** (`DartPort` coalesced wakeup + `FTB1` binary codec) won cleanly on idle wakeups (`0` vs `116–882`), sustained/burst tail latency (`49 µs` at w=0; eliminates A's `113–237 ms` burst spikes), CPU (`3.7–4.2%` vs `5.7–6.0%`), Rust allocs (`-87%`), and binary footprint (`+13.4 KB` vs A). Variant **C** (FRB v2.13.0) was rejected (`10.0%` CPU at w=0, `+450.4 KB` vs A, `14–15` OS threads, `100.8 KB` GC-deferred residuals). **Milestone 1.5c** promotes B2 next while keeping Variant A temporarily as fallback and preserving every M1.5a guarantee.
+
+### 6.3 Milestone 1.5c: required CI evidence (`PENDING CI EXECUTION`)
+
+None of this has been compiled or executed. Each line names what has to be green, and where, before
+the Milestone 1.5c claims in section 8 may be called verified.
+
+| Where | What it must show | Status |
+|---|---|---|
+| `native-twitch.yml` `guards` | No `flutter_rust_bridge`, Material or Cupertino import anywhere in `packages/fushi_twitch/lib`; the workspace and worktree-root guards stay clean. | PENDING CI EXECUTION |
+| `native-twitch.yml` `native` (Linux, Windows, macOS arm64) | `cargo fmt --check`; clippy `-D warnings` (every `unsafe` block documented, one operation each); the unit tests of `codec`, `notifier` and `dart_port`, the ABI v2 cases of `abi_safety` and (Linux) `miri_abi`; `verify_release_artifact.py --execute` with **exactly ten** exports (`verify_pe_exports.py` on Windows); `dart analyze lib test` with no warning; `dart test -r expanded`: `ftb1_codec_test.dart`, `client_test.dart` and `lifecycle_stress_test.dart` on both lanes. | PENDING CI EXECUTION |
+| `native-twitch.yml` `native` (Android) | Static check only: ten exports, no audit string, ELF AArch64 header. | PENDING CI EXECUTION |
+| `twitch-validation.yml` `clippy-audit`, `abi-audit` | `-D warnings` with `ffi-audit`; the audit counters of ABI v2 (`liveBinBuffers`, the wakeup counters) are exact after the doorbell and binary-poll tests. | PENDING CI EXECUTION |
+| `twitch-validation.yml` `loom` | The wakeup-gate models: no lost wakeup against a racing rearm, no post after `close`, attach and detach racing with close. | PENDING CI EXECUTION |
+| `twitch-validation.yml` `miri` | The new `miri_abi` cases (made-up token on the binary lane, `ftw_free_bin` round trip, `FTB1` round trips and malformed frames, the C callback gate). | PENDING CI EXECUTION |
+| `twitch-validation.yml` `sanitizers` | ASan, LSan and TSan with the new tests; the single `tsan.supp` rule stays the only suppression. | PENDING CI EXECUTION |
+| `twitch-validation.yml` `stress-10k` | The Dart reopen and crash stress on both lanes with an audit build: no live worker, C string or binary buffer left, no failed post, bounded threads and RSS. | PENDING CI EXECUTION |
+| `twitch-validation.yml` `fuzz` | Five targets; the new `fuzz_ftb1_codec` finds no panic, no undocumented error tag and no round-trip change. | PENDING CI EXECUTION |
+| `twitch-benchmarks.yml` `guard` | The production manifests stay free of benchmark dependencies; the exports gate counts ten. | PENDING CI EXECUTION |
+| `twitch-benchmarks.yml` `layer1-bridge` | The production client measured once per transport (`dartPortBinary`, `timerJsonFallback`), idle and at 100, 500 and 1,000 messages per second, sustained and bursty, each cell carrying `transport` and `active_event_transport`. The numbers go into `twitch-ffi-benchmarks.md` only after the run exists. | PENDING CI EXECUTION |
+| Physical Android arm64 | Runtime behaviour of the doorbell and the binary lane on a device. | PENDING (hardware, Milestone 4) |
+
+The timeouts of the workflows were not changed although the Dart reopen and crash stress now run once
+per lane; read the first run's duration before deciding whether they need raising.
 
 ## 7. Known limitations and follow-ups
 
@@ -562,3 +638,206 @@ All three architectural measurements triggered by M1.5a have been completed on C
   measure.
 * The handle-registry race (`Arc` count versus in-flight count) is checked by tests and sanitizers,
   not by a loom model.
+* **Milestone 1.5c residual risks** (all `PENDING CI EXECUTION`, details in section 8.9): the encoder
+  does not enforce the 16 MiB frame cap that the decoders do; the events of a rejected binary frame
+  are lost for good (the core hands each event out once) and are only *signalled* as a resync; a
+  required binary lane (`dartPortBinary`) halts instead of falling back; the fallback of `auto` is
+  one-way for the life of the client; and the timeouts of the validation workflows were not revisited
+  although the Dart stress now runs once per lane.
+
+## 8. Event transport (Milestone 1.5c: Variant B2 in production)
+
+Two lanes deliver the same events, in the same order, through the same Dart streams, filters and
+models. `TwitchClient(eventTransport: ...)` chooses between them; `activeEventTransport` reports what
+runs.
+
+| `TwitchEventTransport` | Behaviour |
+|---|---|
+| `auto` (default) | The binary lane when negotiation allows it (section 8.1), otherwise the JSON lane. After a binary failure it moves to the JSON lane for the life of that client (section 8.5). |
+| `dartPortBinary` | The binary lane is **required**: `initialize` fails with `abi` when the library cannot serve it, and a rejected frame halts the lane (section 8.6). It never falls back by itself. Meant for tests and benchmarks that must not measure the wrong lane. |
+| `timerJsonFallback` | The JSON lane only: a Dart timer at the core's `nextPollMs` hint calls `ftw_poll_events` (the former Variant A). It never looks at the binary entry points. |
+
+| Lane | Wakeup | Payload | Entry points |
+|---|---|---|---|
+| Binary (Variant B2) | a coalesced `Dart_PostCObject` doorbell, at most one message in flight | one `FTB1` frame per poll | `ftw_attach_port`, `ftw_rearm_events`, `ftw_poll_events_bin`, `ftw_free_bin` |
+| JSON (Variant A) | the Dart timer | one JSON document per poll | `ftw_poll_events`, `ftw_free` |
+
+Diagnostics (`usingFallbackTransport`, `negotiatedAbi`, `binaryPolls`, `wakeupsHandled`,
+`staleWakeupsIgnored`, `binaryDecodeFailures`) are plain counters on the client; the benchmark tool
+and the tests read them. Nothing in them is a payload.
+
+### 8.1 ABI v2 is additive, negotiated and optional
+
+`init` answers `{"id", "abi": 2, "capabilities": ["json_poll", "dart_port_v1", "ftb1_v1"],
+"ftb1Version": 1}`. The six ABI v1 symbols keep their exact contract (pinned by
+`the_v2_library_still_answers_a_caller_that_only_knows_abi_v1`), so a caller that only knows v1 is
+unaffected. The Dart bridge accepts `abi` 1 or 2, and anything else is `abi`. It uses the binary lane
+only when **all** of these hold: `abi == 2`, both capabilities are advertised, `ftb1Version == 1`
+and all four v2 symbols resolved.
+
+| Library | `auto` | `dartPortBinary` | `timerJsonFallback` |
+|---|---|---|---|
+| ABI 2, every capability and symbol | binary lane | binary lane | JSON lane |
+| ABI 2 with a missing capability, a different `ftb1Version`, or a missing symbol | JSON lane | `abi` | JSON lane |
+| ABI 1 (the six v1 symbols) | JSON lane | `abi` | JSON lane |
+| Any other `abi` value | `abi` | `abi` | `abi` |
+
+A missing *symbol* is found while the entry points are resolved, **before** `ftw_open`: no handle
+exists, so a refused `dartPortBinary` leaks nothing. A missing *capability* or a different version is
+found from the `init` answer, after the handle exists, and the bridge closes it through the same path
+as any failed start. A package of an earlier milestone rejects ABI 2 by its own `abi != 1` check: the
+Dart package and the library are built and shipped from the same tree.
+
+### 8.2 The doorbell: one wakeup per burst (`src/notifier.rs`)
+
+The core calls `notify()` after every change that makes a poll worthwhile (events entering the hub, a
+latched resync or terminal event, a credential change). `pending` is true while a wakeup is
+outstanding or Dart is draining:
+
+* A change finding `pending == false` flips it and posts exactly one `int64` (the payload is the
+  constant `1`; only the arrival matters). A change finding it already `true` is only counted
+  (`wakeupsCoalesced`). So at most one doorbell message is ever in flight.
+* While a poll leaves queued items (a full poll, a non-empty queue, a latched resync) Dart polls
+  again on a timer and does **not** re-enable the doorbell. When a poll leaves nothing behind Dart
+  calls `ftw_rearm_events`, which clears `pending` **before** a final `has_pending_events()`
+  re-check and announces what that finds. A change racing with the clear is either seen by the
+  re-check or finds the doorbell free and rings it itself: no wakeup is lost (loom model
+  `a_change_racing_with_the_rearm_is_either_drained_or_announced_never_lost`).
+* The re-check uses the same rule Dart uses to decide whether to rearm (the hub's queues and latches
+  including the terminal event, or an unpolled credential change), so a state the poll cannot clear
+  never makes the two sides spin.
+* An attach announces nothing by itself. The Dart side follows it with a rearm, whose re-check
+  announces whatever was already pending.
+* Posts come from whichever thread made the change. The wakeup uses `Dart_PostCObject` with a
+  native port (`ReceivePort.sendPort.nativePort`), never `NativeCallable.listener`: a listener belongs
+  to the isolate that created it, and the VM aborts the process when native code calls it after
+  that isolate is gone (Android, [BUG-5413](bugs/BUG-5413-android-engine-destroy-native-callback-abort.md)),
+  whereas a closed port only makes the post return `false`.
+
+Lock order: the notifier's `slot` mutex is a leaf (nothing is called under it except the post
+function, which does not re-enter this crate), and the producers drop the hub or auth guard before
+they call `notify()`, so no cycle exists.
+
+### 8.3 `FTB1` v1 and its two decoders
+
+`native/fushi_twitch/src/codec.rs` documents the grammar, encodes it and has the reference decoder;
+`packages/fushi_twitch/lib/src/ftb1.dart` mirrors that decoder rule for rule. A frame is little
+endian: the magic `FTB1`, the version, a `flags` byte (`0` nothing follows, `1` credentials cleared, `2` a
+credential record follows; every other value is rejected), a reserved `u16` that must be zero, the
+`active` flag and `nextPollMs`, the 13 session counters plus `resync_required`, the events (chat
+batch, resync, session, health) and the optional trailing credential record. An empty poll is
+exactly **122 bytes**; no valid frame is shorter.
+
+A frame is rejected, never repaired, for: an unknown magic, version, flag value, tag or reserved
+value; a boolean or presence byte above 1; a string that is not UTF-8; health or credential JSON that
+does not parse (the credential record must be an object); bytes left after the last field; and any
+limit: **16 MiB** per frame, 256 events per poll, 1,024 items per batch, 64 badges, 512 fragments and
+1 MiB per string. Every count is checked against its limit **and** against the bytes that remain,
+*before* anything is allocated, so a hostile length reserves nothing.
+
+The Dart decoder keeps the JSON lane's behaviour wherever that is observable:
+
+* Models are built field for field like the JSON constructors (`ftb1_codec_test.dart` compares both
+  for every event, item and fragment kind).
+* `sessionId` is not on the wire: both sides derive `chat-<generation>`.
+* An empty optional string is `null`, as `_so` makes it on the JSON lane.
+* `Utf8Decoder` drops a leading U+FEFF, but chat text may begin with one and the JSON lane keeps it:
+  the decoder puts it back. Invalid UTF-8 is an error (never U+FFFD), so Immersion Kit and Anki
+  offsets, which count UTF-16 units and UTF-8 bytes of the text, see the original string.
+* A health report that is not a JSON object is dropped, as the JSON lane drops it; one the health
+  model cannot take (a wrong shape, or `1e999`) is a `json` rejection.
+* `received_at_ms` outside `DateTime`'s range becomes `null`. (The JSON lane would throw there:
+  the binary lane keeps the message.)
+* Counters from the upper half of the unsigned range saturate at the largest `int`.
+
+The frame is copied out of native memory with typed pointer reads (`copyNativeBytes`, word-wise when
+8-aligned, bytewise otherwise) and released with `ftw_free_bin` in a `finally`; no Dart view of
+native memory ever exists, so nothing can alias freed memory (the repository's guard against
+`asTypedList` covers the package).
+
+### 8.4 How the binary lane drains (Dart)
+
+* `initialize` attaches the doorbell, then rearms once to announce anything already queued.
+* A ring runs one step: poll (up to 64 events), decode, dispatch through the same filters as the JSON
+  lane (`_dispatchTyped` against `_handlePoll`). If the poll was full, the queue is not empty or a
+  resync is latched, the next step is a timer (`0` ms when full, otherwise the `nextPollMs` hint
+  clamped to 1 to 250 ms) and the doorbell stays disarmed; otherwise `ftw_rearm_events` re-enables it.
+* A ring that arrives while a join holds polling back (`_pollPaused`) is remembered and answered
+  when the join ends. A ring that arrives while the client is closing, not ready, halted or on
+  another lane is counted as stale and ignored.
+* A poll that returns nothing usable while the lane is up (null) is retried after 250 ms, because
+  the doorbell stays disarmed until somebody drains it.
+* `_startPolling()` is a no-op on the binary lane: the library rings for every change, and a poll
+  that leaves work behind schedules its own follow-up.
+
+### 8.5 When a frame is rejected: honest fallback
+
+The core hands every event out once, so a frame that cannot be decoded has **lost** whatever it
+carried: chat messages, moderation events, and possibly a credential change (refresh tokens rotate).
+The client does not pretend otherwise:
+
+1. it counts the failure (`binaryDecodeFailures`) and detaches the doorbell natively, so nothing else
+   is posted;
+2. it raises a `ChatResyncEvent` for the active session with `epoch == 0` (the core's own epochs start
+   at 1), `replaySupported == false`, `droppedRetained == 0` and the reason `binary_decode_fallback`
+   (`auto`) or `binary_decode_error` (`dartPortBinary`), so the application follows the same recovery
+   policy as after an overflow (section 4.1);
+3. it asks the core for its current credentials (`auth_snapshot` always answers with them) and
+   persists the echo through the vault like any other credential change;
+4. it emits `TwitchEvent('chat_transport', error: <reason>)`;
+5. with `auto` it moves to the JSON lane and starts the timer; with `dartPortBinary` see 8.6.
+
+The fallback is one-way for the life of that client: it does not return to the binary lane by itself
+(`initialize` after a `dispose` or a crash settles the lane again).
+
+### 8.6 Strict mode halts instead of falling back
+
+`dartPortBinary` means "never run the other lane". After a rejected frame the lane stops: no ring is
+answered and no JSON polling starts until the next `initialize`. The loss is reported exactly as in
+8.5 (resync, credential re-read, `chat_transport` event with `binary_decode_error`), and the
+application decides. This follows the contract of the mode literally; it is why production code uses
+`auto`.
+
+### 8.7 Failed posts, detach and close
+
+* A post that fails (the receive port is gone) is counted (`wakeupsPostFailed`), clears `pending` so
+  a later change can try again, and is never queued or retried by itself.
+* `ftw_attach_port(worker, null, 0)` detaches and takes the slot mutex, so once it returns no post is
+  in flight for the old port; attaching again replaces the port.
+* `ftw_close` closes the notifier right after the worker starts closing: once `ftw_close` returned,
+  nothing is ever posted for that worker (`wakeupsSuppressedClosed` counts a change that raced a detach
+  or the close).
+* The Dart side detaches natively **before** it closes its `ReceivePort`: at the start of the
+  client's `_close()`, in the bridge's `_close()` while open, in `_crash()` and in `_onExit()`. In
+  normal operation a post therefore never meets a closed port, which the audit builds' Dart
+  `event transport` tests assert (`wakeupsPostFailed` delta `0`).
+* A crashed worker isolate keeps the existing path (the reaper closes the handle once the isolate
+  exited); the notifier closes with it.
+
+### 8.8 Secret hygiene
+
+A frame carries chat text and, when the credentials changed, the credential record with the access
+and refresh tokens in exactly one place: the trailing `auth` string. Rejections carry a static tag and
+nothing else (the Dart `Ftb1FormatException` adds only the byte position, a number): no field value
+and no fragment of the input can reach a log through an error. `Ftb1PollResult.toString()` prints
+counts, and the Rust `PollAuthDelta` redacts its record in `Debug`. No frame is logged by the library,
+the tests or the benchmark tool, which also never print tokens. `ftb1_codec_test.dart` places a marker
+secret in text, credentials, health JSON and invalid-UTF-8 positions and asserts it never appears in
+an error; `fuzz_ftb1_codec` asserts every error tag is one of the fifteen documented and that a
+credential record never reaches `Debug`.
+
+### 8.9 Residual risks and limits
+
+* **The 16 MiB cap is not enforced by the encoder.** It clips counts and strings to the limits above,
+  but not the total size. The shipped hub bounds and the Dart poll of at most 64 events keep real
+  frames orders of magnitude smaller, yet an exotic queue configuration could exceed it. Dart then
+  refuses the frame without copying it, which is the rejection path of 8.5.
+* **A rejected frame loses its events** (8.5): the resync only *signals* it; chat messages in the
+  frame are not recoverable.
+* **Strict mode halts** (8.6) and **the `auto` fallback is one-way** (8.5).
+* **`receivedAt` is `null`** for a timestamp outside `DateTime`'s range on the binary lane; the JSON
+  lane throws there.
+* **No execution evidence yet.** Everything in this section is `PENDING CI EXECUTION` (section 6.3),
+  and the physical Android arm64 behaviour of the doorbell is pending Milestone 4.
+* **The benchmark selection is from the isolated comparison** (M1.5b). The production client's own
+  numbers per transport come from the Layer 1 matrix of `twitch-benchmarks.yml`, also pending.

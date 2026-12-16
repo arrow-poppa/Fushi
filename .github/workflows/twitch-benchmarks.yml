@@ -142,7 +142,7 @@ jobs:
           cargo build --release --locked
           python3 verify_release_artifact.py --execute target/release/libfushi_twitch.so
           nm -D --defined-only target/release/libfushi_twitch.so | awk '$3 ~ /^ftw_/ {print $3}' | sort
-          test "$(nm -D --defined-only target/release/libfushi_twitch.so | awk '$3 ~ /^ftw_/' | wc -l)" = 6
+          test "$(nm -D --defined-only target/release/libfushi_twitch.so | awk '$3 ~ /^ftw_/' | wc -l)" = 10
 
   # ------------------------------------------------------------------------------------------
   # Layer 1, Rust side: criterion plus the exact-percentile microbenchmark with allocation counts.
@@ -272,14 +272,16 @@ jobs:
               print('no result file (see the log)')
           else:
               data = json.loads(cells.read_text())
-              print('| mode | load | rate | window ms | interval ms | e2e p50 us | e2e p95 us | e2e p99 us | cpu % | rss peak kB | received/s | dropped |')
-              print('|---|---|---|---|---|---|---|---|---|---|---|---|')
+              print('| mode | transport | active transport | load | rate | window ms | interval ms | e2e p50 us | e2e p95 us | e2e p99 us | cpu % | rss peak kB | received/s | dropped |')
+              print('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
               for c in data.get('cells', []):
+                  transport = c.get('transport', '')
+                  active = c.get('active_event_transport', '')
                   if 'error' in c:
-                      print(f"| {c.get('mode')} | {c.get('load')} | {c.get('rate')} | {c.get('batch_window_ms')} | {c.get('dart_interval_ms')} | error | | | | | | |")
+                      print(f"| {c.get('mode')} | {transport} | {active} | {c.get('load')} | {c.get('rate')} | {c.get('batch_window_ms')} | {c.get('dart_interval_ms')} | error | | | | | | |")
                       continue
                   e = c.get('e2e_us', {})
-                  print(f"| {c['mode']} | {c['load']} | {c['rate']} | {c['batch_window_ms']} | {c['dart_interval_ms']} | {e.get('p50')} | {e.get('p95')} | {e.get('p99')} | {c['cpu_pct']:.1f} | {c['rss_peak_kb']} | {c['received_per_s']:.1f} | {c['dropped_messages']} |")
+                  print(f"| {c['mode']} | {transport} | {active} | {c['load']} | {c['rate']} | {c['batch_window_ms']} | {c['dart_interval_ms']} | {e.get('p50')} | {e.get('p95')} | {e.get('p99')} | {c['cpu_pct']:.1f} | {c['rss_peak_kb']} | {c['received_per_s']:.1f} | {c['dropped_messages']} |")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

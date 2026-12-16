@@ -47,3 +47,10 @@ path = "fuzz_targets/fuzz_resolver_input.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_ftb1_codec"
+path = "fuzz_targets/fuzz_ftb1_codec.rs"
+test = false
+doc = false
+bench = false

@@ -6,17 +6,22 @@
 Works on a Linux/Android ELF `.so`, a macOS `.dylib` and a Windows `.dll`.
 
 Static checks (always):
-  * the library exports EXACTLY the six C ABI symbols
-    ftw_open, ftw_call, ftw_poll_events, ftw_cancel, ftw_free, ftw_close
+  * the library exports EXACTLY the ten ABI v2 symbols: the six of v1
+    (ftw_open, ftw_call, ftw_poll_events, ftw_cancel, ftw_free, ftw_close) plus
+    ftw_attach_port, ftw_rearm_events, ftw_poll_events_bin, ftw_free_bin
     (a missing one or any extra `ftw_*` fails);
   * none of the audit-only names or strings built by `--features ffi-audit` or
     `cfg(test)` is present anywhere in the file, exported or not.
 
 Dynamic checks (`--execute`, only for a library built for the host):
   * the library is loaded with ctypes and driven through the public ABI:
-    open, init (abi == 1), a pure-parser command, the audit-only commands
-    (every one must be rejected with the generic `command` error), poll,
-    cancel, the documented null-pointer asymmetry, free and close.
+    open, init (abi == 2 plus its capabilities), a pure-parser command, the
+    audit-only commands (every one must be rejected with the generic `command`
+    error), the JSON poll (ftw_poll_events + ftw_free) and the binary poll
+    (ftw_poll_events_bin + ftw_free_bin: an idle FTB1 frame has the documented
+    size and header), the doorbell (a fake Dart_PostCObject rings exactly once
+    for a credential change and never after a detach), cancel, the documented
+    null-pointer asymmetry of both poll lanes, free and close.
 
 Exit status 0 when everything holds, 1 otherwise. Android libraries are checked
 statically only: running them needs a device (see docs/twitch-ffi-safety.md).
@@ -148,6 +153,57 @@ def static_checks(path: str, data: bytes, nm: str) -> tuple[bool, str]:
     return ok, kind
 
 
+# An FTB1 frame without events and without credentials (see native/fushi_twitch/src/codec.rs,
+# `the_empty_frame_has_the_documented_minimum_size`).
+IDLE_FRAME_BYTES = 122
+
+
+def check_doorbell(lib, handle, call, check) -> None:
+    """Attaches a fake `Dart_PostCObject` and watches one credential change ring it.
+
+    An unusable vault record is cleared by `restore`, which marks the credentials dirty; that is
+    the one doorbell source a release library can be driven to without a network. Reading the
+    posted message through the raw pointer also pins the `Dart_CObject` layout from outside:
+    `type` (int32 = 3, kInt64) at offset 0 and the int64 at offset 8.
+    """
+    import ctypes
+
+    posts: list[tuple[int, int, int]] = []
+    post_type = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_int64, ctypes.c_void_p)
+
+    @post_type
+    def post(port, message):
+        kind = ctypes.c_int32.from_address(message).value
+        value = ctypes.c_int64.from_address(message + 8).value
+        posts.append((port, kind, value))
+        return True
+
+    post_address = ctypes.cast(post, ctypes.c_void_p)
+    try:
+        check(lib.ftw_attach_port(handle, post_address, 4242) == 1, "ftw_attach_port must answer 1")
+        lib.ftw_rearm_events(handle)
+        check(not posts, f"nothing is pending, yet the doorbell rang: {posts!r}")
+        call(handle, {"op": "configure", "clientId": "verifyclient123"})
+        call(handle, {"op": "restore", "record": {"v": 9}})
+        check(
+            posts == [(4242, 3, 1)],
+            f"a credential change must ring exactly once as an int64: {posts!r}",
+        )
+        # Not acknowledged yet (no rearm): the next change is folded into the outstanding doorbell.
+        call(handle, {"op": "restore", "record": {"v": 9}})
+        check(len(posts) == 1, f"an unacknowledged doorbell must coalesce: {posts!r}")
+        lib.ftw_rearm_events(handle)
+        check(len(posts) == 1, f"the call already took the change, nothing is left: {posts!r}")
+        call(handle, {"op": "restore", "record": {"v": 9}})
+        check(len(posts) == 2, f"a rearmed doorbell rings again: {posts!r}")
+        check(lib.ftw_attach_port(handle, None, 0) == 0, "a null post must detach")
+        call(handle, {"op": "restore", "record": {"v": 9}})
+        lib.ftw_rearm_events(handle)
+        check(len(posts) == 2, f"nothing may be posted after a detach: {posts!r}")
+    finally:
+        lib.ftw_attach_port(handle, None, 0)
+
+
 def run_execute(path: str) -> bool:
     import ctypes
 
@@ -172,6 +228,20 @@ def run_execute(path: str) -> bool:
     lib.ftw_free.argtypes = [ctypes.c_void_p]
     lib.ftw_close.restype = None
     lib.ftw_close.argtypes = [ctypes.c_void_p]
+    # ABI v2. Pointers that the library allocates are read as `c_void_p` (an int), never as
+    # `c_char_p`, which would copy the bytes and lose the pointer that has to be freed.
+    lib.ftw_attach_port.restype = ctypes.c_uint32
+    lib.ftw_attach_port.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
+    lib.ftw_rearm_events.restype = None
+    lib.ftw_rearm_events.argtypes = [ctypes.c_void_p]
+    lib.ftw_poll_events_bin.restype = ctypes.c_void_p
+    lib.ftw_poll_events_bin.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.ftw_free_bin.restype = None
+    lib.ftw_free_bin.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
 
     def take(pointer: int | None) -> dict:
         """Reads and frees one library-owned reply."""
@@ -186,6 +256,17 @@ def run_execute(path: str) -> bool:
     def call(handle: int | None, request: dict) -> dict:
         return take(lib.ftw_call(handle, json.dumps(request).encode("utf-8")))
 
+    def take_bin(handle: int | None) -> bytes:
+        """One binary poll: copies the frame, then returns it to the library."""
+        length = ctypes.c_uint64(0xDEADBEEF)  # poisoned: the library must overwrite it
+        pointer = lib.ftw_poll_events_bin(handle, 8, ctypes.byref(length))
+        if not pointer:
+            raise AssertionError(f"ftw_poll_events_bin returned null (len {length.value})")
+        try:
+            return ctypes.string_at(pointer, length.value)
+        finally:
+            lib.ftw_free_bin(pointer, length.value)
+
     handle = lib.ftw_open()
     check(bool(handle), "ftw_open returned null")
     if not handle:
@@ -193,7 +274,12 @@ def run_execute(path: str) -> bool:
     try:
         init = call(handle, {"op": "init"})
         data = init.get("data") or {}
-        check(data.get("abi") == 1, f"init: expected abi 1, got {init!r}")
+        check(data.get("abi") == 2, f"init: expected abi 2, got {init!r}")
+        check(
+            data.get("capabilities") == ["json_poll", "dart_port_v1", "ftb1_v1"],
+            f"init: unexpected capabilities {init!r}",
+        )
+        check(data.get("ftb1Version") == 1, f"init: unexpected FTB1 version {init!r}")
         worker_id = data.get("id")
         check(isinstance(worker_id, int) and worker_id > 0, f"init: bad worker id {init!r}")
 
@@ -214,7 +300,7 @@ def run_execute(path: str) -> bool:
             )
         # A rejected command leaves the worker usable.
         again = call(handle, {"op": "init"})
-        check((again.get("data") or {}).get("abi") == 1, "worker unusable after rejects")
+        check((again.get("data") or {}).get("abi") == 2, "worker unusable after rejects")
 
         poll = take(lib.ftw_poll_events(handle, 8))
         check(
@@ -222,14 +308,26 @@ def run_execute(path: str) -> bool:
             f"ftw_poll_events: unexpected envelope {poll!r}",
         )
 
+        # The binary lane (variant B2): an idle poll is the smallest FTB1 frame, 122 bytes
+        # (header 8, active 1, next poll 4, metrics 13 * 8 + 1, event count 4), with version 1,
+        # no flags and a zero reserved field.
+        frame = take_bin(handle)
+        check(frame[:4] == b"FTB1", f"ftw_poll_events_bin: bad magic {frame[:4]!r}")
+        check(len(frame) == IDLE_FRAME_BYTES, f"idle FTB1 frame: {len(frame)} bytes")
+        check(frame[4:8] == b"\x01\x00\x00\x00", f"FTB1 header: {frame[:8]!r}")
+        check(frame[8] == 0, "an idle worker must not be active")
+
         if isinstance(worker_id, int):
             lib.ftw_cancel(worker_id, 1)
             lib.ftw_cancel(2**64 - 1, 1)  # unknown worker id: ignored
         after_cancel = call(handle, {"op": "init"})
         check(
-            (after_cancel.get("data") or {}).get("abi") == 1,
+            (after_cancel.get("data") or {}).get("abi") == 2,
             "worker unusable after ftw_cancel",
         )
+
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            check_doorbell(lib, handle, call, check)
 
         # Documented null-pointer asymmetry (recoverable, never UB).
         null_call = take(lib.ftw_call(None, b'{"op":"init"}'))
@@ -238,13 +336,47 @@ def run_execute(path: str) -> bool:
         check("error" in null_input, f"ftw_call(_, null) must return an error envelope: {null_input!r}")
         check(not lib.ftw_poll_events(None, 8), "ftw_poll_events(null, _) must return null")
         lib.ftw_free(None)  # no-op
+
+        # The same for the binary lane: null with a zero length, never a write through a null
+        # `out_len`, and the made-up handle is only looked up, never dereferenced.
+        bogus = ctypes.c_void_p(0xDEADBEEF)
+        for label, worker in (("null", None), ("made-up", bogus)):
+            length = ctypes.c_uint64(0xDEADBEEF)
+            result = lib.ftw_poll_events_bin(worker, 8, ctypes.byref(length))
+            check(not result, f"ftw_poll_events_bin({label}, _, _) must return null")
+            check(length.value == 0, f"ftw_poll_events_bin({label}): len {length.value}")
+        check(
+            not lib.ftw_poll_events_bin(handle, 8, None),
+            "ftw_poll_events_bin(_, _, null) must return null",
+        )
+        check(lib.ftw_attach_port(None, None, 0) == 0, "ftw_attach_port(null, ...) must be 0")
+        check(lib.ftw_attach_port(bogus, None, 0) == 0, "ftw_attach_port(made-up, ...) must be 0")
+        check(lib.ftw_attach_port(handle, None, 0) == 0, "a null post detaches and answers 0")
+        lib.ftw_rearm_events(None)  # no-op
+        lib.ftw_rearm_events(bogus)  # no-op
+        lib.ftw_free_bin(None, 0)  # no-op
+        lib.ftw_free_bin(None, 128)  # no-op
+        # Still alive after all of that, and the JSON lane is untouched.
+        final = call(handle, {"op": "init"})
+        check((final.get("data") or {}).get("abi") == 2, "worker unusable after the null paths")
     except AssertionError as error:
         fail(str(error))
         ok = False
     finally:
         lib.ftw_close(handle)
+    # Closing is final for the lanes too.
+    length = ctypes.c_uint64(0xDEADBEEF)
+    check(
+        not lib.ftw_poll_events_bin(handle, 8, ctypes.byref(length)) and length.value == 0,
+        "ftw_poll_events_bin after ftw_close must return null with a zero length",
+    )
+    check(lib.ftw_attach_port(handle, None, 0) == 0, "ftw_attach_port after ftw_close must be 0")
+    lib.ftw_rearm_events(handle)  # no-op
     if ok:
-        print("execute checks passed: open, init, hls_parse, audit rejects, poll, cancel, null paths, close")
+        print(
+            "execute checks passed: open, init, hls_parse, audit rejects, json poll, binary poll, "
+            "doorbell, cancel, null paths, close"
+        )
     return ok
 
 

@@ -11,6 +11,17 @@
 //! * `ftw_free(ptr)`: frees any string returned above; null is a no-op.
 //! * `ftw_close(worker)`
 //!
+//! ABI v2 (additive: the six functions above are unchanged, a v1 caller keeps working) adds the
+//! `DartPort` event transport, a coalesced wakeup plus a compact binary poll (`FTB1`):
+//!
+//! * `ftw_attach_port(worker, post, port) -> u32`: registers `Dart_PostCObject` and a Dart native
+//!   port that receives one doorbell per burst of changes (`1`), or detaches it (`0`).
+//! * `ftw_rearm_events(worker)`: Dart's "I drained everything": re-enables the doorbell and
+//!   announces anything that arrived meanwhile.
+//! * `ftw_poll_events_bin(worker, max_events, out_len) -> *mut u8`: the poll of
+//!   `ftw_poll_events` as one `FTB1` frame (see `codec.rs`), length in `*out_len`.
+//! * `ftw_free_bin(ptr, len)`: frees a frame returned above; null is a no-op.
+//!
 //! Envelope: `{"data": ...}` or `{"error": code, "message"?, "status"?, "retryAfterMs"?}`. Whenever
 //! credentials were created, rotated or cleared during the call the envelope also carries
 //! `"auth": <record>` or `"auth": null`; the Dart side persists it in its vault. Tokens and the
@@ -27,6 +38,10 @@
 //! * `ftw_call` on a worker that is closing, already closed or never existed answers
 //!   `{"error": "closed"}`; `ftw_poll_events` answers `null`; `ftw_close` is a no-op. Requests
 //!   above 8 MiB answer `size`, bytes that are not JSON answer `invalid_request`.
+//! * `ftw_poll_events_bin` answers `null` with `*out_len == 0` wherever `ftw_poll_events`
+//!   answers `null`, and for a null `out_len` (which it never writes through);
+//!   `ftw_attach_port` answers `0`; `ftw_rearm_events` and `ftw_free_bin(null, _)` are no-ops.
+//!   After `ftw_close` returned, the registered port is never posted to again.
 //!
 //! # Handle registry
 //!
@@ -40,7 +55,9 @@
 //!
 //! Two preconditions remain, and violating them is undefined behaviour that cannot be detected:
 //! an `input` that is not NUL-terminated or not readable for the duration of the call, and a
-//! string passed to `ftw_free` twice or not allocated by this library. `ftw_close` waits up to
+//! string passed to `ftw_free` (or a buffer passed to `ftw_free_bin`, with the length it was
+//! returned with) twice or not allocated by this library, an `out_len` that is not valid for an
+//! aligned 8-byte write, and a `post` that is not `Dart_PostCObject`. `ftw_close` waits up to
 //! `CLOSE_GRACE` for admitted calls to leave; if one is still running afterwards it returns
 //! anyway (an unclean drop in `ffi-audit` builds) and the worker finishes tearing down as soon as
 //! that call returns. See `docs/twitch-ffi-safety.md` for the full table and the `unsafe` audit
@@ -56,7 +73,9 @@ const _: Option<&str> = option_env!("FUSHI_WORKTREE_ROOT");
 
 pub mod auth;
 pub mod chat;
+pub mod codec;
 pub mod config;
+pub mod dart_port;
 pub mod error;
 pub mod eventsub;
 pub mod filter;
@@ -64,11 +83,13 @@ pub mod helix;
 pub mod hls;
 pub mod lifecycle;
 pub mod net;
+pub mod notifier;
 pub mod resolver;
 pub mod util;
 
 use auth::AuthManager;
 use chat::{EventHub, run_virtual};
+use codec::PollAuthDelta;
 use config::{Ctx, Shared};
 use error::{TwError, TwResult, code};
 use eventsub::ChatController;
@@ -77,6 +98,7 @@ use helix::Helix;
 use hls::parse_playlist;
 use lifecycle::{InFlightGuard, Lifecycle};
 use net::{Fetcher, ReqwestFetcher, parse_url};
+use notifier::EventNotifier;
 use resolver::{ACCEPT_HEADER, ResolveRequest, ResolverHub, fetch_text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -88,10 +110,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use util::{get_bool, get_str, get_str_list, get_u64, mono_ms};
 
-/// The atomics the lifecycle gate is built on. `tests/loom_lifecycle.rs` compiles
-/// `lifecycle.rs` against loom's atomics through the same module name.
+/// The primitives the lifecycle gate (`lifecycle.rs`) and the wakeup gate (`notifier.rs`) are
+/// built on. The standalone loom crate (`loom_check`) compiles both files against loom's
+/// versions of them through the same module name.
 mod sync {
-    pub use std::sync::atomic::{AtomicUsize, Ordering};
+    pub use std::sync::Mutex;
+    pub use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 }
 
 /// How the shutdown of one worker runtime ended. Returning from a Tokio shutdown call is not proof
@@ -136,6 +160,12 @@ pub(crate) mod audit {
     static TOTAL_CLOSES: AtomicU64 = AtomicU64::new(0);
     static TOTAL_ALLOCS: AtomicU64 = AtomicU64::new(0);
     static TOTAL_FREES: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_BIN_ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_BIN_FREES: AtomicU64 = AtomicU64::new(0);
+    static WAKEUPS_POSTED: AtomicU64 = AtomicU64::new(0);
+    static WAKEUPS_COALESCED: AtomicU64 = AtomicU64::new(0);
+    static WAKEUPS_POST_FAILED: AtomicU64 = AtomicU64::new(0);
+    static WAKEUPS_SUPPRESSED_CLOSED: AtomicU64 = AtomicU64::new(0);
     static MAX_IN_FLIGHT_CALLS: AtomicU64 = AtomicU64::new(0);
     static MAX_IN_FLIGHT_POLLS: AtomicU64 = AtomicU64::new(0);
     static UNCLEAN_DROPS: AtomicU64 = AtomicU64::new(0);
@@ -252,6 +282,36 @@ pub(crate) mod audit {
         TOTAL_FREES.fetch_add(1, SeqCst);
     }
 
+    /// An `FTB1` buffer was handed to the caller (`ftw_poll_events_bin`).
+    pub fn bin_allocated() {
+        TOTAL_BIN_ALLOCS.fetch_add(1, SeqCst);
+    }
+
+    /// An `FTB1` buffer came back (`ftw_free_bin`).
+    pub fn bin_freed() {
+        TOTAL_BIN_FREES.fetch_add(1, SeqCst);
+    }
+
+    /// One doorbell reached the Dart port.
+    pub fn wakeup_posted() {
+        WAKEUPS_POSTED.fetch_add(1, SeqCst);
+    }
+
+    /// A change was folded into a doorbell that is already outstanding.
+    pub fn wakeup_coalesced() {
+        WAKEUPS_COALESCED.fetch_add(1, SeqCst);
+    }
+
+    /// `Dart_PostCObject` refused the doorbell (the receive port is gone).
+    pub fn wakeup_post_failed() {
+        WAKEUPS_POST_FAILED.fetch_add(1, SeqCst);
+    }
+
+    /// A doorbell was swallowed because the port was detached or the worker is closed.
+    pub fn wakeup_suppressed_closed() {
+        WAKEUPS_SUPPRESSED_CLOSED.fetch_add(1, SeqCst);
+    }
+
     pub fn in_flight(calls: usize, polls: usize) {
         MAX_IN_FLIGHT_CALLS.fetch_max(calls as u64, SeqCst);
         MAX_IN_FLIGHT_POLLS.fetch_max(polls as u64, SeqCst);
@@ -286,15 +346,24 @@ pub(crate) mod audit {
         let closes = TOTAL_CLOSES.load(SeqCst);
         let allocs = TOTAL_ALLOCS.load(SeqCst);
         let frees = TOTAL_FREES.load(SeqCst);
+        let bin_allocs = TOTAL_BIN_ALLOCS.load(SeqCst);
+        let bin_frees = TOTAL_BIN_FREES.load(SeqCst);
         let live = opens.saturating_sub(closes);
         let registered = crate::registered_workers() as u64;
         json!({
             "liveWorkers": live,
             "liveCstrings": allocs.saturating_sub(frees),
+            "liveBinBuffers": bin_allocs.saturating_sub(bin_frees),
             "totalOpens": opens,
             "totalCloses": closes,
             "totalAllocs": allocs,
             "totalFrees": frees,
+            "totalBinAllocs": bin_allocs,
+            "totalBinFrees": bin_frees,
+            "wakeupsPosted": WAKEUPS_POSTED.load(SeqCst),
+            "wakeupsCoalesced": WAKEUPS_COALESCED.load(SeqCst),
+            "wakeupsPostFailed": WAKEUPS_POST_FAILED.load(SeqCst),
+            "wakeupsSuppressedClosed": WAKEUPS_SUPPRESSED_CLOSED.load(SeqCst),
             "maxInFlightCalls": MAX_IN_FLIGHT_CALLS.load(SeqCst),
             "maxInFlightPolls": MAX_IN_FLIGHT_POLLS.load(SeqCst),
             "uncleanDrops": UNCLEAN_DROPS.load(SeqCst),
@@ -326,6 +395,18 @@ pub(crate) mod audit {
     #[inline(always)]
     pub fn freed() {}
     #[inline(always)]
+    pub fn bin_allocated() {}
+    #[inline(always)]
+    pub fn bin_freed() {}
+    #[inline(always)]
+    pub fn wakeup_posted() {}
+    #[inline(always)]
+    pub fn wakeup_coalesced() {}
+    #[inline(always)]
+    pub fn wakeup_post_failed() {}
+    #[inline(always)]
+    pub fn wakeup_suppressed_closed() {}
+    #[inline(always)]
     pub fn in_flight(_calls: usize, _polls: usize) {}
     #[inline(always)]
     pub fn unclean_drop() {}
@@ -355,7 +436,12 @@ pub(crate) mod audit {
     }
 }
 
-pub const ABI_VERSION: u64 = 1;
+/// The version of the C ABI. `2` is `1` plus `ftw_attach_port`, `ftw_rearm_events`,
+/// `ftw_poll_events_bin` and `ftw_free_bin`: nothing of version 1 changed.
+pub const ABI_VERSION: u64 = 2;
+/// What `op: "init"` reports next to the ABI version, so a caller can tell the transports apart
+/// without probing for symbols.
+const CAPABILITIES: [&str; 3] = ["json_poll", "dart_port_v1", "ftb1_v1"];
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
@@ -403,6 +489,9 @@ pub struct Core {
     hub: Arc<EventHub>,
     resolvers: Arc<ResolverHub>,
     chat: ChatController,
+    /// The wakeup gate of the `DartPort` event transport. The hub and the auth manager ring it
+    /// whenever a poll would have something to deliver; `ftw_attach_port` gives it a port.
+    notifier: Arc<EventNotifier>,
 }
 
 impl Core {
@@ -418,6 +507,9 @@ impl Core {
             cfg.chat_retained_capacity,
             cfg.batch_window_ms,
         ));
+        let notifier = Arc::new(EventNotifier::new());
+        hub.attach_notifier(notifier.clone());
+        auth.attach_notifier(notifier.clone());
         let resolvers = Arc::new(ResolverHub::new(
             fetcher.clone(),
             filter.clone(),
@@ -433,6 +525,7 @@ impl Core {
             hub,
             resolvers,
             chat,
+            notifier,
         })
     }
 
@@ -736,6 +829,9 @@ impl Worker {
     /// so it can run while other threads are still inside.
     fn start_closing(&self) {
         self.lifecycle.begin_close();
+        // From here on no wakeup is posted, and none can be attached: once `ftw_close` returns
+        // the Dart port may be closed without anything racing to post to it.
+        self.core.notifier.close();
         // Dropping the sender wakes `cancel.changed()` in every in-flight cancellable read.
         if let Ok(mut map) = CANCEL.lock() {
             map.remove(&self.id);
@@ -771,7 +867,15 @@ impl Worker {
         };
         let op = op.to_string();
         if op == "init" {
-            return (op, Ok(json!({"id": self.id, "abi": ABI_VERSION})));
+            return (
+                op,
+                Ok(json!({
+                    "id": self.id,
+                    "abi": ABI_VERSION,
+                    "capabilities": CAPABILITIES,
+                    "ftb1Version": codec::VERSION,
+                })),
+            );
         }
         let Some(runtime) = self.runtime.as_ref() else {
             return (op, Err(TwError::new(code::INTERNAL)));
@@ -825,6 +929,26 @@ impl Worker {
             output["auth"] = auth;
         }
         output
+    }
+
+    /// The same poll as [`Self::poll`], as one `FTB1` frame: same hub, same drain, same
+    /// credential echo (`"auth": null` is `Cleared`, a record is `Updated`).
+    fn poll_bin(&self, max_events: u32) -> Vec<u8> {
+        let output = self.core.hub.poll_typed(mono_ms(), max_events as usize);
+        let auth = match self.core.auth.take_dirty() {
+            None => PollAuthDelta::Unchanged,
+            Some(Value::Null) => PollAuthDelta::Cleared,
+            Some(record) => PollAuthDelta::Updated(record),
+        };
+        let mut frame = Vec::with_capacity(4096);
+        codec::encode_poll(&output, &auth, &mut frame);
+        frame
+    }
+
+    /// True while a poll has something to deliver or to report: the hub's queues and latches, or
+    /// a credential change that no poll took yet.
+    fn has_pending_events(&self) -> bool {
+        self.core.hub.has_pending() || self.core.auth.has_dirty()
     }
 }
 
@@ -1118,6 +1242,146 @@ pub unsafe extern "C" fn ftw_close(worker: *mut Worker) {
     }));
 }
 
+// ------------------------------------------------------------ ABI v2: the `DartPort` transport
+
+/// Registers the Dart native port that receives the wakeup doorbell, or detaches it. Returns `1`
+/// when the port is attached and `0` otherwise: for a null, closing, closed or never opened
+/// worker, and when the call was a detach.
+///
+/// `post` is `Dart_PostCObject` (`NativeApi.postCObject` on the Dart side) and `port` is
+/// `ReceivePort.sendPort.nativePort`. A null `post` or a zero `port` detaches whatever was
+/// attached before, so the same call is how a caller stops the doorbell. Attaching again replaces
+/// the port. Nothing is announced by the attach itself: the caller follows it with
+/// [`ftw_rearm_events`], whose re-check announces whatever is already pending.
+///
+/// From here on the library posts at most one `int64` per burst of changes, from whichever thread
+/// made the change, until the caller polls and rearms; a post that fails because the port was
+/// closed is dropped, never queued and never retried. Once [`ftw_close`] returned, nothing is
+/// ever posted again, so the port may be closed.
+///
+/// # Safety
+/// `worker` may be any value: it is only looked up in the handle registry, never dereferenced.
+/// `post`, when not null, must be the VM's `Dart_PostCObject` (or a function with its exact
+/// contract) and stay callable for as long as the port is attached.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftw_attach_port(
+    worker: *const Worker,
+    post: Option<dart_port::PostCObjectFn>,
+    port: i64,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(worker) = lookup_worker(worker) else {
+            return 0;
+        };
+        let Some(_admitted) = worker.enter_poll() else {
+            return 0;
+        };
+        if post.is_none() || port == 0 {
+            worker.core.notifier.detach_port();
+            return 0;
+        }
+        u32::from(worker.core.notifier.attach_port(post, port))
+    }))
+    .unwrap_or(0)
+}
+
+/// Dart's "everything delivered so far was drained": re-enables the doorbell, then announces
+/// whatever arrived while Dart was draining. Call it only after a poll that left nothing queued
+/// (while items remain, poll again on a timer instead, so no doorbell is wasted). A null,
+/// closing, closed or never opened worker is a no-op, and so is a worker without a port.
+///
+/// The doorbell is cleared **before** the re-check, so a change racing with this call is either
+/// seen by the re-check or finds the doorbell free and rings it itself: no wakeup is lost.
+///
+/// # Safety
+/// `worker` may be any value: it is only looked up in the handle registry, never dereferenced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftw_rearm_events(worker: *const Worker) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(worker) = lookup_worker(worker) else {
+            return;
+        };
+        let Some(_admitted) = worker.enter_poll() else {
+            return;
+        };
+        worker.core.notifier.rearm(|| worker.has_pending_events());
+    }));
+}
+
+/// [`ftw_poll_events`] as one `FTB1` frame (see `codec.rs`): a heap-allocated byte buffer whose
+/// length is written to `*out_len`. Returns **null** with `*out_len == 0` for a null, closing,
+/// closed or never opened worker and after a contained panic; for a null `out_len` it returns
+/// null without writing anything. Release the buffer with [`ftw_free_bin`], passing back the
+/// pointer **and** the length.
+///
+/// The buffer is exactly `*out_len` bytes (a non-empty `Box<[u8]>`: every frame is at least
+/// `codec::MIN_FRAME_BYTES` long), allocated and freed by this library, and aligned for `u8`
+/// only. The caller copies it and frees it; it must not keep the pointer.
+///
+/// # Safety
+/// `worker` may be any value: it is only looked up in the handle registry, never dereferenced.
+/// `out_len` must be null or valid for an aligned, writable `u64`. Safe to call from a different
+/// thread than `ftw_call`, also while another thread closes the worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftw_poll_events_bin(
+    worker: *const Worker,
+    max_events: u32,
+    out_len: *mut u64,
+) -> *mut u8 {
+    if out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `out_len` is non-null and, by contract, valid for an aligned write of one `u64`.
+    // Every path that does not hand out a buffer leaves this zero.
+    unsafe { out_len.write(0) };
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(worker) = lookup_worker(worker) else {
+            return std::ptr::null_mut();
+        };
+        let Some(_admitted) = worker.enter_poll() else {
+            return std::ptr::null_mut();
+        };
+        let frame = worker.poll_bin(max_events).into_boxed_slice();
+        let len = frame.len() as u64;
+        let buffer = Box::into_raw(frame).cast::<u8>();
+        // SAFETY: as above, `out_len` is valid for an aligned write of one `u64`.
+        unsafe { out_len.write(len) };
+        audit::bin_allocated();
+        buffer
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Releases a buffer returned by [`ftw_poll_events_bin`]. Null is a no-op, and so is a `len` that
+/// no returned buffer can have (zero, or larger than the address space): that is misuse, and it
+/// is refused instead of rebuilding an allocation that never existed.
+///
+/// # Safety
+/// `ptr` must be null or a pointer returned by [`ftw_poll_events_bin`] that has not been freed
+/// yet, and `len` must be the length reported for it. Freeing a foreign pointer, the same
+/// pointer twice or with another length is undefined behaviour.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftw_free_bin(ptr: *mut u8, len: u64) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(len) = usize::try_from(len) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let frame = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        // SAFETY: `ptr` is non-null and, by contract, came from `Box::into_raw` of a
+        // `Box<[u8]>` of exactly `len` bytes in `ftw_poll_events_bin`, and is freed exactly once,
+        // so ownership can be taken back here.
+        let owned = unsafe { Box::from_raw(frame) };
+        drop(owned);
+        audit::bin_freed();
+    }));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,7 +1466,12 @@ mod tests {
     fn init_reports_the_worker_id_and_abi_version() {
         let worker = Handle::open();
         let reply = worker.call(json!({"op": "init"}));
-        assert_eq!(reply["data"]["abi"], 1);
+        assert_eq!(reply["data"]["abi"], 2);
+        assert_eq!(
+            reply["data"]["capabilities"],
+            json!(["json_poll", "dart_port_v1", "ftb1_v1"])
+        );
+        assert_eq!(reply["data"]["ftb1Version"], 1);
         assert!(reply["data"]["id"].as_u64().unwrap() >= 1);
         assert!(reply.get("auth").is_none());
         let second = Handle::open();
@@ -1260,7 +1529,7 @@ mod tests {
         assert!(first.poll_is_null());
         // SAFETY: as above; the second close of the same token must do nothing.
         unsafe { ftw_close(stale) };
-        assert_eq!(second.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(second.call(json!({"op": "init"}))["data"]["abi"], 2);
     }
 
     #[test]
@@ -1457,7 +1726,7 @@ mod tests {
     #[test]
     fn a_closing_worker_refuses_calls_and_polls_but_stays_memory_safe_until_freed() {
         let worker = Handle::open();
-        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 2);
         assert_eq!(worker.worker().lifecycle.state(), lifecycle::OPEN);
         assert!(worker.worker().quiesce(Duration::from_millis(200)));
         assert_eq!(worker.worker().lifecycle.state(), lifecycle::CLOSING);
@@ -1767,7 +2036,7 @@ mod tests {
             "the panic payload and the request never leak: {text}"
         );
         // The same worker keeps serving commands, polls and further panics.
-        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 2);
         assert_eq!(
             worker.call(json!({"op": "filter_stats"}))["data"]["enabled"],
             false
@@ -1905,6 +2174,211 @@ mod tests {
         ftw_cancel(id, 10_000);
     }
 
+    // ------------------------------------------------- ABI v2: the DartPort + FTB1 lane
+
+    use crate::dart_port::testing::{fake_post, posts_to};
+
+    /// One `ftw_poll_events_bin`, copied out and freed. `None` for the null answer, which must
+    /// come with a zero length.
+    fn take_frame(worker: *const Worker, max_events: u32) -> Option<Vec<u8>> {
+        let mut len = u64::MAX;
+        // SAFETY: `len` is a valid, aligned, writable `u64` for the duration of the call, and
+        // `worker` is a registry token (or a made-up value), never dereferenced.
+        let ptr = unsafe { ftw_poll_events_bin(worker, max_events, &mut len) };
+        if ptr.is_null() {
+            assert_eq!(len, 0, "a null answer must report a zero length");
+            return None;
+        }
+        assert!(len as usize >= codec::MIN_FRAME_BYTES);
+        // SAFETY: the library returned `ptr` as a live buffer of exactly `len` bytes that nobody
+        // has freed.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec();
+        // SAFETY: `ptr` and `len` are exactly what the library returned; freed once.
+        unsafe { ftw_free_bin(ptr, len) };
+        Some(bytes)
+    }
+
+    /// `ftw_attach_port` with the fake `Dart_PostCObject` (or none).
+    fn attach(worker: *const Worker, post: Option<dart_port::PostCObjectFn>, port: i64) -> u32 {
+        // SAFETY: `worker` is a registry token (or a made-up value) that is only looked up, and
+        // `post`, when present, is `fake_post`, which has the contract of `Dart_PostCObject`.
+        unsafe { ftw_attach_port(worker, post, port) }
+    }
+
+    fn rearm(worker: *const Worker) {
+        // SAFETY: `worker` is a registry token (or a made-up value) that is only looked up.
+        unsafe { ftw_rearm_events(worker) };
+    }
+
+    /// Drains the binary lane until `want` chat items arrived, returning how many frames it took.
+    fn drain_items(worker: *const Worker, want: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut items, mut frames) = (0, 0);
+        while items < want {
+            assert!(Instant::now() < deadline, "only {items} of {want} items");
+            let frame = take_frame(worker, 64).expect("an open worker answers");
+            frames += 1;
+            let (output, _) = codec::decode_poll(&frame).expect("the core emits valid frames");
+            for event in output.events {
+                if let chat::HubEvent::ChatBatch { items: batch, .. } = event {
+                    items += batch.len();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frames
+    }
+
+    #[test]
+    fn the_binary_poll_is_a_valid_frame_and_refuses_what_it_cannot_answer() {
+        let worker = Handle::open();
+        let frame = take_frame(worker.0, 8).expect("an open worker answers");
+        assert_eq!(
+            frame.len(),
+            codec::MIN_FRAME_BYTES,
+            "an idle poll is the smallest frame"
+        );
+        assert_eq!(&frame[..4], b"FTB1");
+        let (output, auth) = codec::decode_poll(&frame).unwrap();
+        assert!(output.events.is_empty());
+        assert!(!output.active);
+        assert_eq!(auth, PollAuthDelta::Unchanged);
+
+        // A null `out_len` is answered with null and written through never.
+        // SAFETY: a null `out_len` is the documented, handled case.
+        let refused = unsafe { ftw_poll_events_bin(worker.0, 8, std::ptr::null_mut()) };
+        assert!(refused.is_null());
+        // A made-up handle: null, with the length reset to zero.
+        assert!(take_frame(std::ptr::without_provenance(0xdead_beef), 8).is_none());
+        assert!(take_frame(std::ptr::null(), 8).is_none());
+
+        // Freeing null, or a pointer with a length no buffer can have, does nothing.
+        // SAFETY: null is a documented no-op.
+        unsafe { ftw_free_bin(std::ptr::null_mut(), 0) };
+        // SAFETY: null is a documented no-op whatever the length.
+        unsafe { ftw_free_bin(std::ptr::null_mut(), 128) };
+        let dangling = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        // SAFETY: a zero length is refused before the pointer is looked at.
+        unsafe { ftw_free_bin(dangling, 0) };
+    }
+
+    #[test]
+    fn the_binary_lane_drains_the_same_hub_as_the_json_lane() {
+        let worker = Handle::open();
+        let flood = worker.call(json!({"op": "__audit_flood", "messages": 40, "retained": 3}));
+        assert!(flood["data"]["generation"].as_u64().unwrap() >= 1);
+        // The hub is shared: what the binary lane takes is gone for the JSON lane.
+        let frames = drain_items(worker.0, 43);
+        assert!(frames >= 1);
+        let json_poll = worker.poll(64);
+        let leftover: usize = json_poll["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "chatBatch")
+            .map(|event| event["items"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(leftover, 0);
+        assert_eq!(json_poll["metrics"]["queueDepth"], 0);
+        assert_eq!(json_poll["metrics"]["delivered"], 43);
+    }
+
+    #[test]
+    fn a_credential_change_reaches_the_binary_lane_and_wakes_it() {
+        let port = 9_401;
+        let worker = Handle::open();
+        assert_eq!(attach(worker.0, Some(fake_post), port), 1);
+        worker.call(json!({"op": "configure", "clientId": "testclient123"}));
+        let live = worker.worker();
+        assert!(!live.has_pending_events());
+        let ctx = live.core.shared.ctx();
+        // An unusable vault record is cleared, which marks the credentials dirty outside any call
+        // envelope, exactly like a background token refresh does.
+        live.runtime
+            .as_ref()
+            .expect("an open worker has a runtime")
+            .block_on(live.core.auth.restore(&ctx, &json!({"v": 9})))
+            .unwrap();
+        assert_eq!(posts_to(port), 1, "a credential change rings the doorbell");
+        assert!(live.has_pending_events());
+        let (output, auth) = codec::decode_poll(&live.poll_bin(8)).unwrap();
+        assert!(output.events.is_empty());
+        assert_eq!(auth, PollAuthDelta::Cleared);
+        assert!(!live.has_pending_events(), "the poll consumed the change");
+        drop(live);
+    }
+
+    #[test]
+    fn the_doorbell_rings_once_per_burst_and_stops_for_good_after_close() {
+        let port = 9_402;
+        let worker = Handle::open();
+        assert_eq!(attach(worker.0, Some(fake_post), port), 1);
+        rearm(worker.0);
+        assert_eq!(posts_to(port), 0, "nothing is pending, nothing rings");
+
+        worker.call(json!({"op": "__audit_flood", "messages": 20, "retained": 2}));
+        assert_eq!(posts_to(port), 1, "twenty-two changes, one doorbell");
+        // Dart drains everything that is there and rearms: silence while nothing is left...
+        drain_items(worker.0, 22);
+        rearm(worker.0);
+        assert_eq!(posts_to(port), 1);
+        // ...and the next change rings again.
+        worker.call(json!({"op": "__audit_flood", "messages": 1, "offset": 100}));
+        assert_eq!(posts_to(port), 2);
+        // Rearming with work left announces it once, then coalesces.
+        rearm(worker.0);
+        assert_eq!(posts_to(port), 3);
+        worker.call(json!({"op": "__audit_flood", "messages": 5, "offset": 200}));
+        assert_eq!(posts_to(port), 3);
+
+        // Detaching stops the doorbell; so does a null post or a zero port.
+        assert_eq!(attach(worker.0, None, 0), 0);
+        worker.call(json!({"op": "__audit_flood", "messages": 1, "offset": 300}));
+        rearm(worker.0);
+        assert_eq!(posts_to(port), 3, "no post after a detach");
+        assert_eq!(attach(worker.0, None, port), 0);
+        assert_eq!(attach(worker.0, Some(fake_post), 0), 0);
+        assert_eq!(attach(worker.0, Some(fake_post), port), 1);
+        rearm(worker.0);
+        assert_eq!(
+            posts_to(port),
+            4,
+            "a fresh attach plus a rearm announces the backlog"
+        );
+
+        // Closing is final: nothing is posted afterwards, not even by a producer that still
+        // holds the hub, and nothing can be attached.
+        let straggler = worker.worker().core.hub.clone();
+        // SAFETY: the handle is a token, closed here and again (a no-op) in `Drop`.
+        unsafe { ftw_close(worker.0) };
+        let posted = posts_to(port);
+        straggler.push_health(json!({"endpoints": []}));
+        assert_eq!(posts_to(port), posted, "no post once ftw_close returned");
+        assert_eq!(attach(worker.0, Some(fake_post), port), 0);
+        rearm(worker.0);
+        assert!(take_frame(worker.0, 8).is_none());
+        assert_eq!(posts_to(port), posted);
+    }
+
+    #[test]
+    fn a_dead_port_costs_one_failed_post_and_never_blocks_the_worker() {
+        let worker = Handle::open();
+        // A negative port is a closed port for the fake.
+        assert_eq!(attach(worker.0, Some(fake_post), -9_403), 1);
+        worker.call(json!({"op": "__audit_flood", "messages": 3}));
+        let live = worker.worker();
+        assert!(
+            !live.core.notifier.is_pending(),
+            "a refused post must not leave the doorbell stuck"
+        );
+        drop(live);
+        // Polling still works, and a new, healthy port takes over.
+        drain_items(worker.0, 3);
+        assert_eq!(attach(worker.0, Some(fake_post), 9_403), 1);
+        worker.call(json!({"op": "__audit_flood", "messages": 1, "offset": 10}));
+        assert_eq!(posts_to(9_403), 1);
+    }
+
     #[test]
     fn the_crate_exports_exactly_the_documented_c_symbols() {
         let source = include_str!("lib.rs");
@@ -1922,7 +2396,11 @@ mod tests {
                 "ftw_call",
                 "ftw_poll_events",
                 "ftw_free",
-                "ftw_close"
+                "ftw_close",
+                "ftw_attach_port",
+                "ftw_rearm_events",
+                "ftw_poll_events_bin",
+                "ftw_free_bin"
             ]
         );
         assert!(source.contains("const _: Option<&str> = option_env!(\"FUSHI_WORKTREE_ROOT\");"));

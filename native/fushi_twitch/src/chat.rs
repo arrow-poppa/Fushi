@@ -11,11 +11,12 @@
 //! is always passed in (`now_ms`), which keeps batching and load tests deterministic.
 
 use crate::error::sanitize;
+use crate::notifier::EventNotifier;
 use crate::util::{lock, mono_ms, valid_id};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use url::Url;
 
 pub const MAX_MESSAGE_CHARS: usize = 600;
@@ -1205,7 +1206,7 @@ impl Serialize for HubEvent {
 }
 
 /// The typed twin of [`PollOutput`]; serializes to `PollOutput::to_json()`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TypedPollOutput {
     pub events: Vec<HubEvent>,
@@ -1216,6 +1217,10 @@ pub struct TypedPollOutput {
 
 pub struct EventHub {
     state: Mutex<HubState>,
+    /// The wakeup gate of the `DartPort` event transport. Set once by the worker; absent for a
+    /// hub that nobody listens to (unit tests, the benchmark crate), where every producer's
+    /// `notify` is a no-op.
+    notifier: OnceLock<Arc<EventNotifier>>,
 }
 
 impl EventHub {
@@ -1260,7 +1265,37 @@ impl EventHub {
                 resync_generation: 0,
                 terminal_session: None,
             }),
+            notifier: OnceLock::new(),
         }
+    }
+
+    /// Connects the hub to the wakeup gate. Only the first call has an effect (`false` when a
+    /// notifier was attached before).
+    pub fn attach_notifier(&self, notifier: Arc<EventNotifier>) -> bool {
+        self.notifier.set(notifier).is_ok()
+    }
+
+    /// Tells the wakeup gate that a poll now has something to deliver. Always called **after**
+    /// the state guard was dropped: the gate's own mutex is a leaf, and keeping it out from
+    /// under the hub mutex keeps the lock order acyclic.
+    fn notify(&self) {
+        if let Some(notifier) = self.notifier.get() {
+            notifier.notify();
+        }
+    }
+
+    /// True while a poll would deliver or report something: queued messages or retained
+    /// entries (the batch window may still hold them back, but `queue_depth` counts them and
+    /// the Dart side then polls on a timer), a latched resync, or a latched terminal `closed`.
+    ///
+    /// This is exactly the complement of what a poll that returned "nothing left" leaves
+    /// behind, which is what keeps `rearm -> wakeup -> empty poll -> rearm` from looping.
+    pub fn has_pending(&self) -> bool {
+        let st = lock(&self.state);
+        !st.messages.is_empty()
+            || !st.retained.is_empty()
+            || st.resync_pending
+            || st.terminal_session.is_some()
     }
 
     /// Applies new limits in place; queued items beyond a reduced capacity are shed (oldest
@@ -1282,6 +1317,12 @@ impl EventHub {
         }
         while st.retained.len() > st.retained_capacity {
             st.shed_retained();
+        }
+        // Shedding retained entries latches a resync that Dart has to be told about.
+        let latched = st.resync_pending;
+        drop(guard);
+        if latched {
+            self.notify();
         }
     }
 
@@ -1320,6 +1361,8 @@ impl EventHub {
         let session = st.session_event(generation, "closed", reason);
         st.terminal_session = Some(session);
         st.active_generation = 0;
+        drop(guard);
+        self.notify();
     }
 
     pub fn active_generation(&self) -> u64 {
@@ -1347,6 +1390,8 @@ impl EventHub {
             at_ms: now_ms,
             item: Retained::Session(session),
         });
+        drop(guard);
+        self.notify();
         true
     }
 
@@ -1368,6 +1413,8 @@ impl EventHub {
             at_ms: mono_ms(),
             item: Retained::Health(value),
         });
+        drop(guard);
+        self.notify();
     }
 
     pub fn set_provider_active(&self, active: bool) {
@@ -1414,6 +1461,8 @@ impl EventHub {
                 item: Retained::Chat(Box::new(other)),
             }),
         }
+        drop(guard);
+        self.notify();
         PushOutcome::Accepted
     }
 
@@ -3117,5 +3166,228 @@ mod tests {
         zero.push_message(g, "a", message("m1"), 5);
         let out = zero.poll_typed(5, 8);
         assert_eq!(out.events.len(), 1, "a zero window flushes at once");
+    }
+
+    // ------------------------------------------------------------- wakeup notifier
+
+    use crate::dart_port::testing::{fake_post, posts_to};
+
+    fn listening_hub(port: i64) -> (EventHub, Arc<EventNotifier>) {
+        let hub = EventHub::new(64, 64, 33);
+        let notifier = Arc::new(EventNotifier::new());
+        assert!(notifier.attach_port(Some(fake_post), port));
+        assert!(hub.attach_notifier(notifier.clone()));
+        (hub, notifier)
+    }
+
+    /// Whether `action` rang the doorbell, starting from an idle (rearmed) gate.
+    fn rings(notifier: &EventNotifier, port: i64, action: impl FnOnce()) -> bool {
+        notifier.clear_pending();
+        let before = posts_to(port);
+        action();
+        posts_to(port) > before
+    }
+
+    #[test]
+    fn only_the_first_notifier_is_attached() {
+        let hub = EventHub::new(8, 8, 33);
+        assert!(hub.attach_notifier(Arc::new(EventNotifier::new())));
+        assert!(!hub.attach_notifier(Arc::new(EventNotifier::new())));
+    }
+
+    #[test]
+    fn every_producer_that_creates_work_rings_the_doorbell_and_nothing_else_does() {
+        let port = 9_201;
+        let (hub, notifier) = listening_hub(port);
+        let before = posts_to(port);
+        let g = hub.begin_session("abc");
+        assert_eq!(
+            posts_to(port),
+            before,
+            "starting a session only discards state"
+        );
+
+        assert!(rings(&notifier, port, || {
+            hub.push_session(g, "connecting", None, 0);
+        }));
+        assert!(rings(&notifier, port, || {
+            hub.push_message(g, "k1", message("m1"), 0);
+        }));
+        assert!(
+            !rings(&notifier, port, || {
+                hub.push_message(g, "k1", message("m1"), 0);
+            }),
+            "a duplicate is not work"
+        );
+        assert!(
+            !rings(&notifier, port, || {
+                hub.push_message(g + 7, "k2", message("m2"), 0);
+            }),
+            "a stale generation is not work"
+        );
+        assert!(!rings(&notifier, port, || {
+            hub.push_session(g + 7, "connected", None, 0);
+        }));
+        assert!(rings(&notifier, port, || {
+            hub.push_chat_item(g, "d1", deletion("m1"), 0);
+        }));
+        assert!(rings(&notifier, port, || {
+            hub.push_health(json!({"endpoints": []}));
+        }));
+        assert!(
+            !rings(&notifier, port, || hub.end_session(g + 7, None, 0)),
+            "ending a session that is not the active one changes nothing"
+        );
+        assert!(rings(&notifier, port, || hub.end_session(
+            g,
+            Some("left"),
+            0
+        )));
+        assert!(
+            !rings(&notifier, port, || hub.set_provider_active(true)),
+            "metrics and flags are not events"
+        );
+        assert!(!rings(&notifier, port, || hub.note_malformed()));
+    }
+
+    #[test]
+    fn shedding_in_reconfigure_rings_only_when_it_latched_a_resync() {
+        let port = 9_202;
+        let hub = EventHub::new(64, 8, 33);
+        let notifier = Arc::new(EventNotifier::new());
+        assert!(notifier.attach_port(Some(fake_post), port));
+        assert!(hub.attach_notifier(notifier.clone()));
+        let g = hub.begin_session("abc");
+        for n in 0..6 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 0);
+        }
+        assert!(!rings(&notifier, port, || hub.reconfigure(64, 16, 33)));
+        assert!(rings(&notifier, port, || hub.reconfigure(64, 2, 33)));
+        assert!(hub.has_pending());
+    }
+
+    #[test]
+    fn has_pending_follows_what_a_poll_delivers() {
+        let hub = EventHub::new(64, 4, 33);
+        assert!(!hub.has_pending());
+        let g = hub.begin_session("abc");
+        hub.push_message(g, "k1", message("m1"), 100);
+        assert!(hub.has_pending());
+        // Held back by the batch window: still pending, and the poll says so.
+        let early = hub.poll_typed(110, 8);
+        assert!(early.events.is_empty());
+        assert_eq!(early.metrics.queue_depth, 1);
+        assert!(hub.has_pending());
+        let out = hub.poll_typed(200, 8);
+        assert_eq!(out.metrics.queue_depth, 0);
+        assert!(!out.metrics.resync_required);
+        assert!(!hub.has_pending());
+
+        // A latched resync is pending until it was delivered.
+        for n in 0..6 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("x{n}")), 300);
+        }
+        assert!(hub.has_pending());
+        let out = hub.poll_typed(400, 64);
+        assert!(
+            out.events
+                .iter()
+                .any(|event| matches!(event, HubEvent::ResyncRequired { .. }))
+        );
+        assert!(!hub.has_pending());
+
+        // The terminal `closed` is pending until it was delivered, after the session's items.
+        hub.push_message(g, "k9", message("m9"), 500);
+        hub.end_session(g, Some("left"), 500);
+        assert!(hub.has_pending());
+        let out = hub.poll_typed(600, 64);
+        assert!(matches!(
+            out.events.last(),
+            Some(HubEvent::Session { state, .. }) if state == "closed"
+        ));
+        assert!(!hub.has_pending());
+    }
+
+    /// The Dart loop rearms only when a poll left nothing behind. The hub must agree, otherwise
+    /// `rearm -> wakeup -> empty poll -> rearm` would spin.
+    #[test]
+    fn a_poll_that_leaves_nothing_behind_leaves_the_hub_idle() {
+        for scenario in 0..60u64 {
+            let hub = EventHub::new(32, 6, 33);
+            let g = hub.begin_session("abc");
+            for n in 0..(scenario % 13 + 1) {
+                let key = format!("k{scenario}-{n}");
+                match (scenario + n) % 4 {
+                    0 => {
+                        hub.push_message(g, &key, message(&key), 1_000 + n);
+                    }
+                    1 => {
+                        hub.push_chat_item(g, &key, deletion(&key), 1_000 + n);
+                    }
+                    2 => {
+                        hub.push_session(g, "reconnecting", None, 1_000 + n);
+                    }
+                    _ => hub.push_health(json!({"endpoints": [], "n": n})),
+                }
+            }
+            if scenario % 5 == 0 {
+                hub.end_session(g, Some("left"), 1_000);
+            }
+            let max = [1usize, 2, 64][(scenario % 3) as usize];
+            let mut now = 1_000;
+            for step in 0..40 {
+                let out = hub.poll_typed(now, max);
+                now += out.next_poll_ms.max(1);
+                let left = out.metrics.queue_depth > 0
+                    || out.metrics.resync_required
+                    || out.events.len() >= max;
+                if !left {
+                    assert!(
+                        !hub.has_pending(),
+                        "scenario {scenario} step {step}: the poll reported nothing left"
+                    );
+                }
+            }
+            assert!(!hub.has_pending(), "scenario {scenario} must end idle");
+        }
+    }
+
+    #[test]
+    fn an_item_held_by_the_batch_window_costs_one_wakeup_not_a_loop() {
+        let port = 9_203;
+        let (hub, notifier) = listening_hub(port);
+        let g = hub.begin_session("abc");
+        let before = posts_to(port);
+        hub.push_chat_item(g, "d0", deletion("m0"), 100);
+        assert_eq!(posts_to(port) - before, 1);
+        // Dart polls inside the window: nothing is deliverable and one item is left, so it
+        // does not rearm. Polling again must not ring anything.
+        for now in [101, 105, 120] {
+            let out = hub.poll_typed(now, 64);
+            assert!(out.events.is_empty());
+            assert_eq!(out.metrics.queue_depth, 1);
+        }
+        assert_eq!(
+            posts_to(port) - before,
+            1,
+            "no wakeup before the window elapses"
+        );
+        // A rearm inside the window announces the leftover once; the rest coalesces.
+        notifier.rearm(|| hub.has_pending());
+        assert_eq!(posts_to(port) - before, 2);
+        for n in 1..=10 {
+            hub.push_chat_item(g, &format!("d{n}"), deletion(&format!("m{n}")), 125);
+        }
+        assert_eq!(
+            posts_to(port) - before,
+            2,
+            "ten more items, no more doorbells"
+        );
+        // After the window everything is delivered and the next rearm stays quiet.
+        let out = hub.poll_typed(200, 64);
+        assert_eq!(out.metrics.queue_depth, 0);
+        let rung = posts_to(port);
+        notifier.rearm(|| hub.has_pending());
+        assert_eq!(posts_to(port), rung);
     }
 }

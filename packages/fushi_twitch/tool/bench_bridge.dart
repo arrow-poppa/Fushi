@@ -14,8 +14,18 @@
 ///
 /// Options: `--idle-seconds` (60), `--load-seconds` (4), `--soak-seconds` (0), `--cold-runs`
 /// (15), `--warm-opens` (200), `--intervals` (16,33,50,100), `--windows` (16,33,50),
-/// `--rates` (10,50,100,250,500,1000), `--quick`, `--skip-client`. The seed comes from
-/// `FUSHI_TWITCH_SEED` (default `0x5EEDCAFE20260115`).
+/// `--rates` (10,50,100,250,500,1000), `--transports` (`dartPortBinary,timerJsonFallback`),
+/// `--quick`, `--skip-client`. The seed comes from `FUSHI_TWITCH_SEED` (default
+/// `0x5EEDCAFE20260115`).
+///
+/// Two kinds of cells (`mode`). `raw` polls `ftw_poll_events` (JSON) on a timer straight through
+/// FFI: transport `raw_json_poll`. `client` runs the unmodified `TwitchClient` once per event
+/// transport: `dartPortBinary` (Variant B2, the production default since Milestone 1.5c:
+/// coalesced `DartPort` wakeup and the `FTB1` binary frame) and `timerJsonFallback` (the former
+/// timer-driven JSON lane, kept as the fallback). Every cell records the transport it asked for
+/// (`transport`) and the one the client actually ran (`active_event_transport`); a client cell
+/// whose two differ counts as a failure. `rates` bounds the client loads too: idle, then
+/// 100 / 500 / 1000 msg/s (those that `--rates` contains), sustained and bursty.
 ///
 /// Nothing here is a test: it reports numbers. Latency is measured from the wall-clock time
 /// the mock embedded in each message id to the moment the Dart models were complete.
@@ -32,6 +42,9 @@ import 'package:ffi/ffi.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 const int _defaultSeed = 0x5EEDCAFE20260115;
+
+/// The transport of the raw cells: the JSON poll through `ftw_poll_events`, on a Dart timer.
+const String _rawTransport = 'raw_json_poll';
 
 // =============================================================================== helpers
 
@@ -57,6 +70,20 @@ int _seed() =>
 List<int> _intList(String? text, List<int> fallback) {
   if (text == null || text.trim().isEmpty) return fallback;
   return [for (final part in text.split(',')) int.parse(part.trim())];
+}
+
+/// The event transports the client cells run, by their enum names.
+List<TwitchEventTransport> _transportList(String? text) {
+  if (text == null || text.trim().isEmpty) {
+    return const [
+      TwitchEventTransport.dartPortBinary,
+      TwitchEventTransport.timerJsonFallback,
+    ];
+  }
+  return [
+    for (final part in text.split(','))
+      TwitchEventTransport.values.byName(part.trim()),
+  ];
 }
 
 /// Exact nearest-rank percentile summary.
@@ -497,6 +524,10 @@ Future<void> _mockMain(SendPort ready) async {
       final body = await utf8.decoder.bind(request).join();
       switch ('${request.method} ${request.uri.path}') {
         case 'POST /oauth2/device':
+          // Every sign-in starts from the same state: its first poll is pending, the next one
+          // authorizes. The counter belongs to the mock and outlives every session of the run,
+          // so without this reset only the first sign-in would ever see a pending poll.
+          devicePolls = 0;
           return await reply(response, 200, {
             'device_code': 'device-code-bench',
             'user_code': 'ABCDEFGH',
@@ -766,6 +797,8 @@ int _metric(Map<String, dynamic>? metrics, String key) =>
 
 Map<String, Object?> _cellResult({
   required String mode,
+  required String transport,
+  required String activeTransport,
   required String load,
   required int rate,
   required int window,
@@ -791,6 +824,7 @@ Map<String, Object?> _cellResult({
   required _Peak peak,
   required int threadsAfter,
   required _Heap? heap,
+  Map<String, Object?> extra = const {},
 }) {
   final user = cpu1.userMs - cpu0.userMs;
   final sys = cpu1.sysMs - cpu0.sysMs;
@@ -799,6 +833,8 @@ Map<String, Object?> _cellResult({
   final windowSeconds = windowUs / 1e6;
   return {
     'mode': mode,
+    'transport': transport,
+    'active_event_transport': activeTransport,
     'load': load,
     'rate': rate,
     'batch_window_ms': window,
@@ -836,6 +872,7 @@ Map<String, Object?> _cellResult({
     'os_threads_peak': peak.threads,
     'os_threads_after': threadsAfter,
     if (heap != null) ...heap.peak,
+    ...extra,
   };
 }
 
@@ -906,6 +943,8 @@ Future<Map<String, Object?>> _rawCell({
   final after = _proc();
   return _cellResult(
     mode: 'raw',
+    transport: _rawTransport,
+    activeTransport: _rawTransport,
     load: load,
     rate: rate,
     window: window,
@@ -948,12 +987,35 @@ final class _MemoryVault implements TwitchVault {
   }
 }
 
-/// The unmodified production client (`TwitchClient`): worker isolate, `nextPollMs` timer,
-/// JSON decoding into the production models.
+/// Signs in through the device flow of the mock: polls until the login is authorized. How many
+/// polls that takes is the mock's business (it answers the first one with `pending`), so this
+/// neither assumes a count nor treats a refusal as progress.
+Future<void> _completeDeviceLogin(TwitchClient client) async {
+  const maxPolls = 10;
+  for (var attempt = 0; attempt < maxPolls; attempt++) {
+    final poll = await client.pollDeviceLogin();
+    switch (poll.status) {
+      case DeviceAuthStatus.authorized:
+        return;
+      case DeviceAuthStatus.pending:
+      case DeviceAuthStatus.slowDown:
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      case DeviceAuthStatus.denied:
+      case DeviceAuthStatus.expired:
+        throw StateError('device login ${poll.status.name}');
+    }
+  }
+  throw StateError('device login not authorized after $maxPolls polls');
+}
+
+/// The unmodified production client (`TwitchClient`) on the event [transport] asked for: worker
+/// isolate, then either the coalesced `DartPort` wakeup and `FTB1` frames (`dartPortBinary`) or
+/// the `nextPollMs` timer and JSON (`timerJsonFallback`), decoding into the production models.
 Future<List<Map<String, Object?>>> _clientCells({
   required String libPath,
   required _Mock mock,
   required int window,
+  required TwitchEventTransport transport,
   required List<(String, int)> loads,
   required double idleSeconds,
   required double loadSeconds,
@@ -968,6 +1030,7 @@ Future<List<Map<String, Object?>>> _clientCells({
     oauthBaseUrl: '${mock.base}/oauth2',
     helixBaseUrl: '${mock.base}/helix',
     eventsubUrl: mock.wsUrl,
+    eventTransport: transport,
     options: {'batchWindowMs': window, 'deviceMinPollMs': 0},
   );
   final out = <Map<String, Object?>>[];
@@ -990,8 +1053,7 @@ Future<List<Map<String, Object?>>> _clientCells({
   try {
     await client.initialize();
     await client.startDeviceLogin();
-    await client.pollDeviceLogin();
-    await client.pollDeviceLogin();
+    await _completeDeviceLogin(client);
     final connectionsBefore = await mock.connections();
     await client.joinChat('somechannel');
     await mock.connectionAfter(connectionsBefore);
@@ -1005,7 +1067,12 @@ Future<List<Map<String, Object?>>> _clientCells({
       e2e.clear();
       final before = _proc();
       final peak = _Peak()..start();
-      // The core's counters are cumulative for the session: each cell reports the delta.
+      // The core's counters are cumulative for the session: each cell reports the delta. So are
+      // the client's own (they stay at zero on the timer lane).
+      final binaryPollsBefore = client.binaryPolls;
+      final wakeupsBefore = client.wakeupsHandled;
+      final staleBefore = client.staleWakeupsIgnored;
+      final decodeFailuresBefore = client.binaryDecodeFailures;
       final metricsBefore = await client.chatMetrics();
       final sentBefore = await mock.sent();
       if (load != 'idle') {
@@ -1051,6 +1118,8 @@ Future<List<Map<String, Object?>>> _clientCells({
       out.add(
         _cellResult(
           mode: 'client',
+          transport: transport.name,
+          activeTransport: client.activeEventTransport.name,
           load: load,
           rate: rate,
           window: window,
@@ -1083,7 +1152,16 @@ Future<List<Map<String, Object?>>> _clientCells({
           peak: peak,
           threadsAfter: _proc().threads,
           heap: heap,
-        )..['batches'] = batches,
+          extra: {
+            'batches': batches,
+            'negotiated_abi': client.negotiatedAbi,
+            'binary_polls': client.binaryPolls - binaryPollsBefore,
+            'wakeups_handled': client.wakeupsHandled - wakeupsBefore,
+            'stale_wakeups_ignored': client.staleWakeupsIgnored - staleBefore,
+            'binary_decode_failures':
+                client.binaryDecodeFailures - decodeFailuresBefore,
+          },
+        ),
       );
     }
   } finally {
@@ -1276,6 +1354,20 @@ Future<void> main(List<String> args) async {
     options['rates'],
     quick ? [100, 1000] : [10, 50, 100, 250, 500, 1000],
   );
+  final transports = _transportList(options['transports']);
+  // The client cells: idle, then 100 / 500 / 1000 msg/s (those this run's rates contain),
+  // sustained and bursty. A run whose rates share none of them still gets its highest rate.
+  final clientRates = [
+    for (final rate in const [100, 500, 1000])
+      if (rates.contains(rate)) rate,
+  ];
+  final clientLoads = <(String, int)>[
+    ('idle', 0),
+    for (final rate in clientRates.isEmpty ? [rates.last] : clientRates) ...[
+      ('sustained', rate),
+      ('burst', rate),
+    ],
+  ];
   final seed = _seed();
   stderr.writeln(
     'bench_bridge: seed=0x${seed.toRadixString(16)} lib=$libPath out=${out.path}',
@@ -1299,6 +1391,9 @@ Future<void> main(List<String> args) async {
     'intervals': intervals,
     'windows': windows,
     'rates': rates,
+    'raw_transport': _rawTransport,
+    'client_transports': [for (final t in transports) t.name],
+    'client_loads': [for (final (load, rate) in clientLoads) '$load/$rate'],
     'idle_seconds': idleSeconds,
     'load_seconds': loadSeconds,
   };
@@ -1347,6 +1442,7 @@ Future<void> main(List<String> args) async {
             failures++;
             cells.add({
               'mode': 'raw',
+              'transport': _rawTransport,
               'load': load,
               'rate': rate,
               'batch_window_ms': window,
@@ -1376,42 +1472,63 @@ Future<void> main(List<String> args) async {
   } on Object catch (error) {
     failures++;
     stderr.writeln('raw matrix aborted: $error');
-    cells.add({'mode': 'raw', 'error': '$error'});
+    cells.add({'mode': 'raw', 'transport': _rawTransport, 'error': '$error'});
   } finally {
     if (handle != null) native.close(handle);
   }
 
-  // ---- unmodified production client (nextPollMs timer)
+  // ---- unmodified production client, once per event transport
   if (!options.containsKey('skip-client')) {
     for (final window in windows) {
-      try {
-        cells.addAll(
-          await _clientCells(
+      for (final transport in transports) {
+        try {
+          final rows = await _clientCells(
             libPath: libPath,
             mock: mock,
             window: window,
-            loads: [
-              ('idle', 0),
-              ('sustained', 100),
-              ('sustained', rates.last),
-              ('burst', rates.last),
-            ],
+            transport: transport,
+            loads: clientLoads,
             idleSeconds: idleSeconds,
             loadSeconds: loadSeconds,
             seed: seed,
             heap: heap,
-          ),
-        );
-      } on Object catch (error) {
-        failures++;
-        cells.add({
-          'mode': 'client',
-          'batch_window_ms': window,
-          'error': '$error',
-        });
-        stderr.writeln('client cells failed (window $window): $error');
+          );
+          // A comparison of transports means nothing if a cell quietly ran another one (for
+          // example after the binary lane fell back to JSON), or if a required binary lane
+          // stopped after a rejected frame (it keeps reporting `dartPortBinary`, and the
+          // frames that followed were never read).
+          for (final row in rows) {
+            if (row['active_event_transport'] != transport.name) {
+              failures++;
+              stderr.writeln(
+                'client cell ${row['load']} ${row['rate']} w$window asked for '
+                '${transport.name} but ran ${row['active_event_transport']}',
+              );
+            }
+            final rejected = row['binary_decode_failures'];
+            if (rejected is int && rejected != 0) {
+              failures++;
+              stderr.writeln(
+                'client cell ${row['load']} ${row['rate']} w$window '
+                '(${transport.name}) rejected $rejected binary frame(s)',
+              );
+            }
+          }
+          cells.addAll(rows);
+        } on Object catch (error) {
+          failures++;
+          cells.add({
+            'mode': 'client',
+            'transport': transport.name,
+            'batch_window_ms': window,
+            'error': '$error',
+          });
+          stderr.writeln(
+            'client cells failed (window $window, ${transport.name}): $error',
+          );
+        }
+        _write(out, 'bridge_cells.json', {'meta': meta, 'cells': cells});
       }
-      _write(out, 'bridge_cells.json', {'meta': meta, 'cells': cells});
     }
   }
   mock.shutdown();

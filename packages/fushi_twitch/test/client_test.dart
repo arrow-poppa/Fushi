@@ -14,6 +14,10 @@ final Object _skip = _library == null
     ? 'Native integration job supplies the release library'
     : false;
 
+/// The event lane the clients of the running group are built with. Set by the
+/// `native chat` groups, which run once per lane.
+TwitchEventTransport _eventTransport = TwitchEventTransport.auto;
+
 const _acceptHeader =
     'application/x-mpegURL, application/vnd.apple.mpegurl, '
     'application/json, text/plain';
@@ -1168,7 +1172,52 @@ void main() {
     );
   });
 
-  group('native chat', skip: _skip, () {
+  // The chat flow is the same on every lane: run it on the default (the
+  // coalesced DartPort doorbell and binary FTB1 frames with the real library)
+  // and on the timer-driven JSON poll.
+  for (final transport in const [
+    TwitchEventTransport.auto,
+    TwitchEventTransport.timerJsonFallback,
+  ]) {
+    _nativeChat(transport);
+  }
+}
+
+void _nativeChat(TwitchEventTransport transport) {
+  group('native chat [${transport.name}]', skip: _skip, () {
+    setUp(() => _eventTransport = transport);
+    tearDown(() => _eventTransport = TwitchEventTransport.auto);
+
+    test('events travel on the lane the transport asks for', () async {
+      final rig = await _Rig.start();
+      final client = rig.client;
+      final binary = transport == TwitchEventTransport.auto;
+      expect(
+        client.activeEventTransport,
+        binary
+            ? TwitchEventTransport.dartPortBinary
+            : TwitchEventTransport.timerJsonFallback,
+      );
+      expect(client.usingFallbackTransport, !binary);
+      expect(client.negotiatedAbi, 2);
+      await client.joinChat('somechannel');
+      await _until(
+        () => rig.sessions.any((e) => e.state == 'connected'),
+        reason: 'connected',
+      );
+      expect(await client.injectSyntheticChat(5), 5);
+      await _until(() => rig.messages.length == 5, reason: 'five messages');
+      expect(client.binaryDecodeFailures, 0);
+      expect(client.staleEventsDropped, 0);
+      if (binary) {
+        expect(client.binaryPolls, greaterThan(0));
+        expect(client.wakeupsHandled, greaterThan(0));
+      } else {
+        expect(client.binaryPolls, 0);
+        expect(client.wakeupsHandled, 0);
+      }
+    });
+
     test(
       'joining subscribes to every chat type and delivers messages in order',
       () async {
@@ -2114,6 +2163,7 @@ Future<TwitchClient> _newClient(
     helixBaseUrl: '${twitch.base}/helix',
     eventsubUrl: twitch.mock.wsUrl,
     options: options,
+    eventTransport: _eventTransport,
   );
   addTearDown(client.dispose);
   await client.initialize();

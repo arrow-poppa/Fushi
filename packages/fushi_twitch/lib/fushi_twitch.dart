@@ -10,11 +10,33 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
 part 'src/models.dart';
 part 'src/bridge.dart';
+part 'src/ftb1.dart';
+
+/// How chat and health events travel from the native core to Dart. The choice
+/// changes the transport only: the events, their order and the models are the
+/// same on every lane.
+enum TwitchEventTransport {
+  /// The coalesced `DartPort` doorbell and the compact binary `FTB1` poll when
+  /// the library offers them, the timer-driven JSON poll otherwise (a library
+  /// built before ABI v2, or one that cannot attach the doorbell). The default.
+  auto,
+
+  /// Requires the `DartPort` + `FTB1` transport. [TwitchClient.initialize]
+  /// fails with `abi` against a library that does not provide it, and a frame
+  /// that cannot be decoded is reported (and the lane stops) instead of
+  /// silently switching to another one.
+  dartPortBinary,
+
+  /// The timer-driven JSON poll: the only lane of ABI v1, and the lane [auto]
+  /// falls back to. Never uses the binary entry points.
+  timerJsonFallback,
+}
 
 final class TwitchClient {
   TwitchClient({
@@ -28,6 +50,7 @@ final class TwitchClient {
     this.directPlaybackEnabled = false,
     this.options = const {},
     this.closeGrace = const Duration(seconds: 5),
+    this.eventTransport = TwitchEventTransport.auto,
   }) : _vault = vault,
        _libraryPath = libraryPath;
 
@@ -59,13 +82,21 @@ final class TwitchClient {
   /// worker gets to close it, never from another isolate while it lives.
   final Duration closeGrace;
 
+  /// The lane events travel on. See [TwitchEventTransport]; what is actually
+  /// in use is reported by [activeEventTransport].
+  final TwitchEventTransport eventTransport;
+
   final String? _libraryPath;
 
   /// One bridge serves one native handle. After a failed start or a crash the
   /// next [initialize] begins with a new bridge (new worker, new handle).
   late _Bridge _bridge = _newBridge();
-  _Bridge _newBridge() =>
-      _Bridge(_libraryPath, closeGrace: closeGrace, onCrash: _onBridgeCrashed);
+  _Bridge _newBridge() => _Bridge(
+    _libraryPath,
+    closeGrace: closeGrace,
+    onCrash: _onBridgeCrashed,
+    transport: eventTransport,
+  );
 
   /// Most retired bridges that may still be running or reclaiming at once.
   /// Every one of them can own a native runtime and an isolate until its
@@ -88,6 +119,9 @@ final class TwitchClient {
   // Test-only one-shot switches, applied to the next bridge that is started.
   bool _debugPauseNextWorker = false;
   bool _debugFailNextSpawn = false;
+  bool _debugHideBinaryLane = false;
+  int? _debugAbiOverride;
+  bool _debugFailNextAttach = false;
 
   final _events = StreamController<TwitchEvent>.broadcast();
   final _batches = StreamController<ChatBatchEvent>.broadcast();
@@ -130,6 +164,35 @@ final class TwitchClient {
 
   /// Lifecycle of the bridge to the current native handle.
   BridgeLifecycleState get bridgeState => _bridge.state;
+
+  /// The lane events travel on right now: [TwitchEventTransport.dartPortBinary]
+  /// or [TwitchEventTransport.timerJsonFallback] once [initialize] succeeded,
+  /// [TwitchEventTransport.auto] while no lane has been settled (before the
+  /// first [initialize], and after a worker crash until the next one). Decided
+  /// per native handle: a recovery negotiates again.
+  TwitchEventTransport get activeEventTransport => _activeTransport;
+
+  /// True while events travel on the timer-driven JSON poll, whether it was
+  /// requested, the library has no binary lane or the binary lane gave up (see
+  /// [binaryDecodeFailures]).
+  bool get usingFallbackTransport =>
+      _activeTransport == TwitchEventTransport.timerJsonFallback;
+
+  /// ABI version the current native library reported (`1` or `2`), `0` before
+  /// the first successful [initialize].
+  int get negotiatedAbi => _bridge.abi;
+
+  /// Binary frames that were rejected, for the lifetime of this client. Each
+  /// one lost the events it carried: the client reports that as a
+  /// [ChatResyncEvent] with `epoch == 0`, re-reads the credentials from the
+  /// core, and (unless the binary lane was required) moves to the JSON poll.
+  int get binaryDecodeFailures => _binaryDecodeFailures;
+
+  /// Binary frames decoded, doorbell rings acted on and rings ignored because
+  /// they arrived after the lane was gone, for the lifetime of this client.
+  int get binaryPolls => _binaryPolls;
+  int get wakeupsHandled => _wakeupsHandled;
+  int get staleWakeupsIgnored => _staleWakeups;
 
   /// True once a close gave up waiting for the worker. Sticky, and never a
   /// claim that the handle was released.
@@ -217,6 +280,29 @@ final class TwitchClient {
   /// Test-only: the next [initialize] behaves as if `Isolate.spawn` threw after
   /// the native handle was opened.
   void debugFailNextSpawnForTest() => _debugFailNextSpawn = true;
+
+  /// Test-only: the library of the next [initialize] reports [abi] from `init`
+  /// instead of its own ABI version (`null` clears it). It lets a test play an
+  /// older or a newer library, for example `1` or `99`.
+  void debugOverrideNegotiatedAbiForTest(int? abi) => _debugAbiOverride = abi;
+
+  /// Test-only: the library of the next [initialize] looks as if it lacked the
+  /// ABI v2 entry points (a library built before the binary transport).
+  void debugHideBinaryEntryPointsForTest([bool hide = true]) =>
+      _debugHideBinaryLane = hide;
+
+  /// Test-only: the library refuses to attach the doorbell on the next
+  /// [initialize], as if it had been closed under the client.
+  void debugFailNextAttachPortForTest() => _debugFailNextAttach = true;
+
+  /// Test-only: the next binary frame is damaged after it was copied and
+  /// released, so the decoder rejects it (a codec bug or a corrupted buffer).
+  void debugCorruptNextBinaryPollForTest() =>
+      _bridge.debugCorruptNextBinaryPoll = true;
+
+  /// Test-only: delivers a doorbell ring now, as one that was already queued
+  /// when the lane went away would arrive. It must be ignored then.
+  void debugTriggerWakeupForTest() => _onWakeup();
 
   /// Test-only: completes once a worker isolate of an [initialize] that is
   /// running now exists (possibly paused). The bridge it belongs to can still
@@ -316,6 +402,9 @@ final class TwitchClient {
     if (!identical(bridge, _bridge)) return;
     _pollTimer?.cancel();
     _pollTimer = null;
+    _deferredWakeup = false;
+    _laneHalted = false;
+    _activeTransport = TwitchEventTransport.auto;
     final session = _chatSession;
     _ready = false;
     _restored = false;
@@ -496,8 +585,12 @@ final class TwitchClient {
     try {
       _bridge.debugPauseBeforeHello = _debugPauseNextWorker;
       _bridge.debugFailSpawn = _debugFailNextSpawn;
+      _bridge.debugHideBinaryLane = _debugHideBinaryLane;
+      _bridge.debugAbiOverride = _debugAbiOverride;
       _debugPauseNextWorker = false;
       _debugFailNextSpawn = false;
+      _debugHideBinaryLane = false;
+      _debugAbiOverride = null;
       await _bridge.start();
       await _call('configure', {
         ...options,
@@ -525,6 +618,10 @@ final class TwitchClient {
         _asJson(await _call('restore', {'record': record}, true)),
       );
       _auth = restored;
+      // Settles the event lane. Everything from here to `_ready` runs in one
+      // synchronous step, so no ring of the doorbell can be handled before the
+      // client is ready for it.
+      _startEventLane();
       _ready = true;
       _restored = true;
     } catch (_) {
@@ -547,6 +644,11 @@ final class TwitchClient {
     cancel();
     _pollTimer?.cancel();
     _pollTimer = null;
+    _deferredWakeup = false;
+    // The doorbell stops here, before anything below can yield: the library is
+    // told to forget the port and the port is closed, so no ring can arrive
+    // while the client is being torn down.
+    _bridge.detachWakeup();
     // A command that ignores cancellation keeps the worker busy: stop waiting
     // for it after the grace instead of hanging the caller.
     var drained = true;
@@ -982,6 +1084,10 @@ final class TwitchClient {
       } finally {
         _pollPaused = false;
         if (_chatSession != null) _startPolling();
+        // A doorbell ring that came in while the join was running was held
+        // back: answer it now, also when the join failed, or the doorbell
+        // would stay disarmed with nobody left to drain it.
+        _flushDeferredWakeup();
       }
     },
   );
@@ -1028,10 +1134,33 @@ final class TwitchClient {
   Timer? _pollTimer;
   bool _pollPaused = false;
 
-  /// One synchronous drain: the poll itself never blocks (the core answers from
-  /// memory), so at most one poll is in flight by construction.
+  /// Events one poll may carry, on both lanes.
+  static const int _pollBatch = 64;
+
+  /// The lane [initialize] settled; see [activeEventTransport].
+  TwitchEventTransport _activeTransport = TwitchEventTransport.auto;
+
+  // The binary lane. A ring of the doorbell that arrives while a join holds
+  // polling back is remembered here and answered when the join ends.
+  bool _deferredWakeup = false;
+
+  // The binary lane stopped on purpose (it was required, and a frame was
+  // rejected): no ring is answered until the next `initialize`.
+  bool _laneHalted = false;
+  int _binaryDecodeFailures = 0;
+  int _binaryPolls = 0;
+  int _wakeupsHandled = 0;
+  int _staleWakeups = 0;
+
+  /// The poll itself never blocks (the core answers from memory), so at most
+  /// one poll is in flight by construction.
+  ///
+  /// On the JSON lane this (re)starts the poll timer. The binary lane is never
+  /// kicked: the library rings its doorbell for every change, and a poll that
+  /// leaves work behind schedules its own follow-up.
   void _startPolling() {
     if (_closing || !_ready || _pollTimer != null) return;
+    if (_activeTransport == TwitchEventTransport.dartPortBinary) return;
     _pollTimer = Timer(Duration.zero, _pollTick);
   }
 
@@ -1042,7 +1171,7 @@ final class TwitchClient {
       _pollTimer = Timer(const Duration(milliseconds: 5), _pollTick);
       return;
     }
-    final out = _bridge.poll(64);
+    final out = _bridge.poll(_pollBatch);
     if (out == null) return;
     _handlePoll(out);
     if (out['active'] != true) return; // restarted by join / provider_active
@@ -1050,8 +1179,16 @@ final class TwitchClient {
     _pollTimer = Timer(Duration(milliseconds: next), _pollTick);
   }
 
+  /// One poll right now, on whichever lane is active: no timer, no follow-up.
+  /// On the binary lane it does not touch the doorbell either; the ring that
+  /// the caller's own change set off (if any) is still on its way and finishes
+  /// the drain.
   void _drain() {
-    final out = _bridge.poll(64);
+    if (_activeTransport == TwitchEventTransport.dartPortBinary) {
+      if (!_laneHalted) _pollBinaryOnce();
+      return;
+    }
+    final out = _bridge.poll(_pollBatch);
     if (out != null) _handlePoll(out);
   }
 
@@ -1090,6 +1227,230 @@ final class TwitchClient {
         case 'health':
           _health.add(EndpointHealthEvent.fromJson(event));
       }
+    }
+  }
+
+  // ------------------------------------------------------------ binary lane
+
+  /// Settles the event lane once the worker is configured and restored: the
+  /// binary lane with its doorbell when the library offers it, the JSON poll
+  /// otherwise. Throws only when the binary lane was required and could not be
+  /// attached.
+  void _startEventLane() {
+    final refuse = _debugFailNextAttach;
+    _debugFailNextAttach = false;
+    _deferredWakeup = false;
+    _laneHalted = false;
+    if (!_bridge.usesBinaryLane) {
+      _activeTransport = TwitchEventTransport.timerJsonFallback;
+      return;
+    }
+    if (!_bridge.attachWakeup(_onWakeup, debugRefuse: refuse)) {
+      if (eventTransport == TwitchEventTransport.dartPortBinary) {
+        throw const TwitchException('native');
+      }
+      _activeTransport = TwitchEventTransport.timerJsonFallback;
+      return;
+    }
+    _activeTransport = TwitchEventTransport.dartPortBinary;
+    // Announces whatever is already waiting. From here on every change rings.
+    _bridge.rearmEvents();
+  }
+
+  /// The doorbell rang: something changed in the core since it was last armed.
+  void _onWakeup() {
+    if (_closing ||
+        !_ready ||
+        _laneHalted ||
+        _activeTransport != TwitchEventTransport.dartPortBinary) {
+      // A ring that was already on its way when the lane went away.
+      _staleWakeups++;
+      return;
+    }
+    _wakeupsHandled++;
+    _pumpBinary();
+  }
+
+  void _flushDeferredWakeup() {
+    if (!_deferredWakeup) return;
+    _deferredWakeup = false;
+    _pumpBinary();
+  }
+
+  /// One step of the binary lane: poll, decode, dispatch, then either schedule
+  /// the next step or hand the doorbell back.
+  ///
+  /// While work is left (a full poll, a non-empty queue, a latched resync) the
+  /// doorbell stays disarmed on purpose: it could only ring for what the next
+  /// step reads anyway, and the core says when that is worth doing
+  /// (`nextPollMs`). Once a poll leaves nothing behind, [_Bridge.rearmEvents]
+  /// re-enables it and announces whatever arrived in between, so no change is
+  /// ever left without a ring or a scheduled step.
+  void _pumpBinary() {
+    // Checked before the timer is touched: `_pollTimer` is shared with the JSON
+    // lane, and a step that is not this lane's business must not cancel it.
+    if (_closing ||
+        !_ready ||
+        _laneHalted ||
+        _activeTransport != TwitchEventTransport.dartPortBinary) {
+      return;
+    }
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    if (_pollPaused) {
+      _deferredWakeup = true;
+      return;
+    }
+    final result = _pollBinaryOnce();
+    if (result == null) {
+      // Nothing usable came back. While the lane is up that is a poll the core
+      // could not answer; try again shortly, because the doorbell stays
+      // disarmed until somebody drains it.
+      if (!_laneHalted &&
+          _activeTransport == TwitchEventTransport.dartPortBinary &&
+          _bridge.usesBinaryLane) {
+        _pollTimer = Timer(const Duration(milliseconds: 250), _pumpBinary);
+      }
+      return;
+    }
+    final full = result.eventCount >= _pollBatch;
+    if (full ||
+        result.metrics.queueDepth > 0 ||
+        result.metrics.resyncRequired) {
+      final delay = full
+          ? Duration.zero
+          : Duration(milliseconds: result.nextPollMs.clamp(1, 250).toInt());
+      _pollTimer = Timer(delay, _pumpBinary);
+      return;
+    }
+    _bridge.rearmEvents();
+  }
+
+  /// One binary poll, decoded and delivered. `null` when there was nothing to
+  /// deliver, or when the frame was rejected (see [_binaryDecodeFailed]).
+  Ftb1PollResult? _pollBinaryOnce() {
+    final Ftb1PollResult? result;
+    try {
+      result = _bridge.pollBinary(_pollBatch);
+    } catch (_) {
+      // `Ftb1FormatException`, or anything else the decoder did not survive:
+      // the frame is gone either way, the core hands every event out once.
+      _binaryDecodeFailed();
+      return null;
+    }
+    if (result == null) return null;
+    _binaryPolls++;
+    _dispatchTyped(result);
+    return result;
+  }
+
+  /// The typed twin of [_handlePoll]: same filters, same order, same streams.
+  void _dispatchTyped(Ftb1PollResult result) {
+    switch (result.auth) {
+      case Ftb1AuthDelta.unchanged:
+        break;
+      case Ftb1AuthDelta.cleared:
+        _noteAuth(null);
+        unawaited(_persist(null).catchError((_) {}));
+      case Ftb1AuthDelta.updated:
+        final record = result.authRecord;
+        _noteAuth(record);
+        unawaited(_persist(record).catchError((_) {}));
+    }
+    _lastMetrics = result.metrics;
+    final active = _chatSession?.sessionId;
+    for (final event in result.events) {
+      switch (event) {
+        case ChatBatchEvent batch:
+          if (active != null && batch.sessionId == active) {
+            _batches.add(batch);
+          } else {
+            _staleDropped++;
+          }
+        case ChatSessionEvent update:
+          if (active != null && update.sessionId == active) {
+            _sessions.add(update);
+            // The core ended the session on its own (fatal error, left).
+            if (update.state == 'closed') _chatSession = null;
+          } else {
+            _staleDropped++;
+          }
+        case ChatResyncEvent resync:
+          if (active != null && resync.sessionId == active) {
+            _resyncs.add(resync);
+          } else {
+            _staleDropped++;
+          }
+        case EndpointHealthEvent health:
+          _health.add(health);
+        default:
+          break;
+      }
+    }
+  }
+
+  /// A binary frame could not be decoded. The core hands every event out once,
+  /// so whatever that frame carried is lost: chat messages, but also
+  /// moderation events and a credential change that nobody persisted.
+  ///
+  /// The doorbell is detached first, so nothing else is posted. The loss is
+  /// then reported as a [ChatResyncEvent] with `epoch == 0` (the core's own
+  /// epochs start at 1) so the app re-synchronizes exactly like after an
+  /// overflow, and the credentials are re-read from the core. With
+  /// [TwitchEventTransport.auto] the client then moves to the JSON poll; with
+  /// [TwitchEventTransport.dartPortBinary] it does not switch lanes behind the
+  /// caller's back: the lane stops and the failure is reported instead.
+  void _binaryDecodeFailed() {
+    _binaryDecodeFailures++;
+    _bridge.detachWakeup();
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _deferredWakeup = false;
+    final strict = eventTransport == TwitchEventTransport.dartPortBinary;
+    final session = _chatSession;
+    if (session != null && !_resyncs.isClosed) {
+      _resyncs.add(
+        ChatResyncEvent._(
+          sessionId: session.sessionId,
+          generation: session.generation,
+          epoch: 0,
+          reason: strict ? 'binary_decode_error' : 'binary_decode_fallback',
+          droppedRetained: 0,
+          replaySupported: false,
+        ),
+      );
+    }
+    unawaited(_resyncAuth());
+    if (strict) {
+      _laneHalted = true;
+      _emit(
+        const TwitchEvent(
+          'chat_transport',
+          loading: false,
+          error: 'binary_decode_error',
+        ),
+      );
+      return;
+    }
+    _activeTransport = TwitchEventTransport.timerJsonFallback;
+    _emit(
+      const TwitchEvent(
+        'chat_transport',
+        loading: false,
+        error: 'binary_decode_fallback',
+      ),
+    );
+    _startPolling();
+  }
+
+  /// The rejected frame may have carried a credential change (refresh tokens
+  /// rotate): ask the core for its current credentials. `auth_snapshot` always
+  /// answers with them, and [_call] persists that echo.
+  Future<void> _resyncAuth() async {
+    try {
+      await _schedule('auth_snapshot', () => _call('auth_snapshot'));
+    } catch (_) {
+      // The next credential change, or dispose, persists them again.
     }
   }
 }

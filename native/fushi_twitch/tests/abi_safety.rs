@@ -1,5 +1,10 @@
-//! C ABI safety harness. Imports only the six exported `ftw_*` symbols (plus the process-wide
-//! audit counters and the audit-only commands when built with `--features ffi-audit`).
+//! C ABI safety harness. Imports only the ten exported `ftw_*` symbols (plus the process-wide
+//! audit counters and the audit-only commands when built with `--features ffi-audit`), and the
+//! public `codec` / `dart_port` modules to read what the binary lane and the doorbell deliver.
+//!
+//! ABI v2 (Milestone 1.5c) adds the `DartPort` doorbell and the `FTB1` binary poll next to the
+//! six v1 functions. The v1 half of this file is unchanged on purpose: it is the proof that a
+//! caller that only knows ABI v1 keeps working against the v2 library.
 //!
 //! Fast tests run on every pull request. `stress_10k_lifecycle_iterations` is `#[ignore]` and
 //! runs in the heavy validation workflow:
@@ -15,7 +20,13 @@
 //! The audit counters are process-wide, so every test takes one lock and the leak assertions
 //! compare a snapshot taken before and after the scenario.
 
-use fushi_twitch::{Worker, ftw_call, ftw_cancel, ftw_close, ftw_free, ftw_open, ftw_poll_events};
+use fushi_twitch::chat::TypedPollOutput;
+use fushi_twitch::codec::{self, PollAuthDelta};
+use fushi_twitch::dart_port::{DartCObject, PostCObjectFn};
+use fushi_twitch::{
+    Worker, ftw_attach_port, ftw_call, ftw_cancel, ftw_close, ftw_free, ftw_free_bin, ftw_open,
+    ftw_poll_events, ftw_poll_events_bin, ftw_rearm_events,
+};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,6 +107,65 @@ fn take_json(output: *mut c_char) -> Value {
     parsed
 }
 
+// ------------------------------------------------------------ the ABI v2 binary lane and doorbell
+
+/// Every `(port, value)` the fake `Dart_PostCObject` accepted, in order. Each test uses ports
+/// of its own, so one shared log is enough.
+static POSTED: Mutex<Vec<(i64, i64)>> = Mutex::new(Vec::new());
+
+/// A stand-in for `Dart_PostCObject`: a negative port is a port that was closed (the post is
+/// refused and nothing is recorded); any other port records the `int64` it was asked to post.
+unsafe extern "C" fn fake_post(port: i64, message: *mut DartCObject) -> bool {
+    if port < 0 {
+        return false;
+    }
+    // SAFETY: the library passes a pointer to a live message that it owns for the whole call, as
+    // `Dart_PostCObject` requires.
+    let message = unsafe { &*message };
+    let value = message.int64().unwrap_or(-1);
+    POSTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((port, value));
+    true
+}
+
+/// How many doorbell messages the fake accepted for `port`.
+fn posts_to(port: i64) -> usize {
+    POSTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|&&(posted_to, _)| posted_to == port)
+        .count()
+}
+
+/// `ftw_attach_port`: `1` when the port is attached, `0` otherwise (a detach, a null `post`, a
+/// zero `port`, or a worker that is null, closing, closed or never opened).
+fn attach_port(worker: *const Worker, post: Option<PostCObjectFn>, port: i64) -> u32 {
+    // SAFETY: `worker` is a registry token (or a made-up value) that is only looked up, and
+    // `post`, when present, is `fake_post`, which has the contract of `Dart_PostCObject`.
+    unsafe { ftw_attach_port(worker, post, port) }
+}
+
+fn rearm_events(worker: *const Worker) {
+    // SAFETY: `worker` is a registry token (or a made-up value) that is only looked up.
+    unsafe { ftw_rearm_events(worker) };
+}
+
+/// Copies a binary frame returned by the library out and releases it with the length that came
+/// with it.
+fn take_bin(frame: *mut u8, len: u64) -> Vec<u8> {
+    assert!(!frame.is_null(), "the library answered null");
+    let size = usize::try_from(len).expect("the length fits the address space");
+    // SAFETY: `frame` is non-null and was just returned by `ftw_poll_events_bin` as a live
+    // buffer of exactly `len` bytes that nobody has freed.
+    let copy = unsafe { std::slice::from_raw_parts(frame, size) }.to_vec();
+    // SAFETY: `frame` and `len` are exactly what the library returned, and it is freed once.
+    unsafe { ftw_free_bin(frame, len) };
+    copy
+}
+
 impl Handle {
     fn open() -> Self {
         let worker = ftw_open();
@@ -127,6 +197,31 @@ impl Handle {
             return None;
         }
         Some(take_json(output))
+    }
+
+    /// One `ftw_poll_events_bin`, copied out and released. `None` is the null answer of a
+    /// closing, closed or unknown worker, which must come with a zero length.
+    fn poll_bin_opt(&self, max: u32) -> Option<Vec<u8>> {
+        let mut len = u64::MAX;
+        // SAFETY: the handle is only looked up, never dereferenced; `len` is a live, aligned,
+        // writable `u64` for the duration of the call.
+        let frame = unsafe { ftw_poll_events_bin(self.0, max, &mut len) };
+        if frame.is_null() {
+            assert_eq!(len, 0, "a null answer reports a zero length");
+            return None;
+        }
+        Some(take_bin(frame, len))
+    }
+
+    fn poll_bin(&self, max: u32) -> Vec<u8> {
+        self.poll_bin_opt(max)
+            .expect("the binary poll answered null")
+    }
+
+    /// A binary poll decoded by the production codec: whatever the core emits must be a frame
+    /// its own decoder accepts.
+    fn poll_decoded(&self, max: u32) -> (TypedPollOutput, PollAuthDelta) {
+        codec::decode_poll(&self.poll_bin(max)).expect("the core emits valid frames")
     }
 
     /// Closes the worker now; the later `Drop` close is a no-op.
@@ -163,6 +258,7 @@ struct Audit {
     runtimes_requested: u64,
     runtimes_completed: u64,
     runtimes_unconfirmed: u64,
+    live_bin_buffers: u64,
 }
 
 #[cfg(feature = "ffi-audit")]
@@ -187,6 +283,7 @@ fn snapshot() -> Option<Audit> {
         runtimes_requested: field("totalRuntimeShutdownRequested"),
         runtimes_completed: field("totalRuntimeShutdownCompleted"),
         runtimes_unconfirmed: field("totalRuntimeShutdownUnconfirmed"),
+        live_bin_buffers: field("liveBinBuffers"),
     })
 }
 
@@ -226,6 +323,10 @@ fn audited<T>(label: &str, scenario: impl FnOnce() -> T) -> T {
         assert_eq!(
             after.draining_workers, before.draining_workers,
             "{label}: a worker left the registry but is still draining"
+        );
+        assert_eq!(
+            after.live_bin_buffers, before.live_bin_buffers,
+            "{label}: a binary frame was never freed"
         );
         assert_eq!(
             after.runtimes_unconfirmed, before.runtimes_unconfirmed,
@@ -273,7 +374,7 @@ fn null_arguments_return_data_and_the_asymmetry_is_documented_behaviour() {
         // `ftw_cancel` may name any id, live or not.
         ftw_cancel(u64::MAX, 7);
         ftw_cancel(0, 0);
-        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 2);
     });
 }
 
@@ -281,7 +382,7 @@ fn null_arguments_return_data_and_the_asymmetry_is_documented_behaviour() {
 fn closed_repeated_and_made_up_handles_are_answered_with_data_and_leave_nothing_behind() {
     audited("stale handles", || {
         let worker = Handle::open();
-        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 2);
         worker.close();
         // A closed handle: calls answer `closed`, polls answer null, closing again is a no-op,
         // also when several threads do it at once.
@@ -301,7 +402,7 @@ fn closed_repeated_and_made_up_handles_are_answered_with_data_and_leave_nothing_
         bogus.close();
         // Live workers are untouched by all of the above.
         let other = Handle::open();
-        assert_eq!(other.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(other.call(json!({"op": "init"}))["data"]["abi"], 2);
     });
 }
 
@@ -312,7 +413,7 @@ fn a_handle_is_a_plain_token_that_can_be_rebuilt_from_its_integer_value() {
     audited("rebuilt token", || {
         let worker = Handle::open();
         let rebuilt = Handle(std::ptr::without_provenance_mut::<Worker>(worker.0.addr()));
-        assert_eq!(rebuilt.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(rebuilt.call(json!({"op": "init"}))["data"]["abi"], 2);
         rebuilt.close();
         assert_eq!(worker.call(json!({"op": "init"}))["error"], "closed");
         assert!(worker.poll_opt(8).is_none());
@@ -450,7 +551,7 @@ fn malformed_buffers_behind_valid_pointers_are_recoverable() {
             assert_eq!(reply["error"], expected, "{name}: {reply}");
         }
         // The worker is still healthy afterwards.
-        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 2);
     });
 }
 
@@ -474,7 +575,7 @@ fn requests_over_eight_mebibytes_are_rejected_at_the_boundary() {
         );
         let over = worker.call_bytes(build(exact + 1));
         assert_eq!(over["error"], "size");
-        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+        assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 2);
     });
 }
 
@@ -639,6 +740,300 @@ fn channel_arguments_are_validated_before_any_network_and_leave_no_session() {
     });
 }
 
+// ------------------------------------------------- ABI v2: the binary lane and the doorbell
+
+#[test]
+fn the_v2_library_still_answers_a_caller_that_only_knows_abi_v1() {
+    audited("v1 caller", || {
+        let worker = Handle::open();
+        let init = worker.call(json!({"op": "init"}));
+        assert_eq!(init["data"]["abi"], 2);
+        // The new fields are additive: a v1 caller reads `abi` and nothing else.
+        assert_eq!(
+            init["data"]["capabilities"],
+            json!(["json_poll", "dart_port_v1", "ftb1_v1"])
+        );
+        assert_eq!(init["data"]["ftb1Version"], 1);
+        // The JSON lane keeps its v1 shape, with no port attached and nothing rearmed.
+        let poll = worker.poll(8);
+        assert!(poll["events"].is_array(), "{poll}");
+        assert!(poll["metrics"].is_object(), "{poll}");
+        assert!(poll["nextPollMs"].is_u64(), "{poll}");
+        assert!(poll["active"].is_boolean(), "{poll}");
+        worker.call(json!({"op": "configure", "clientId": "testclient123"}));
+        let restored = worker.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert!(restored["data"].is_object(), "{restored}");
+    });
+}
+
+#[test]
+fn the_binary_lane_answers_misuse_with_data_and_leaves_nothing_behind() {
+    audited("binary lane misuse", || {
+        let worker = Handle::open();
+        // A null worker, a made-up token and a closed one: null, with the length reset to zero.
+        let mut len = u64::MAX;
+        // SAFETY: a null worker is the documented recoverable misuse and is never read; `len`
+        // is a live, aligned, writable `u64`.
+        let frame = unsafe { ftw_poll_events_bin(std::ptr::null(), 8, &mut len) };
+        assert!(frame.is_null());
+        assert_eq!(len, 0, "the length is reset before anything can fail");
+        let bogus = Handle(made_up_handle());
+        assert!(bogus.poll_bin_opt(8).is_none());
+        let gone = Handle::open();
+        gone.close();
+        assert!(gone.poll_bin_opt(8).is_none());
+        // A null `out_len` is answered with null and written through never.
+        // SAFETY: a null `out_len` is the documented, handled case; the handle is only looked up.
+        let refused = unsafe { ftw_poll_events_bin(worker.0, 8, std::ptr::null_mut()) };
+        assert!(refused.is_null());
+
+        // Freeing null does nothing whatever the length.
+        // SAFETY: freeing null is a documented no-op.
+        unsafe { ftw_free_bin(std::ptr::null_mut(), 0) };
+        // SAFETY: freeing null is a documented no-op.
+        unsafe { ftw_free_bin(std::ptr::null_mut(), 128) };
+        // A zero length is refused before the pointer is looked at: the buffer stays intact and
+        // is then released with its real length.
+        let mut real_len = 0u64;
+        // SAFETY: the handle is only looked up; `real_len` is a live, aligned, writable `u64`.
+        let real = unsafe { ftw_poll_events_bin(worker.0, 8, &mut real_len) };
+        assert!(!real.is_null() && real_len >= codec::MIN_FRAME_BYTES as u64);
+        // SAFETY: a zero length is refused before the pointer is looked at.
+        unsafe { ftw_free_bin(real, 0) };
+        // SAFETY: `real` is still the live buffer of `real_len` bytes the library returned.
+        let magic = unsafe { std::slice::from_raw_parts(real, 4) }.to_vec();
+        assert_eq!(magic, b"FTB1");
+        // SAFETY: `real` and `real_len` are what the library returned, and it is freed once.
+        unsafe { ftw_free_bin(real, real_len) };
+
+        // The doorbell entry points treat the same stand-ins as no-ops, never as errors.
+        for target in [std::ptr::null(), made_up_handle().cast_const()] {
+            assert_eq!(attach_port(target, Some(fake_post), 9_500), 0);
+            assert_eq!(attach_port(target, None, 0), 0);
+            rearm_events(target);
+        }
+        gone.close();
+        assert_eq!(attach_port(gone.0, Some(fake_post), 9_500), 0);
+        rearm_events(gone.0);
+        assert_eq!(
+            posts_to(9_500),
+            0,
+            "nothing was attached, nothing was posted"
+        );
+        // The worker the misuse was aimed at is untouched.
+        assert!(worker.poll_decoded(8).0.events.is_empty());
+    });
+}
+
+#[test]
+fn an_idle_binary_poll_is_the_smallest_valid_frame_and_agrees_with_the_json_lane() {
+    audited("idle binary frame", || {
+        let worker = Handle::open();
+        let frame = worker.poll_bin(8);
+        assert_eq!(frame.len(), codec::MIN_FRAME_BYTES);
+        assert_eq!(&frame[..4], b"FTB1");
+        let (binary, auth) = codec::decode_poll(&frame).expect("a valid frame");
+        assert!(binary.events.is_empty());
+        assert!(!binary.active);
+        assert_eq!(auth, PollAuthDelta::Unchanged);
+        let json = worker.poll(8);
+        assert_eq!(json["active"], binary.active);
+        assert_eq!(json["events"].as_array().map(Vec::len), Some(0));
+        assert_eq!(
+            json["metrics"],
+            serde_json::to_value(&binary.metrics).expect("metrics serialize")
+        );
+    });
+}
+
+#[test]
+fn the_doorbell_follows_attach_rearm_detach_and_close_and_stays_silent_afterwards() {
+    audited("doorbell lifecycle", || {
+        let port = 9_501;
+        let worker = Handle::open();
+        worker.call(json!({"op": "configure", "clientId": "testclient123"}));
+        // `restore` of an unusable record clears the credentials: a credential change. Without a
+        // port nothing is posted.
+        worker.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(port), 0);
+        assert_eq!(attach_port(worker.0, Some(fake_post), port), 1);
+        // Attaching announces nothing by itself, and neither does a rearm with nothing pending
+        // (the envelope of the call above already consumed the change).
+        rearm_events(worker.0);
+        assert_eq!(posts_to(port), 0);
+
+        // A change rings the doorbell once, and further changes coalesce until it is rearmed.
+        worker.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(port), 1);
+        worker.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(port), 1, "coalesced while unacknowledged");
+        rearm_events(worker.0);
+        assert_eq!(posts_to(port), 1, "nothing is left, so the rearm is silent");
+        worker.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(port), 2, "rings again after the rearm");
+
+        // A detach stops the doorbell; a null post or a zero port is the same detach.
+        assert_eq!(attach_port(worker.0, None, 0), 0);
+        worker.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(port), 2, "no post after a detach");
+        assert_eq!(attach_port(worker.0, Some(fake_post), 0), 0);
+        // Attaching again starts over.
+        assert_eq!(attach_port(worker.0, Some(fake_post), port), 1);
+        worker.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(port), 3);
+
+        // Closing is final: nothing is posted afterwards and nothing can be attached.
+        worker.close();
+        let posted = posts_to(port);
+        assert_eq!(attach_port(worker.0, Some(fake_post), port), 0);
+        rearm_events(worker.0);
+        assert_eq!(
+            worker.call(json!({"op": "restore", "record": {"v": 9}}))["error"],
+            "closed"
+        );
+        assert!(worker.poll_bin_opt(8).is_none());
+        assert_eq!(posts_to(port), posted, "no post once ftw_close returned");
+    });
+}
+
+#[test]
+fn doorbells_belong_to_their_worker_and_a_new_attach_replaces_the_old_port() {
+    audited("doorbell ownership", || {
+        let (port_a, port_b, replacement) = (9_511, 9_512, 9_513);
+        let first = Handle::open();
+        let second = Handle::open();
+        for worker in [&first, &second] {
+            worker.call(json!({"op": "configure", "clientId": "testclient123"}));
+        }
+        assert_eq!(attach_port(first.0, Some(fake_post), port_a), 1);
+        assert_eq!(attach_port(second.0, Some(fake_post), port_b), 1);
+        first.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(port_a), 1);
+        assert_eq!(
+            posts_to(port_b),
+            0,
+            "another worker's change is not this one's"
+        );
+
+        // Attaching again replaces the port (and clears the coalescing state).
+        assert_eq!(attach_port(first.0, Some(fake_post), replacement), 1);
+        first.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(replacement), 1);
+        assert_eq!(posts_to(port_a), 1, "the old port hears nothing more");
+
+        // Closing one worker does not silence the other.
+        first.close();
+        second.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(port_b), 1);
+        assert_eq!(posts_to(replacement), 1);
+    });
+}
+
+#[test]
+fn a_closed_receive_port_is_survived_and_a_working_one_can_take_over() {
+    audited("dead port", || {
+        let worker = Handle::open();
+        worker.call(json!({"op": "configure", "clientId": "testclient123"}));
+        // A negative port is a closed port for the fake: every post is refused.
+        assert_eq!(attach_port(worker.0, Some(fake_post), -9_521), 1);
+        for _ in 0..5 {
+            let reply = worker.call(json!({"op": "restore", "record": {"v": 9}}));
+            assert!(reply["data"].is_object(), "{reply}");
+            assert!(worker.poll_decoded(8).0.events.is_empty());
+        }
+        assert_eq!(
+            posts_to(-9_521),
+            0,
+            "a refused post is dropped, never queued"
+        );
+        // Detaching and attaching a live port later works as usual.
+        assert_eq!(attach_port(worker.0, Some(fake_post), 9_522), 1);
+        worker.call(json!({"op": "restore", "record": {"v": 9}}));
+        assert_eq!(posts_to(9_522), 1);
+    });
+}
+
+#[test]
+fn closing_while_the_binary_lane_and_the_doorbell_are_busy_is_safe_and_posts_nothing_afterwards() {
+    audited("close vs the binary lane", || {
+        let port = 9_531;
+        let worker = Handle::open();
+        worker.call(json!({"op": "configure", "clientId": "testclient123"}));
+        assert_eq!(attach_port(worker.0, Some(fake_post), port), 1);
+        let frames = AtomicU64::new(0);
+        let calls = AtomicU64::new(0);
+        let refused = AtomicU64::new(0);
+        let posted_at_close = std::thread::scope(|scope| {
+            // Two pollers behave like Dart: poll, then rearm, again and again.
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let started = Instant::now();
+                    loop {
+                        assert!(started.elapsed() < Duration::from_secs(30), "never refused");
+                        match worker.poll_bin_opt(64) {
+                            Some(frame) => {
+                                codec::decode_poll(&frame).expect("the core emits valid frames");
+                                frames.fetch_add(1, Ordering::SeqCst);
+                                rearm_events(worker.0);
+                            }
+                            None => {
+                                refused.fetch_add(1, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            // One thread keeps swapping the port, and stops when an attach is refused for good.
+            scope.spawn(|| {
+                let started = Instant::now();
+                loop {
+                    assert!(started.elapsed() < Duration::from_secs(30), "never refused");
+                    if attach_port(worker.0, Some(fake_post), port) == 0 {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    attach_port(worker.0, None, 0);
+                }
+            });
+            // One thread makes the credential changes that ring the doorbell.
+            scope.spawn(|| {
+                let started = Instant::now();
+                loop {
+                    assert!(started.elapsed() < Duration::from_secs(30), "never refused");
+                    let reply = worker.call(json!({"op": "restore", "record": {"v": 9}}));
+                    if reply["error"] == "closed" {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    assert!(reply["data"].is_object(), "{reply}");
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let waited = Instant::now();
+            while frames.load(Ordering::SeqCst) == 0 || calls.load(Ordering::SeqCst) == 0 {
+                assert!(waited.elapsed() < Duration::from_secs(30), "no activity");
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            // The close races with everything above. When it returns, no wakeup may ever be
+            // posted again, even by a thread that was inside a call when it started.
+            worker.close();
+            posts_to(port)
+        });
+        assert_eq!(
+            refused.load(Ordering::SeqCst),
+            4,
+            "every thread saw the close"
+        );
+        assert_eq!(
+            posts_to(port),
+            posted_at_close,
+            "a post arrived after ftw_close returned"
+        );
+    });
+}
+
 #[cfg(not(feature = "ffi-audit"))]
 #[test]
 fn audit_and_panic_commands_do_not_exist_in_a_default_build() {
@@ -659,6 +1054,7 @@ fn audit_and_panic_commands_do_not_exist_in_a_default_build() {
 #[cfg(feature = "ffi-audit")]
 mod audit_build {
     use super::*;
+    use fushi_twitch::chat::HubEvent;
 
     /// Polls until the worker reports it is idle, returning every event in order.
     fn drain(worker: &Handle) -> Vec<Value> {
@@ -701,7 +1097,7 @@ mod audit_build {
             let worker = Handle::open();
             let during = snapshot().expect("audit build");
             assert_eq!(during.live_workers, before.live_workers + 1);
-            assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 1);
+            assert_eq!(worker.call(json!({"op": "init"}))["data"]["abi"], 2);
             drop(worker);
             let after = snapshot().expect("audit build");
             assert_eq!(after.live_workers, before.live_workers);
@@ -1031,6 +1427,239 @@ mod audit_build {
             assert_eq!(stats["data"]["uncleanDrops"], 0);
         });
     }
+
+    // ------------------------------------------------ ABI v2: the doorbell and the binary lane
+
+    /// The process-wide doorbell and binary-buffer counters, read through a probe worker that
+    /// stays open for the whole scenario.
+    #[derive(Debug, Clone, Copy)]
+    struct Counters {
+        posted: u64,
+        coalesced: u64,
+        failed: u64,
+        bin_allocs: u64,
+        bin_frees: u64,
+        live_bins: u64,
+    }
+
+    fn counters(probe: &Handle) -> Counters {
+        let stats = probe.call(json!({"op": "__audit_stats"}));
+        let field = |key: &str| {
+            stats["data"][key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("missing audit field {key}: {stats}"))
+        };
+        Counters {
+            posted: field("wakeupsPosted"),
+            coalesced: field("wakeupsCoalesced"),
+            failed: field("wakeupsPostFailed"),
+            bin_allocs: field("totalBinAllocs"),
+            bin_frees: field("totalBinFrees"),
+            live_bins: field("liveBinBuffers"),
+        }
+    }
+
+    /// Polls the binary lane until `done` says the hub is drained, returning every event in
+    /// order.
+    fn drain_bin_until(worker: &Handle, done: impl Fn(&TypedPollOutput) -> bool) -> Vec<HubEvent> {
+        let mut events = Vec::new();
+        for _ in 0..1_000 {
+            let (output, _) = worker.poll_decoded(64);
+            let idle = output.events.is_empty();
+            let finished = done(&output);
+            events.extend(output.events);
+            if finished {
+                return events;
+            }
+            if idle {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+        panic!("the hub never drained");
+    }
+
+    /// Polls until the queues are empty and no resync is latched.
+    fn drain_bin(worker: &Handle) -> Vec<HubEvent> {
+        drain_bin_until(worker, |output| {
+            output.metrics.queue_depth == 0 && !output.metrics.resync_required
+        })
+    }
+
+    fn item_count(events: &[HubEvent]) -> usize {
+        events
+            .iter()
+            .map(|event| match event {
+                HubEvent::ChatBatch { items, .. } => items.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_burst_rings_the_doorbell_once_and_a_rearm_announces_only_what_is_left() {
+        audited("doorbell burst", || {
+            let port = 9_541;
+            let probe = Handle::open();
+            let base = counters(&probe);
+            let worker = Handle::open();
+            assert_eq!(attach_port(worker.0, Some(fake_post), port), 1);
+            rearm_events(worker.0);
+            assert_eq!(posts_to(port), 0, "nothing is pending, nothing rings");
+
+            worker.call(json!({"op": "__audit_flood", "messages": 20, "retained": 2}));
+            assert_eq!(posts_to(port), 1, "twenty-two changes, one doorbell");
+            let burst = counters(&probe);
+            assert_eq!(burst.posted - base.posted, 1);
+            assert_eq!(burst.coalesced - base.coalesced, 21, "the rest coalesced");
+
+            // Dart drains everything that is there and rearms: silence while nothing is left...
+            assert_eq!(item_count(&drain_bin(&worker)), 22);
+            rearm_events(worker.0);
+            assert_eq!(posts_to(port), 1);
+            // ...and the next change rings again.
+            worker.call(json!({"op": "__audit_flood", "messages": 1, "offset": 100}));
+            assert_eq!(posts_to(port), 2);
+            // A rearm that finds work left announces it once, and then coalesces again.
+            rearm_events(worker.0);
+            assert_eq!(posts_to(port), 3);
+            worker.call(json!({"op": "__audit_flood", "messages": 5, "offset": 200}));
+            assert_eq!(posts_to(port), 3);
+            assert_eq!(item_count(&drain_bin(&worker)), 6);
+
+            let end = counters(&probe);
+            assert_eq!(end.posted - base.posted, 3);
+            assert_eq!(end.failed, base.failed, "no post was refused");
+        });
+    }
+
+    #[test]
+    fn a_resync_overflow_reaches_the_binary_lane_once_and_the_doorbell_survives_it() {
+        audited("binary resync", || {
+            let port = 9_542;
+            let worker = Handle::open();
+            let configured = worker.call(json!({"op": "configure", "retainedCapacity": 1024}));
+            assert!(configured["data"].is_object(), "{configured}");
+            assert_eq!(attach_port(worker.0, Some(fake_post), port), 1);
+
+            let flood = worker.call(json!({"op": "__audit_flood", "retained": 6000}));
+            assert_eq!(flood["data"]["generation"], 1);
+            assert_eq!(posts_to(port), 1, "the whole burst is one doorbell");
+            let events = drain_bin(&worker);
+            let resyncs = events
+                .iter()
+                .filter(|event| matches!(event, HubEvent::ResyncRequired { .. }))
+                .count();
+            assert_eq!(resyncs, 1, "one latch for the whole burst");
+            match &events[0] {
+                HubEvent::ResyncRequired {
+                    session_id,
+                    epoch,
+                    reason,
+                    dropped_retained,
+                    replay_supported,
+                    ..
+                } => {
+                    assert_eq!(session_id, "chat-1");
+                    assert_eq!(*epoch, 1);
+                    assert_eq!(reason, "retained_overflow");
+                    assert_eq!(*dropped_retained, 6000 - 1024);
+                    assert!(!replay_supported);
+                }
+                other => panic!("the resync leads the poll: {other:?}"),
+            }
+            assert_eq!(item_count(&events), 1024, "the newest 1024 survive");
+
+            // Everything is delivered and nothing is latched: the rearm is silent...
+            rearm_events(worker.0);
+            assert_eq!(posts_to(port), 1);
+            // ...and a second burst opens a second epoch and rings the doorbell again.
+            worker.call(json!({"op": "__audit_flood", "retained": 2000, "offset": 6000}));
+            assert_eq!(posts_to(port), 2);
+            let events = drain_bin(&worker);
+            let epochs: Vec<u64> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HubEvent::ResyncRequired { epoch, .. } => Some(*epoch),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(epochs, [2]);
+            // End the audit session so the worker goes idle.
+            worker.call(json!({"op": "__audit_flood", "end": true}));
+            let events = drain_bin_until(&worker, |output| !output.active);
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    HubEvent::Session { state, .. } if state == "closed"
+                )),
+                "the terminal closed event reaches the binary lane: {events:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn every_binary_buffer_is_counted_when_it_is_handed_out_and_when_it_is_released() {
+        audited("binary buffer accounting", || {
+            let probe = Handle::open();
+            let base = counters(&probe);
+            let worker = Handle::open();
+            for _ in 0..25 {
+                worker.poll_bin(8);
+            }
+            let polled = counters(&probe);
+            assert_eq!(polled.bin_allocs - base.bin_allocs, 25);
+            assert_eq!(polled.bin_frees - base.bin_frees, 25);
+            assert_eq!(polled.live_bins, base.live_bins);
+
+            // A refused poll hands out nothing.
+            let gone = Handle::open();
+            gone.close();
+            for _ in 0..10 {
+                assert!(gone.poll_bin_opt(8).is_none());
+            }
+            assert_eq!(counters(&probe).bin_allocs, polled.bin_allocs);
+
+            // A free the library refuses releases nothing and is not counted as a release.
+            let mut len = 0u64;
+            // SAFETY: the handle is only looked up; `len` is a live, aligned, writable `u64`.
+            let frame = unsafe { ftw_poll_events_bin(worker.0, 8, &mut len) };
+            assert!(!frame.is_null() && len > 0);
+            assert_eq!(counters(&probe).live_bins, base.live_bins + 1);
+            // SAFETY: a zero length is refused before the pointer is looked at.
+            unsafe { ftw_free_bin(frame, 0) };
+            // SAFETY: freeing null is a documented no-op.
+            unsafe { ftw_free_bin(std::ptr::null_mut(), len) };
+            assert_eq!(counters(&probe).live_bins, base.live_bins + 1);
+            // SAFETY: `frame` and `len` are what the library returned, and it is freed once.
+            unsafe { ftw_free_bin(frame, len) };
+            let end = counters(&probe);
+            assert_eq!(end.live_bins, base.live_bins);
+            assert_eq!(end.bin_allocs - base.bin_allocs, 26);
+            assert_eq!(end.bin_frees - base.bin_frees, 26);
+        });
+    }
+
+    #[test]
+    fn a_refused_post_is_counted_once_per_change_and_never_queued_or_retried() {
+        audited("refused posts", || {
+            let probe = Handle::open();
+            let base = counters(&probe);
+            let worker = Handle::open();
+            worker.call(json!({"op": "configure", "clientId": "testclient123"}));
+            // A negative port is a closed port for the fake: every post is refused.
+            assert_eq!(attach_port(worker.0, Some(fake_post), -9_543), 1);
+            for _ in 0..3 {
+                worker.call(json!({"op": "restore", "record": {"v": 9}}));
+            }
+            let end = counters(&probe);
+            assert_eq!(end.failed - base.failed, 3, "one failed attempt per change");
+            assert_eq!(end.posted, base.posted, "nothing was accepted");
+            assert_eq!(
+                end.coalesced, base.coalesced,
+                "a refusal frees the doorbell"
+            );
+        });
+    }
 }
 
 // --------------------------------------------------------------- subprocess-isolated misuse
@@ -1106,8 +1735,9 @@ fn stress_iterations() -> u64 {
         .unwrap_or(10_000)
 }
 
-/// 10,000 deterministic lifecycle iterations over open / call / poll / cancel / close /
-/// reopen, with a small pool of simultaneously live workers. Replay with the logged seed.
+/// 10,000 deterministic lifecycle iterations over open / call / poll (JSON and binary) / doorbell
+/// attach and detach / cancel / close / reopen, with a small pool of simultaneously live
+/// workers. Replay with the logged seed.
 #[test]
 #[ignore = "heavy: run by the stress-10k job"]
 fn stress_10k_lifecycle_iterations() {
@@ -1131,7 +1761,7 @@ fn stress_10k_lifecycle_iterations() {
                 opens += 1;
                 pool[slot] = Some((worker, id));
             }
-            Some((worker, id)) => match rng.below(8) {
+            Some((worker, id)) => match rng.below(10) {
                 0 => {
                     drop(worker);
                     closes += 1;
@@ -1184,6 +1814,31 @@ fn stress_10k_lifecycle_iterations() {
                     }
                     pool[slot] = Some((worker, id));
                 }
+                7 => {
+                    // The binary lane, the way Dart drives it: poll, then rearm.
+                    let (output, _) = worker.poll_decoded(16);
+                    assert!(output.events.len() <= 16, "iteration {iteration}");
+                    rearm_events(worker.0);
+                    pool[slot] = Some((worker, id));
+                }
+                8 => {
+                    // The doorbell: attach (or detach) a port, then make a credential change
+                    // that rings it. The fake accepts every post, so the log only grows.
+                    let port = 9_600 + slot as i64;
+                    if rng.below(4) == 0 {
+                        assert_eq!(attach_port(worker.0, None, 0), 0, "iteration {iteration}");
+                    } else {
+                        assert_eq!(
+                            attach_port(worker.0, Some(fake_post), port),
+                            1,
+                            "iteration {iteration}"
+                        );
+                    }
+                    worker.call(json!({"op": "configure", "clientId": "stressclient123"}));
+                    let reply = worker.call(json!({"op": "restore", "record": {"v": 9}}));
+                    assert!(reply["data"].is_object(), "iteration {iteration}: {reply}");
+                    pool[slot] = Some((worker, id));
+                }
                 _ => {
                     let reply = worker.call(json!({"op": "chat_metrics"}));
                     assert!(reply["data"].is_object(), "iteration {iteration}");
@@ -1207,5 +1862,9 @@ fn stress_10k_lifecycle_iterations() {
         assert_eq!(after.live_workers, before.live_workers, "workers leaked");
         assert_eq!(after.live_cstrings, before.live_cstrings, "strings leaked");
         assert_eq!(after.unclean_drops, before.unclean_drops, "unclean drops");
+        assert_eq!(
+            after.live_bin_buffers, before.live_bin_buffers,
+            "binary frames leaked"
+        );
     }
 }

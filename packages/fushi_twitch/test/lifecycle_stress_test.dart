@@ -10,6 +10,9 @@
 /// checked for leaks, otherwise the audit commands must be absent.
 /// `FUSHI_TWITCH_CRASH_STRESS_ITERS` sets the number of crash and recovery
 /// cycles of the crash stress test (default 20, or 50 with an audit build).
+/// The reopen and crash stress tests run once per event lane: the default
+/// (the coalesced DartPort doorbell and binary FTB1 frames with this library)
+/// and the timer-driven JSON poll.
 @Timeout(Duration(minutes: 10))
 library;
 
@@ -22,6 +25,8 @@ import 'dart:math';
 import 'package:ffi/ffi.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:test/test.dart';
+
+import 'support/describe.dart';
 
 final String? _library = Platform.environment['FUSHI_TWITCH_LIBRARY'];
 final Object _skip = _library == null
@@ -39,6 +44,12 @@ final String? _cliUrl = Platform.environment['FUSHI_TWITCH_CLI_WS_URL'];
 final int _iterations =
     int.tryParse(Platform.environment['FUSHI_TWITCH_STRESS_ITERS'] ?? '') ??
     100;
+
+/// The two lanes the stress tests cover: the default, and the explicit JSON one.
+const _lanes = [
+  TwitchEventTransport.auto,
+  TwitchEventTransport.timerJsonFallback,
+];
 final int _crashIterations =
     int.tryParse(
       Platform.environment['FUSHI_TWITCH_CRASH_STRESS_ITERS'] ?? '',
@@ -188,6 +199,7 @@ void main() {
         final after = _auditStats();
         expect(after['liveWorkers'], before['liveWorkers']);
         expect(after['liveCstrings'], before['liveCstrings']);
+        expect(after['liveBinBuffers'], before['liveBinBuffers']);
         expect(after['uncleanDrops'], before['uncleanDrops']);
       }
     });
@@ -355,6 +367,7 @@ void main() {
           final after = _auditStats();
           expect(after['liveWorkers'], before['liveWorkers']);
           expect(after['liveCstrings'], before['liveCstrings']);
+          expect(after['liveBinBuffers'], before['liveBinBuffers']);
           expect(after['uncleanDrops'], before['uncleanDrops']);
         }
       },
@@ -450,81 +463,87 @@ void main() {
   });
 
   group('reopen stress', skip: _skip, () {
-    test(
-      'repeated open, switch, call, poll, cancel and close cycles stay clean',
-      timeout: Timeout(Duration(minutes: _iterations > 200 ? 45 : 10)),
-      () async {
-        final env = await _Env.start();
-        final rng = Random(_seed);
-        {
-          // One real login; every cycle below restores it from the vault.
-          final seedClient = env.client();
-          await seedClient.initialize();
-          await _signIn(seedClient);
-          await seedClient.dispose();
-          expect(seedClient.teardownConfirmed, isTrue);
-        }
-        final before = _auditBuild ? _auditStats() : null;
-
-        for (var i = 0; i < _iterations; i++) {
-          final client = env.client(grace: const Duration(seconds: 10));
-          final scenario = rng.nextInt(5);
-          try {
-            await client.initialize();
-            switch (scenario) {
-              case 0:
-                break;
-              case 1:
-                await client.joinChat('somechannel');
-                await client.joinChat('otherchan');
-              case 2:
-                await client.joinChat('somechannel');
-                await client.injectSyntheticChat(1 + rng.nextInt(200));
-                await Future<void>.delayed(
-                  Duration(milliseconds: rng.nextInt(60)),
-                );
-                client.cancel();
-              case 3:
-                await client.joinChat('somechannel');
-                await client.leaveChat();
-                await client.joinChat('otherchan');
-              default:
-                final reads = [
-                  for (var n = 0; n < 3; n++)
-                    client.currentUser().then<void>(
-                      (_) {},
-                      onError: (Object error) {
-                        expect(error, isA<TwitchException>());
-                      },
-                    ),
-                ];
-                client.cancel();
-                await Future.wait(reads);
-            }
-          } finally {
-            await client.dispose();
+    for (final lane in _lanes)
+      test(
+        'repeated open, switch, call, poll, cancel and close cycles stay clean '
+        '[${lane.name}]',
+        timeout: Timeout(Duration(minutes: _iterations > 200 ? 45 : 10)),
+        () async {
+          final env = await _Env.start();
+          final rng = Random(_seed);
+          {
+            // One real login; every cycle below restores it from the vault.
+            final seedClient = env.client();
+            await seedClient.initialize();
+            await _signIn(seedClient);
+            await seedClient.dispose();
+            expect(seedClient.teardownConfirmed, isTrue);
           }
-          expect(
-            client.bridgeState,
-            BridgeLifecycleState.closed,
-            reason: 'cycle $i, scenario $scenario',
-          );
-          expect(client.teardownConfirmed, isTrue, reason: 'cycle $i');
-          expect(client.closeTimedOut, isFalse, reason: 'cycle $i');
-          expect(client.workerCrashed, isFalse, reason: 'cycle $i');
-          if ((i + 1) % 100 == 0) print('lifecycle cycles done: ${i + 1}');
-        }
+          final before = _auditBuild ? _auditStats() : null;
 
-        if (before != null) {
-          final after = _auditStats();
-          // Both snapshots include their own probe worker, so the difference
-          // is exactly what the cycles leaked.
-          expect(after['liveWorkers'], before['liveWorkers']);
-          expect(after['liveCstrings'], before['liveCstrings']);
-          expect(after['uncleanDrops'], before['uncleanDrops']);
-        }
-      },
-    );
+          for (var i = 0; i < _iterations; i++) {
+            final client = env.client(
+              grace: const Duration(seconds: 10),
+              eventTransport: lane,
+            );
+            final scenario = rng.nextInt(5);
+            try {
+              await client.initialize();
+              switch (scenario) {
+                case 0:
+                  break;
+                case 1:
+                  await client.joinChat('somechannel');
+                  await client.joinChat('otherchan');
+                case 2:
+                  await client.joinChat('somechannel');
+                  await client.injectSyntheticChat(1 + rng.nextInt(200));
+                  await Future<void>.delayed(
+                    Duration(milliseconds: rng.nextInt(60)),
+                  );
+                  client.cancel();
+                case 3:
+                  await client.joinChat('somechannel');
+                  await client.leaveChat();
+                  await client.joinChat('otherchan');
+                default:
+                  final reads = [
+                    for (var n = 0; n < 3; n++)
+                      client.currentUser().then<void>(
+                        (_) {},
+                        onError: (Object error) {
+                          expect(error, isA<TwitchException>());
+                        },
+                      ),
+                  ];
+                  client.cancel();
+                  await Future.wait(reads);
+              }
+            } finally {
+              await client.dispose();
+            }
+            expect(
+              client.bridgeState,
+              BridgeLifecycleState.closed,
+              reason: 'cycle $i, scenario $scenario',
+            );
+            expect(client.teardownConfirmed, isTrue, reason: 'cycle $i');
+            expect(client.closeTimedOut, isFalse, reason: 'cycle $i');
+            expect(client.workerCrashed, isFalse, reason: 'cycle $i');
+            if ((i + 1) % 100 == 0) print('lifecycle cycles done: ${i + 1}');
+          }
+
+          if (before != null) {
+            final after = _auditStats();
+            // Both snapshots include their own probe worker, so the difference
+            // is exactly what the cycles leaked.
+            expect(after['liveWorkers'], before['liveWorkers']);
+            expect(after['liveCstrings'], before['liveCstrings']);
+            expect(after['liveBinBuffers'], before['liveBinBuffers']);
+            expect(after['uncleanDrops'], before['uncleanDrops']);
+          }
+        },
+      );
   });
 
   group('handle ownership and bounded retirement', skip: _skip, () {
@@ -732,183 +751,188 @@ void main() {
   });
 
   group('crash stress', skip: _skip, () {
-    test(
-      'repeated pre-hello and in-session crashes recover, deliver and leak '
-      'neither handles, sockets, threads nor memory',
-      timeout: const Timeout(Duration(minutes: 30)),
-      () async {
-        final env = await _Env.start();
-        {
-          final seedClient = env.client();
-          await seedClient.initialize();
-          await _signIn(seedClient);
-          await seedClient.dispose();
-          expect(seedClient.teardownConfirmed, isTrue);
-        }
-        final probe = _auditBuild ? _Probe.open() : null;
-        addTearDown(() => probe?.close());
-        final before = probe?.stats() ?? const <String, dynamic>{};
-        final client = env.client();
-        addTearDown(client.dispose);
-        final tap = _Tap(client);
-        const warmupCycle = 4;
-        int? warmupThreads;
-        double? warmupRss;
-        var crashes = 0, connected = 0, delivered = 0;
-
-        Future<void> deliverOnSuccessor(String id) async {
-          final sockets = env.mock.sockets.length;
-          await client.joinChat('somechannel');
-          await _until(
-            () => env.mock.sockets.length == sockets + 1,
-            reason: '$id: EventSub socket of the successor',
-          );
-          connected++;
-          await _until(
-            () =>
-                tap.sessions.where((e) => e.state == 'connected').length >=
-                connected,
-            reason: '$id: connected',
-          );
-          env.mock.sockets.last.add(jsonEncode(_chat(id, 'alive $id')));
-          await _until(
-            () => tap.messages.any((m) => m.id == id),
-            reason: '$id: message through the successor',
-          );
-          delivered++;
-        }
-
-        await client.initialize();
-        for (var i = 0; i < _crashIterations; i++) {
-          // A live session on the current worker, proven by a delivery.
-          await deliverOnSuccessor('c$i-live');
-          if (i == warmupCycle) {
-            warmupThreads = _osThreads();
-            warmupRss = _rssMiB();
+    for (final lane in _lanes)
+      test(
+        'repeated pre-hello and in-session crashes recover, deliver and leak '
+        'neither handles, sockets, threads nor memory [${lane.name}]',
+        timeout: const Timeout(Duration(minutes: 30)),
+        () async {
+          final env = await _Env.start();
+          {
+            final seedClient = env.client();
+            await seedClient.initialize();
+            await _signIn(seedClient);
+            await seedClient.dispose();
+            expect(seedClient.teardownConfirmed, isTrue);
           }
-          // Crash 1: the worker dies in the middle of the session.
-          await client.debugTerminateWorkerForTest().timeout(
-            const Duration(seconds: 30),
-          );
-          crashes++;
-          expect(
-            client.bridgeState,
-            BridgeLifecycleState.crashed,
-            reason: '#$i',
-          );
-          if (i.isEven) {
-            // Crash 2: its replacement is killed before it ran a single line.
-            client.debugPauseNextWorkerBeforeHelloForTest();
-            final init = _fails(client.initialize());
-            await client.debugWaitForWorkerSpawnedForTest();
+          final probe = _auditBuild ? _Probe.open() : null;
+          addTearDown(() => probe?.close());
+          final before = probe?.stats() ?? const <String, dynamic>{};
+          final client = env.client(eventTransport: lane);
+          addTearDown(client.dispose);
+          final tap = _Tap(client);
+          const warmupCycle = 4;
+          int? warmupThreads;
+          double? warmupRss;
+          var crashes = 0, connected = 0, delivered = 0;
+
+          Future<void> deliverOnSuccessor(String id) async {
+            final sockets = env.mock.sockets.length;
+            await client.joinChat('somechannel');
+            await _until(
+              () => env.mock.sockets.length == sockets + 1,
+              reason: '$id: EventSub socket of the successor',
+            );
+            connected++;
+            await _until(
+              () =>
+                  tap.sessions.where((e) => e.state == 'connected').length >=
+                  connected,
+              reason: '$id: connected',
+            );
+            env.mock.sockets.last.add(jsonEncode(_chat(id, 'alive $id')));
+            await _until(
+              () => tap.messages.any((m) => m.id == id),
+              reason: '$id: message through the successor',
+            );
+            delivered++;
+          }
+
+          await client.initialize();
+          for (var i = 0; i < _crashIterations; i++) {
+            // A live session on the current worker, proven by a delivery.
+            await deliverOnSuccessor('c$i-live');
+            if (i == warmupCycle) {
+              warmupThreads = _osThreads();
+              warmupRss = _rssMiB();
+            }
+            // Crash 1: the worker dies in the middle of the session.
             await client.debugTerminateWorkerForTest().timeout(
               const Duration(seconds: 30),
             );
             crashes++;
             expect(
-              (await init.timeout(const Duration(seconds: 30))).code,
-              'worker_crashed',
-              reason: '#$i pre-hello',
+              client.bridgeState,
+              BridgeLifecycleState.crashed,
+              reason: '#$i',
+            );
+            if (i.isEven) {
+              // Crash 2: its replacement is killed before it ran a single line.
+              client.debugPauseNextWorkerBeforeHelloForTest();
+              final init = _fails(client.initialize());
+              await client.debugWaitForWorkerSpawnedForTest();
+              await client.debugTerminateWorkerForTest().timeout(
+                const Duration(seconds: 30),
+              );
+              crashes++;
+              expect(
+                (await init.timeout(const Duration(seconds: 30))).code,
+                'worker_crashed',
+                reason: '#$i pre-hello',
+              );
+            }
+            await client.initialize();
+            expect(
+              client.bridgeState,
+              BridgeLifecycleState.open,
+              reason: '#$i',
+            );
+            expect(
+              client.authenticated,
+              isTrue,
+              reason: 'restored from the vault',
+            );
+            expect(client.crashCount, crashes, reason: '#$i');
+            expect(client.pendingRetiredBridges, 0, reason: '#$i');
+          }
+          await deliverOnSuccessor('final');
+          await client.dispose();
+
+          expect(client.pendingRetiredBridges, 0);
+          expect(client.workerCrashed, isTrue);
+          expect(client.crashCount, crashes);
+          expect(client.reclaimedCrashCount, crashes);
+          expect(client.crashReclaimed, isTrue);
+          expect(
+            client.teardownConfirmed,
+            isFalse,
+            reason: 'crashed workers never confirmed their close',
+          );
+          expect(client.closeTimedOut, isFalse);
+          expect(client.overflowedRetiredBridges, 0);
+          expect(delivered, _crashIterations + 1);
+          expect(tap.messages.map((m) => m.id).toSet(), hasLength(delivered));
+          expect(client.staleEventsDropped, 0);
+
+          // Every EventSub socket the mock accepted, across all the crashes, was
+          // closed by the core that owned it.
+          await _until(
+            () => env.mock.sockets.every(
+              (socket) =>
+                  socket.closeCode != null ||
+                  socket.readyState == WebSocket.closed,
+            ),
+            timeout: const Duration(seconds: 30),
+            reason: 'every EventSub socket to be closed',
+          );
+          final open = env.mock.sockets
+              .where(
+                (s) => s.closeCode == null && s.readyState != WebSocket.closed,
+              )
+              .length;
+          print(
+            'crash stress: iterations=$_crashIterations crashes=$crashes '
+            'sockets=${env.mock.sockets.length} stillOpen=$open',
+          );
+          expect(open, 0);
+          expect(env.mock.sockets.length, delivered);
+
+          if (probe != null) {
+            // One native handle per start that got as far as `ftw_open`: the
+            // initial one, every crash recovery and every pre-hello attempt.
+            final after = probe.stats();
+            expect(_delta(after, before, 'totalRuntimesBuilt'), greaterThan(0));
+            _expectNothingLeft(
+              before,
+              after,
+              handles: _delta(after, before, 'totalRuntimesBuilt'),
+              reason: 'crash stress',
             );
           }
-          await client.initialize();
-          expect(client.bridgeState, BridgeLifecycleState.open, reason: '#$i');
-          expect(
-            client.authenticated,
-            isTrue,
-            reason: 'restored from the vault',
-          );
-          expect(client.crashCount, crashes, reason: '#$i');
-          expect(client.pendingRetiredBridges, 0, reason: '#$i');
-        }
-        await deliverOnSuccessor('final');
-        await client.dispose();
 
-        expect(client.pendingRetiredBridges, 0);
-        expect(client.workerCrashed, isTrue);
-        expect(client.crashCount, crashes);
-        expect(client.reclaimedCrashCount, crashes);
-        expect(client.crashReclaimed, isTrue);
-        expect(
-          client.teardownConfirmed,
-          isFalse,
-          reason: 'crashed workers never confirmed their close',
-        );
-        expect(client.closeTimedOut, isFalse);
-        expect(client.overflowedRetiredBridges, 0);
-        expect(delivered, _crashIterations + 1);
-        expect(tap.messages.map((m) => m.id).toSet(), hasLength(delivered));
-        expect(client.staleEventsDropped, 0);
-
-        // Every EventSub socket the mock accepted, across all the crashes, was
-        // closed by the core that owned it.
-        await _until(
-          () => env.mock.sockets.every(
-            (socket) =>
-                socket.closeCode != null ||
-                socket.readyState == WebSocket.closed,
-          ),
-          timeout: const Duration(seconds: 30),
-          reason: 'every EventSub socket to be closed',
-        );
-        final open = env.mock.sockets
-            .where(
-              (s) => s.closeCode == null && s.readyState != WebSocket.closed,
-            )
-            .length;
-        print(
-          'crash stress: iterations=$_crashIterations crashes=$crashes '
-          'sockets=${env.mock.sockets.length} stillOpen=$open',
-        );
-        expect(open, 0);
-        expect(env.mock.sockets.length, delivered);
-
-        if (probe != null) {
-          // One native handle per start that got as far as `ftw_open`: the
-          // initial one, every crash recovery and every pre-hello attempt.
-          final after = probe.stats();
-          expect(_delta(after, before, 'totalRuntimesBuilt'), greaterThan(0));
-          _expectNothingLeft(
-            before,
-            after,
-            handles: _delta(after, before, 'totalRuntimesBuilt'),
-            reason: 'crash stress',
-          );
-        }
-
-        // Resource trend: sampled after warm-up and after everything is torn
-        // down, with a bounded settle for threads that are on their way out.
-        final startThreads = warmupThreads;
-        if (startThreads != null) {
-          var endThreads = _osThreads()!;
-          final clock = Stopwatch()..start();
-          while (endThreads > startThreads + 4 &&
-              clock.elapsed < const Duration(seconds: 5)) {
-            await Future<void>.delayed(const Duration(milliseconds: 100));
-            endThreads = _osThreads()!;
+          // Resource trend: sampled after warm-up and after everything is torn
+          // down, with a bounded settle for threads that are on their way out.
+          final startThreads = warmupThreads;
+          if (startThreads != null) {
+            var endThreads = _osThreads()!;
+            final clock = Stopwatch()..start();
+            while (endThreads > startThreads + 4 &&
+                clock.elapsed < const Duration(seconds: 5)) {
+              await Future<void>.delayed(const Duration(milliseconds: 100));
+              endThreads = _osThreads()!;
+            }
+            print(
+              'crash stress OS threads: warmup=$startThreads end=$endThreads',
+            );
+            expect(endThreads, lessThanOrEqualTo(startThreads + 4));
+          } else {
+            print(
+              'crash stress OS threads: not sampled (needs Linux and '
+              'more than $warmupCycle iterations)',
+            );
           }
-          print(
-            'crash stress OS threads: warmup=$startThreads end=$endThreads',
-          );
-          expect(endThreads, lessThanOrEqualTo(startThreads + 4));
-        } else {
-          print(
-            'crash stress OS threads: not sampled (needs Linux and '
-            'more than $warmupCycle iterations)',
-          );
-        }
-        final startRss = warmupRss;
-        final endRss = _rssMiB();
-        if (startRss != null) {
-          print(
-            'crash stress RSS MiB: warmup=${startRss.toStringAsFixed(1)} '
-            'end=${endRss.toStringAsFixed(1)} '
-            'growth=${(endRss - startRss).toStringAsFixed(1)}',
-          );
-          expect(endRss - startRss, lessThan(64));
-        }
-      },
-    );
+          final startRss = warmupRss;
+          final endRss = _rssMiB();
+          if (startRss != null) {
+            print(
+              'crash stress RSS MiB: warmup=${startRss.toStringAsFixed(1)} '
+              'end=${endRss.toStringAsFixed(1)} '
+              'growth=${(endRss - startRss).toStringAsFixed(1)}',
+            );
+            expect(endRss - startRss, lessThan(64));
+          }
+        },
+      );
   });
 
   group(
@@ -1002,6 +1026,13 @@ void main() {
             'totalRuntimeShutdownUnconfirmed',
             'backgroundRuntimeDrops',
             'liveRuntimeThreads',
+            'liveBinBuffers',
+            'totalBinAllocs',
+            'totalBinFrees',
+            'wakeupsPosted',
+            'wakeupsCoalesced',
+            'wakeupsPostFailed',
+            'wakeupsSuppressedClosed',
           ]),
         );
         expect(stats['liveWorkers'], greaterThanOrEqualTo(1));
@@ -1012,8 +1043,529 @@ void main() {
     test('a bare handle answers init with the expected abi', () {
       final reply = _rawCall({'op': 'init'});
       expect(reply['error'], isNull);
-      expect((reply['data'] as Map)['abi'], 1);
+      final data = (reply['data'] as Map).cast<String, dynamic>();
+      expect(data['abi'], 2);
+      expect(
+        data['capabilities'],
+        containsAll(<String>['json_poll', 'dart_port_v1', 'ftb1_v1']),
+      );
+      expect(data['ftb1Version'], 1);
     });
+
+    test('the library exports the four ABI v2 entry points next to the six of '
+        'ABI v1', () {
+      final lib = DynamicLibrary.open(_library!);
+      for (final symbol in const [
+        'ftw_open',
+        'ftw_call',
+        'ftw_poll_events',
+        'ftw_free',
+        'ftw_cancel',
+        'ftw_close',
+        'ftw_attach_port',
+        'ftw_rearm_events',
+        'ftw_poll_events_bin',
+        'ftw_free_bin',
+      ]) {
+        expect(lib.providesSymbol(symbol), isTrue, reason: symbol);
+      }
+    });
+
+    test('a binary poll of an idle handle is the smallest valid frame and the '
+        'Dart decoder reads what the Rust encoder wrote', () {
+      final lib = DynamicLibrary.open(_library!);
+      final open = lib
+          .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
+            'ftw_open',
+          );
+      final close = lib
+          .lookupFunction<
+            Void Function(Pointer<Void>),
+            void Function(Pointer<Void>)
+          >('ftw_close');
+      final pollBin = lib
+          .lookupFunction<
+            Pointer<Uint8> Function(Pointer<Void>, Uint32, Pointer<Uint64>),
+            Pointer<Uint8> Function(Pointer<Void>, int, Pointer<Uint64>)
+          >('ftw_poll_events_bin');
+      final freeBin = lib
+          .lookupFunction<
+            Void Function(Pointer<Uint8>, Uint64),
+            void Function(Pointer<Uint8>, int)
+          >('ftw_free_bin');
+      final handle = open();
+      final length = calloc<Uint64>();
+      try {
+        final frame = pollBin(handle, 64, length);
+        expect(frame.address, isNot(0));
+        final bytes = copyNativeBytes(frame, length.value);
+        freeBin(frame, length.value);
+        expect(bytes.length, ftb1MinFrameBytes);
+        final poll = decodeFtb1Poll(bytes);
+        expect(poll.events, isEmpty);
+        expect(poll.eventCount, 0);
+        expect(poll.auth, Ftb1AuthDelta.unchanged);
+        expect(poll.authRecord, isNull);
+        expect(poll.metrics.queueDepth, 0);
+        expect(poll.metrics.resyncRequired, isFalse);
+        // Misuse is answered with data, never with a crash: a made up handle
+        // gets no frame and a zero length.
+        final none = pollBin(
+          Pointer<Void>.fromAddress(0x7EAD0000BEEF),
+          64,
+          length,
+        );
+        expect(none.address, 0);
+        expect(length.value, 0);
+      } finally {
+        calloc.free(length);
+        close(handle);
+      }
+    });
+  });
+
+  group('event transport', skip: _skip, () {
+    test('the default client takes the binary lane and an idle chat wakes '
+        'nobody', () async {
+      final env = await _Env.start();
+      final client = env.client();
+      addTearDown(client.dispose);
+      final tap = _Tap(client);
+      expect(
+        client.activeEventTransport,
+        TwitchEventTransport.auto,
+        reason: 'nothing is settled before initialize',
+      );
+      await client.initialize();
+      expect(client.negotiatedAbi, 2);
+      expect(client.activeEventTransport, TwitchEventTransport.dartPortBinary);
+      expect(client.usingFallbackTransport, isFalse);
+      await _signIn(client);
+      await client.joinChat('somechannel');
+      await _until(
+        () => tap.sessions.any((e) => e.state == 'connected'),
+        reason: 'connected',
+      );
+      expect(await client.injectSyntheticChat(300), 300);
+      await _until(
+        () => tap.messages.length == 300,
+        reason: 'all 300 messages',
+      );
+      expect(client.binaryDecodeFailures, 0);
+      expect(client.binaryPolls, greaterThan(0));
+      expect(client.wakeupsHandled, greaterThan(0));
+      expect(client.staleEventsDropped, 0);
+
+      // Nothing is queued: a doorbell lane stays silent, where a timer would
+      // keep polling.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final polls = client.binaryPolls;
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      expect(client.binaryPolls, polls);
+    });
+
+    test(
+      'an explicit JSON lane never touches the binary entry points',
+      () async {
+        final env = await _Env.start();
+        final client = env.client(
+          eventTransport: TwitchEventTransport.timerJsonFallback,
+        );
+        addTearDown(client.dispose);
+        final tap = _Tap(client);
+        await client.initialize();
+        expect(client.negotiatedAbi, 2);
+        expect(
+          client.activeEventTransport,
+          TwitchEventTransport.timerJsonFallback,
+        );
+        expect(client.usingFallbackTransport, isTrue);
+        await _signIn(client);
+        await client.joinChat('somechannel');
+        expect(await client.injectSyntheticChat(100), 100);
+        await _until(() => tap.messages.length == 100, reason: '100 messages');
+        expect(client.binaryPolls, 0);
+        expect(client.wakeupsHandled, 0);
+        expect(client.binaryDecodeFailures, 0);
+      },
+    );
+
+    test('a required binary lane works against this library', () async {
+      final env = await _Env.start();
+      final client = env.client(
+        eventTransport: TwitchEventTransport.dartPortBinary,
+      );
+      addTearDown(client.dispose);
+      final tap = _Tap(client);
+      await client.initialize();
+      expect(client.activeEventTransport, TwitchEventTransport.dartPortBinary);
+      await _signIn(client);
+      await client.joinChat('somechannel');
+      expect(await client.injectSyntheticChat(50), 50);
+      await _until(() => tap.messages.length == 50, reason: '50 messages');
+      expect(client.binaryPolls, greaterThan(0));
+    });
+
+    test(
+      'both lanes deliver identical messages for the same traffic',
+      () async {
+        final env = await _signedInEnv();
+        final seen = <TwitchEventTransport, Map<String, String>>{};
+        for (final lane in _lanes) {
+          final client = env.client(eventTransport: lane);
+          final tap = _Tap(client);
+          try {
+            await client.initialize();
+            await client.joinChat('somechannel');
+            expect(await client.injectSyntheticChat(400), 400);
+            await _until(
+              () => tap.messages.length == 400,
+              reason: '400 messages on ${lane.name}',
+            );
+            seen[lane] = {
+              for (final message in tap.messages)
+                message.id: describeMessage(message),
+            };
+            expect(
+              tap.messages.any((m) => m.fragments.length > 1),
+              isTrue,
+              reason: 'the corpus carries emotes, mentions and links',
+            );
+          } finally {
+            await client.dispose();
+          }
+        }
+        final binary = seen[TwitchEventTransport.auto]!;
+        final json = seen[TwitchEventTransport.timerJsonFallback]!;
+        expect(binary.length, 400);
+        expect(binary.keys.toSet(), json.keys.toSet());
+        for (final id in binary.keys) {
+          expect(binary[id], json[id], reason: id);
+        }
+      },
+    );
+
+    test('every ABI the bridge may meet is served or turned away, and a '
+        'handle that was opened is always closed', () async {
+      final env = await _signedInEnv();
+      final probe = _auditBuild ? _Probe.open() : null;
+      addTearDown(() => probe?.close());
+      final before = probe?.stats() ?? const <String, dynamic>{};
+      var handles = 0;
+
+      Future<void> serves({
+        required String label,
+        required int abi,
+        required bool hide,
+      }) async {
+        final client = env.client();
+        final tap = _Tap(client);
+        if (abi != 2) client.debugOverrideNegotiatedAbiForTest(abi);
+        if (hide) client.debugHideBinaryEntryPointsForTest();
+        try {
+          await client.initialize();
+          handles++;
+          expect(client.negotiatedAbi, abi, reason: label);
+          expect(
+            client.activeEventTransport,
+            TwitchEventTransport.timerJsonFallback,
+            reason: label,
+          );
+          expect(client.usingFallbackTransport, isTrue, reason: label);
+          await client.joinChat('somechannel');
+          expect(await client.injectSyntheticChat(20), 20);
+          await _until(
+            () => tap.messages.length == 20,
+            reason: '$label: 20 messages on the JSON lane',
+          );
+          expect(client.binaryPolls, 0, reason: label);
+        } finally {
+          await client.dispose();
+        }
+        expect(client.teardownConfirmed, isTrue, reason: label);
+        expect(client.closeTimedOut, isFalse, reason: label);
+      }
+
+      Future<void> refuses({
+        required String label,
+        required TwitchEventTransport transport,
+        int? abi,
+        bool hide = false,
+        required bool opensHandle,
+      }) async {
+        final client = env.client(eventTransport: transport);
+        if (abi != null) client.debugOverrideNegotiatedAbiForTest(abi);
+        if (hide) client.debugHideBinaryEntryPointsForTest();
+        try {
+          expect(
+            (await _fails(client.initialize())).code,
+            'abi',
+            reason: label,
+          );
+          if (opensHandle) handles++;
+          expect(client.bridgeState, isNot(BridgeLifecycleState.open));
+        } finally {
+          await client.dispose();
+        }
+        expect(client.teardownConfirmed, isTrue, reason: label);
+        expect(client.closeTimedOut, isFalse, reason: label);
+        expect(client.workerCrashed, isFalse, reason: label);
+      }
+
+      // A library of ABI 1 (and one that merely lacks the new entry points):
+      // `auto` serves it on the JSON lane.
+      await serves(label: 'abi 1, no entry points', abi: 1, hide: true);
+      await serves(label: 'abi 2, no entry points', abi: 2, hide: true);
+      await serves(label: 'abi 1', abi: 1, hide: false);
+      // Insisting on the binary lane against such a library fails with `abi`:
+      // before `ftw_open` when the entry points are missing, after the handle
+      // was opened (and closed again) when only `init` says no.
+      await refuses(
+        label: 'required binary lane, no entry points',
+        transport: TwitchEventTransport.dartPortBinary,
+        hide: true,
+        opensHandle: false,
+      );
+      await refuses(
+        label: 'required binary lane, abi 1',
+        transport: TwitchEventTransport.dartPortBinary,
+        abi: 1,
+        opensHandle: true,
+      );
+      // A version this bridge does not know is never served, on any lane.
+      for (final transport in TwitchEventTransport.values) {
+        for (final unknown in const [0, 3, 99]) {
+          await refuses(
+            label: 'abi $unknown on ${transport.name}',
+            transport: transport,
+            abi: unknown,
+            opensHandle: true,
+          );
+        }
+      }
+      if (probe != null) {
+        _expectNothingLeft(
+          before,
+          probe.stats(),
+          handles: handles,
+          reason: 'abi matrix',
+        );
+      }
+    });
+
+    test('a doorbell the library refuses leaves the JSON lane, or fails a '
+        'required binary lane without leaking', () async {
+      final env = await _Env.start();
+      final probe = _auditBuild ? _Probe.open() : null;
+      addTearDown(() => probe?.close());
+      final before = probe?.stats() ?? const <String, dynamic>{};
+
+      final auto = env.client();
+      final tap = _Tap(auto);
+      auto.debugFailNextAttachPortForTest();
+      await auto.initialize();
+      expect(auto.activeEventTransport, TwitchEventTransport.timerJsonFallback);
+      expect(auto.negotiatedAbi, 2);
+      await _signIn(auto);
+      await auto.joinChat('somechannel');
+      expect(await auto.injectSyntheticChat(30), 30);
+      await _until(() => tap.messages.length == 30, reason: '30 messages');
+      expect(auto.binaryPolls, 0);
+      await auto.dispose();
+
+      final strict = env.client(
+        eventTransport: TwitchEventTransport.dartPortBinary,
+      );
+      strict.debugFailNextAttachPortForTest();
+      expect((await _fails(strict.initialize())).code, 'native');
+      await strict.dispose();
+      expect(strict.teardownConfirmed, isTrue);
+      expect(strict.workerCrashed, isFalse);
+
+      if (probe != null) {
+        _expectNothingLeft(
+          before,
+          probe.stats(),
+          handles: 2,
+          reason: 'refused doorbell',
+        );
+      }
+    });
+
+    test('a frame that cannot be decoded is reported, never lost silently, '
+        'and the client moves to the JSON lane', () async {
+      final env = await _Env.start();
+      final probe = _auditBuild ? _Probe.open() : null;
+      addTearDown(() => probe?.close());
+      final before = probe?.stats() ?? const <String, dynamic>{};
+      final client = env.client();
+      addTearDown(client.dispose);
+      final tap = _Tap(client);
+      await client.initialize();
+      await _signIn(client);
+      final session = await client.joinChat('somechannel');
+      await _until(
+        () => tap.sessions.any((e) => e.state == 'connected'),
+        reason: 'connected',
+      );
+      final writes = env.vault.writes;
+
+      client.debugCorruptNextBinaryPollForTest();
+      expect(await client.injectSyntheticChat(20), 20);
+      await _until(
+        () => client.binaryDecodeFailures == 1,
+        reason: 'the damaged frame to be rejected',
+      );
+      expect(client.usingFallbackTransport, isTrue);
+      expect(
+        client.activeEventTransport,
+        TwitchEventTransport.timerJsonFallback,
+      );
+
+      // What the frame carried cannot be replayed, so the app is told exactly
+      // like after an overflow, with an epoch the core never uses.
+      await _until(() => tap.resyncs.isNotEmpty, reason: 'the resync event');
+      final resync = tap.resyncs.single;
+      expect(resync.epoch, 0);
+      expect(resync.replaySupported, isFalse);
+      expect(resync.reason, 'binary_decode_fallback');
+      expect(resync.droppedRetained, 0);
+      expect(resync.sessionId, session.sessionId);
+      expect(resync.generation, session.generation);
+      await _until(
+        () => tap.events.any(
+          (e) => e.operation == 'chat_transport' && !e.loading,
+        ),
+        reason: 'the transport event',
+      );
+      expect(
+        tap.events
+            .where((e) => e.operation == 'chat_transport')
+            .map((e) => e.error),
+        ['binary_decode_fallback'],
+      );
+
+      // The frame may have carried a rotated credential: the core is asked for
+      // its state and the vault is written again.
+      await _until(
+        () =>
+            tap.events.any((e) => e.operation == 'auth_snapshot' && !e.loading),
+        reason: 'the credential re-sync',
+      );
+      expect(env.vault.writes, greaterThan(writes));
+      expect(client.authenticated, isTrue);
+
+      // Everything after it flows on the JSON lane, once.
+      env.mock.sockets.single.add(jsonEncode(_chat('after', 'after the fall')));
+      await _until(
+        () => tap.messages.any((m) => m.id == 'after'),
+        reason: 'a message on the JSON lane',
+      );
+      expect(tap.messages.where((m) => m.id == 'after'), hasLength(1));
+
+      // A ring that was already on its way when the lane went away is ignored.
+      final polls = client.binaryPolls;
+      final stale = client.staleWakeupsIgnored;
+      client.debugTriggerWakeupForTest();
+      expect(client.staleWakeupsIgnored, stale + 1);
+      expect(client.binaryPolls, polls);
+      expect(client.binaryDecodeFailures, 1);
+      expect(client.staleEventsDropped, 0);
+
+      await client.dispose();
+      if (probe != null) {
+        final after = probe.stats();
+        expect(_delta(after, before, 'liveBinBuffers'), 0);
+        expect(_delta(after, before, 'wakeupsPostFailed'), 0);
+      }
+    });
+
+    test('a required binary lane reports a rejected frame and stops instead of '
+        'switching lanes', () async {
+      final env = await _Env.start();
+      final client = env.client(
+        eventTransport: TwitchEventTransport.dartPortBinary,
+      );
+      addTearDown(client.dispose);
+      final tap = _Tap(client);
+      await client.initialize();
+      await _signIn(client);
+      final session = await client.joinChat('somechannel');
+      await _until(
+        () => tap.sessions.any((e) => e.state == 'connected'),
+        reason: 'connected',
+      );
+
+      client.debugCorruptNextBinaryPollForTest();
+      expect(await client.injectSyntheticChat(20), 20);
+      await _until(
+        () => client.binaryDecodeFailures == 1,
+        reason: 'the damaged frame to be rejected',
+      );
+      // It does not quietly become another transport.
+      expect(client.activeEventTransport, TwitchEventTransport.dartPortBinary);
+      expect(client.usingFallbackTransport, isFalse);
+      await _until(() => tap.resyncs.isNotEmpty, reason: 'the resync event');
+      expect(tap.resyncs.single.reason, 'binary_decode_error');
+      expect(tap.resyncs.single.epoch, 0);
+      expect(tap.resyncs.single.sessionId, session.sessionId);
+      await _until(
+        () => tap.events.any(
+          (e) =>
+              e.operation == 'chat_transport' &&
+              e.error == 'binary_decode_error',
+        ),
+        reason: 'the transport error',
+      );
+
+      // The lane stays down: nothing more is delivered and no ring is acted on.
+      final delivered = tap.batches.length;
+      final polls = client.binaryPolls;
+      final handled = client.wakeupsHandled;
+      await client.injectSyntheticChat(20);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(tap.batches.length, delivered);
+      expect(client.binaryPolls, polls);
+      expect(client.wakeupsHandled, handled);
+      expect(client.binaryDecodeFailures, 1);
+    });
+
+    test(
+      'closing a busy client posts to no closed port and leaves no buffer',
+      skip: _auditBuild ? false : 'needs the audit counters',
+      () async {
+        final env = await _signedInEnv();
+        final probe = _Probe.open();
+        addTearDown(probe.close);
+        final before = probe.stats();
+        for (var i = 0; i < 5; i++) {
+          final client = env.client();
+          final tap = _Tap(client);
+          await client.initialize();
+          await client.joinChat('somechannel');
+          await _until(
+            () => tap.sessions.any((e) => e.state == 'connected'),
+            reason: 'connected',
+          );
+          // Keep the lane busy, then close in the middle of it.
+          await client.injectSyntheticChat(2000);
+          await Future<void>.delayed(Duration(milliseconds: 5 * i));
+          await client.dispose();
+          expect(client.teardownConfirmed, isTrue, reason: 'round $i');
+          final delivered = tap.batches.length;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          expect(tap.batches.length, delivered, reason: 'round $i');
+        }
+        final after = probe.stats();
+        expect(_delta(after, before, 'wakeupsPostFailed'), 0);
+        expect(_delta(after, before, 'liveBinBuffers'), 0);
+        expect(
+          _delta(after, before, 'totalBinAllocs'),
+          _delta(after, before, 'totalBinFrees'),
+        );
+        expect(_delta(after, before, 'wakeupsPosted'), greaterThan(0));
+      },
+    );
   });
 }
 
@@ -1147,6 +1699,7 @@ void _expectNothingLeft(
     'liveWorkers',
     'liveRuntimeThreads',
     'liveCstrings',
+    'liveBinBuffers',
     'uncleanDrops',
     'totalRuntimeShutdownUnconfirmed',
     'backgroundRuntimeDrops',
@@ -1183,11 +1736,15 @@ double _rssMiB() => ProcessInfo.currentRss / (1024 * 1024);
 final class _Vault implements TwitchVault {
   String? value;
 
+  /// How many times the client wrote the record (a wipe counts).
+  int writes = 0;
+
   @override
   Future<String?> read() async => value;
 
   @override
   Future<void> write(String? next) async {
+    writes++;
     value = next;
   }
 }
@@ -1205,6 +1762,7 @@ final class _Env {
     Map<String, Object?> options = const {},
     Duration grace = const Duration(seconds: 5),
     String? eventsubUrl,
+    TwitchEventTransport eventTransport = TwitchEventTransport.auto,
   }) => TwitchClient(
     vault: vault,
     clientId: 'testclient',
@@ -1215,6 +1773,7 @@ final class _Env {
     eventsubUrl: eventsubUrl ?? mock.wsUrl,
     options: options,
     closeGrace: grace,
+    eventTransport: eventTransport,
   );
 }
 
@@ -1470,6 +2029,19 @@ Future<void> _signIn(TwitchClient client) async {
   expect((await client.pollDeviceLogin()).status, DeviceAuthStatus.pending);
   expect((await client.pollDeviceLogin()).status, DeviceAuthStatus.authorized);
   expect(client.authenticated, isTrue);
+}
+
+/// A mock whose vault already holds a login (one throw-away client signed in,
+/// then went away), so every client that follows restores it instead of
+/// running the device flow again.
+Future<_Env> _signedInEnv() async {
+  final env = await _Env.start();
+  final seed = env.client();
+  await seed.initialize();
+  await _signIn(seed);
+  await seed.dispose();
+  expect(seed.teardownConfirmed, isTrue);
+  return env;
 }
 
 Future<TwitchException> _fails(Future<Object?> call) async {

@@ -21,22 +21,54 @@
 //! * admission and refusal partition the callers: nobody is both, nobody is lost,
 //! * exactly one `ftw_close` wins `Open -> Closing`,
 //! * the generation handoff that wakes a stuck read always lets the closer finish.
+//!
+//! Milestone 1.5c adds the `DartPort` doorbell: `src/dart_port.rs` and `src/notifier.rs` are
+//! compiled in the same way, against loom's `AtomicBool` and `Mutex`, with a fake
+//! `Dart_PostCObject` that counts what it is asked to post. The properties:
+//!
+//! * a change that races with the receiver's drain-and-rearm is either drained or announced by
+//!   a second post, never left behind without a wakeup, and the doorbell never posts twice for
+//!   one rearm cycle,
+//! * once `close()` returned nothing is ever posted again, however the post raced with it,
+//! * attach and detach racing with `close()` leave a gate that stays shut for good,
+//! * a refused post (the receive port is gone) never leaves the doorbell stuck.
 #![cfg(loom)]
 
 use loom::sync::Arc;
-use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use loom::thread;
+use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrdering};
 
-/// The atomics `lifecycle.rs` is built on, loom's flavour.
+/// The synchronization primitives `lifecycle.rs` and `notifier.rs` are built on, loom's flavour.
 mod sync {
-    pub use loom::sync::atomic::{AtomicUsize, Ordering};
+    pub use loom::sync::Mutex;
+    pub use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+}
+
+/// The production audit counters, as no-ops: the model does not count wakeups.
+#[allow(dead_code)]
+mod audit {
+    pub fn wakeup_posted() {}
+    pub fn wakeup_coalesced() {}
+    pub fn wakeup_post_failed() {}
+    pub fn wakeup_suppressed_closed() {}
 }
 
 #[allow(dead_code)]
 #[path = "../../src/lifecycle.rs"]
 mod lifecycle;
 
+#[allow(dead_code)]
+#[path = "../../src/dart_port.rs"]
+mod dart_port;
+
+#[allow(dead_code)]
+#[path = "../../src/notifier.rs"]
+mod notifier;
+
+use dart_port::DartCObject;
 use lifecycle::{CLOSED, CLOSING, Lifecycle, OPEN};
+use notifier::EventNotifier;
 
 fn model(body: impl Fn() + Sync + Send + 'static) {
     let mut builder = loom::model::Builder::new();
@@ -212,5 +244,174 @@ fn bumping_the_generation_always_lets_a_stuck_read_leave_so_close_finishes() {
         life.finish_close();
         read.join().unwrap();
         assert_eq!(life.state(), CLOSED);
+    });
+}
+
+// ---------------------------------------------------------------- the DartPort doorbell
+
+/// Ports below this value accept a post, ports from it on refuse it (a closed receive port).
+const REFUSING: i64 = 4;
+
+/// How often the fake `Dart_PostCObject` was called, per port. The loom tests run in parallel
+/// threads of one process, so each takes a port (an index) of its own. Plain `std` atomics are
+/// enough: loom runs one model thread at a time and the counters are only read between sync
+/// points.
+static POSTS: [StdAtomicUsize; 8] = [const { StdAtomicUsize::new(0) }; 8];
+
+unsafe extern "C" fn fake_post(port: i64, message: *mut DartCObject) -> bool {
+    // SAFETY: the notifier passes a pointer to a live message that it owns for the whole call.
+    let message = unsafe { &*message };
+    assert!(message.int64().is_some(), "the doorbell carries an int64");
+    POSTS[port as usize].fetch_add(1, StdOrdering::SeqCst);
+    port < REFUSING
+}
+
+fn posts(port: i64) -> usize {
+    POSTS[port as usize].load(StdOrdering::SeqCst)
+}
+
+fn reset(port: i64) {
+    POSTS[port as usize].store(0, StdOrdering::SeqCst);
+}
+
+/// The receiver drains everything and rearms while a second producer makes one more change.
+/// `data` stands for the hub: the number of changes nobody polled yet, touched with `Relaxed`
+/// orderings on purpose, so the synchronization has to come from the notifier itself.
+#[test]
+fn a_change_racing_with_the_rearm_is_either_drained_or_announced_never_lost() {
+    model(|| {
+        let port = 0;
+        reset(port);
+        let gate = Arc::new(EventNotifier::new());
+        let data = Arc::new(AtomicUsize::new(0));
+        assert!(gate.attach_port(Some(fake_post), port));
+
+        // The first change rang the doorbell, and Dart is on its way to poll.
+        data.fetch_add(1, Ordering::Relaxed);
+        gate.notify();
+        assert_eq!(posts(port), 1);
+
+        let producer = {
+            let (gate, data) = (gate.clone(), data.clone());
+            thread::spawn(move || {
+                data.fetch_add(1, Ordering::Relaxed);
+                gate.notify();
+            })
+        };
+        let receiver = {
+            let (gate, data) = (gate.clone(), data.clone());
+            thread::spawn(move || {
+                let drained = data.swap(0, Ordering::Relaxed);
+                gate.rearm(|| data.load(Ordering::Relaxed) != 0);
+                drained
+            })
+        };
+        producer.join().unwrap();
+        let drained = receiver.join().unwrap();
+        let left = data.load(Ordering::Relaxed);
+        assert_eq!(
+            drained + left,
+            2,
+            "every change is accounted for exactly once"
+        );
+        if left != 0 {
+            assert!(
+                posts(port) >= 2,
+                "a change was left behind without a wakeup (drained {drained}, left {left})"
+            );
+        }
+        assert!(posts(port) <= 2, "one doorbell per rearm cycle");
+    });
+}
+
+/// `close()` takes the same mutex every post holds, so a post is either finished before it
+/// returns or finds the port gone.
+#[test]
+fn once_close_returns_the_doorbell_never_rings_again() {
+    model(|| {
+        let port = 1;
+        reset(port);
+        let gate = Arc::new(EventNotifier::new());
+        assert!(gate.attach_port(Some(fake_post), port));
+        let producer = {
+            let gate = gate.clone();
+            thread::spawn(move || {
+                gate.notify();
+                gate.notify();
+            })
+        };
+        gate.close();
+        let at_close = posts(port);
+        producer.join().unwrap();
+        assert_eq!(
+            posts(port),
+            at_close,
+            "a post arrived after close() returned"
+        );
+        assert!(!gate.attach_port(Some(fake_post), port), "closed for good");
+        gate.notify();
+        assert_eq!(posts(port), at_close);
+    });
+}
+
+#[test]
+fn attach_and_detach_racing_with_close_leave_a_gate_that_stays_shut() {
+    model(|| {
+        let port = 2;
+        reset(port);
+        let gate = Arc::new(EventNotifier::new());
+        let user = {
+            let gate = gate.clone();
+            thread::spawn(move || {
+                if gate.attach_port(Some(fake_post), port) {
+                    gate.notify();
+                }
+                gate.detach_port();
+            })
+        };
+        let closer = {
+            let gate = gate.clone();
+            thread::spawn(move || gate.close())
+        };
+        user.join().unwrap();
+        closer.join().unwrap();
+        let settled = posts(port);
+        gate.notify();
+        gate.rearm(|| true);
+        assert_eq!(posts(port), settled, "a closed gate never posts");
+        assert!(!gate.attach_port(Some(fake_post), port));
+    });
+}
+
+/// A refused post clears the doorbell again. Without that, two producers racing on a dead port
+/// could leave it armed forever and every later change would be coalesced into nothing.
+#[test]
+fn a_refused_post_never_leaves_the_doorbell_stuck() {
+    model(|| {
+        let port = REFUSING;
+        reset(port);
+        let gate = Arc::new(EventNotifier::new());
+        assert!(gate.attach_port(Some(fake_post), port));
+        let first = {
+            let gate = gate.clone();
+            thread::spawn(move || gate.notify())
+        };
+        let second = {
+            let gate = gate.clone();
+            thread::spawn(move || gate.notify())
+        };
+        first.join().unwrap();
+        second.join().unwrap();
+        let attempts = posts(port);
+        assert!(
+            (1..=2).contains(&attempts),
+            "{attempts} attempts for two changes"
+        );
+        gate.notify();
+        assert_eq!(
+            posts(port),
+            attempts + 1,
+            "the doorbell was left stuck after a refused post"
+        );
     });
 }

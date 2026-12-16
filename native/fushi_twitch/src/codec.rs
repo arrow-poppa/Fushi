@@ -1296,7 +1296,7 @@ mod tests {
         let mut flags = secret_frame.clone();
         flags[5] = 0x03;
         for broken in [trailing, truncated, flags] {
-            let error = decode_poll(&broken).err().expect("must be rejected");
+            let error = decode_poll(&broken).expect_err("must be rejected");
             let text = format!("{error} {error:?}");
             assert!(!text.contains("SECRET"), "{text}");
             assert!(!text.contains("alice"), "{text}");

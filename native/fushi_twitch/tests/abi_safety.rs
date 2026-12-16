@@ -224,6 +224,14 @@ impl Handle {
         codec::decode_poll(&self.poll_bin(max)).expect("the core emits valid frames")
     }
 
+    fn attach_port(&self, post: Option<PostCObjectFn>, port: i64) -> u32 {
+        attach_port(self.0, post, port)
+    }
+
+    fn rearm_events(&self) {
+        rearm_events(self.0);
+    }
+
     /// Closes the worker now; the later `Drop` close is a no-op.
     fn close(&self) {
         // SAFETY: the handle is only looked up, never dereferenced; closing is idempotent.
@@ -974,7 +982,7 @@ fn closing_while_the_binary_lane_and_the_doorbell_are_busy_is_safe_and_posts_not
                             Some(frame) => {
                                 codec::decode_poll(&frame).expect("the core emits valid frames");
                                 frames.fetch_add(1, Ordering::SeqCst);
-                                rearm_events(worker.0);
+                                worker.rearm_events();
                             }
                             None => {
                                 refused.fetch_add(1, Ordering::SeqCst);
@@ -989,11 +997,11 @@ fn closing_while_the_binary_lane_and_the_doorbell_are_busy_is_safe_and_posts_not
                 let started = Instant::now();
                 loop {
                     assert!(started.elapsed() < Duration::from_secs(30), "never refused");
-                    if attach_port(worker.0, Some(fake_post), port) == 0 {
+                    if worker.attach_port(Some(fake_post), port) == 0 {
                         refused.fetch_add(1, Ordering::SeqCst);
                         break;
                     }
-                    attach_port(worker.0, None, 0);
+                    worker.attach_port(None, 0);
                 }
             });
             // One thread makes the credential changes that ring the doorbell.

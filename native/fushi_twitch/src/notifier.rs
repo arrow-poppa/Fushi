@@ -89,7 +89,7 @@ impl EventNotifier {
         match DartPort::new(post, port) {
             Some(dart) => {
                 slot.port = Some(dart);
-                self.pending.store(false, Ordering::Release);
+                self.pending.swap(false, Ordering::AcqRel);
                 self.has_port.store(true, Ordering::Release);
                 true
             }
@@ -102,7 +102,7 @@ impl EventNotifier {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         slot.port = None;
         self.has_port.store(false, Ordering::Release);
-        self.pending.store(false, Ordering::Release);
+        self.pending.swap(false, Ordering::AcqRel);
     }
 
     /// Called by a producer after a change that a poll would deliver.
@@ -126,13 +126,13 @@ impl EventNotifier {
                 } else {
                     // The receiver is gone: allow a later attempt, never queue anything.
                     audit::wakeup_post_failed();
-                    self.pending.store(false, Ordering::Release);
+                    self.pending.swap(false, Ordering::AcqRel);
                 }
             }
             None => {
                 // Detached or closed between the fast-path check and here.
                 audit::wakeup_suppressed_closed();
-                self.pending.store(false, Ordering::Release);
+                self.pending.swap(false, Ordering::AcqRel);
             }
         }
     }
@@ -157,7 +157,7 @@ impl EventNotifier {
         slot.closed = true;
         slot.port = None;
         self.has_port.store(false, Ordering::Release);
-        self.pending.store(false, Ordering::Release);
+        self.pending.swap(false, Ordering::AcqRel);
     }
 
     #[cfg(all(test, not(loom)))]

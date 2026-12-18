@@ -1193,7 +1193,7 @@ class FushiDicts {
   /// 串首的连字符复合词：至少两段字母 / 数字（段内允许撇号），段间是单个 `-` / `‐`。
   static final RegExp _leadingHyphenatedCompound = RegExp(
     r"^[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*"
-    r"(?:[-‐][\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*)+",
+    r"(?:[-‐‑][\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*)+",
     unicode: true,
   );
 

@@ -110,9 +110,15 @@ String get _oneProfile =>
       TwitchEndpointProfile(id: 'main', url: _secretUrl, name: 'Main'),
     ]);
 
-/// Shows [child] in a tall window so every section is on screen.
-Future<void> _show(WidgetTester tester, Widget child) async {
-  tester.view.physicalSize = const Size(900, 4000);
+/// Shows [child] in a tall window (900 wide unless [size] says otherwise) so
+/// every section is on screen. Like the Settings app, it hosts the page in a
+/// scroller of its own; the page is a plain column there.
+Future<void> _show(
+  WidgetTester tester,
+  Widget child, {
+  Size size = const Size(900, 4000),
+}) async {
+  tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
@@ -124,6 +130,20 @@ Future<void> _show(WidgetTester tester, Widget child) async {
       ),
     ),
   );
+  await tester.pump();
+  await tester.pumpAndSettle();
+}
+
+/// Shows [screen] as the whole app, in a window of [size].
+Future<void> _showScreen(
+  WidgetTester tester,
+  Widget screen, {
+  required Size size,
+}) async {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(MaterialApp(home: screen));
   await tester.pump();
   await tester.pumpAndSettle();
 }
@@ -265,6 +285,58 @@ void main() {
       expect(find.text(TwitchText.clientIdInvalid), findsOneWidget);
       expect(rig.hub.prefs!.clientId, isEmpty);
       expect(rig.storage.writes, isEmpty);
+    });
+
+    testWidgets('every section fits a narrow phone without overflowing', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId, profilesJson: _oneProfile);
+      await _show(
+        tester,
+        TwitchSettingsPage(
+          database: rig.database,
+          standalone: false,
+          hub: rig.hub,
+        ),
+        size: const Size(360, 4000),
+      );
+      for (final String section in <String>[
+        'overview',
+        'client-id',
+        'account',
+        'feed',
+        'endpoints',
+        'routing',
+        'health',
+        'filter',
+        'diagnostics',
+      ]) {
+        expect(
+          find.byKey(ValueKey<String>('twitch-section-$section')),
+          findsOneWidget,
+          reason: section,
+        );
+      }
+      // A RenderFlex that overflowed is reported as an exception.
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('as a screen it scrolls by itself down to the last section', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await _showScreen(
+        tester,
+        TwitchSettingsPage(database: rig.database, hub: rig.hub),
+        size: const Size(402, 700),
+      );
+      expect(find.byType(ListView), findsWidgets);
+      await tester.ensureVisible(
+        find.byKey(const ValueKey<String>('twitch-section-diagnostics')),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(rig.clientsCreated, 0);
     });
   });
 

@@ -7,6 +7,11 @@ on:
     paths:
       - 'native/fushi_twitch/**'
       - 'packages/fushi_twitch/**'
+      - 'fushi/lib/src/media/video/twitch/**'
+      - 'fushi/test/media/video/twitch/**'
+      - 'fushi/lib/src/lookup/latin_word_lookup.dart'
+      - 'fushi/lib/src/media/video/*live_chat*.dart'
+      - 'fushi/lib/src/pages/implementations/video_fushi/live_chat.part.dart'
       - '.github/workflows/native-twitch.yml'
 
 permissions:
@@ -213,3 +218,59 @@ jobs:
               sys.exit(1)
           print("All Twitch-scoped native fingerprint, workspace, and import guards passed.")
           PY
+
+  flutter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - name: Resolve pinned Flutter workspace
+        run: |
+          flutter pub get --enforce-lockfile
+          bash ci/apply-patches.sh
+      - uses: ./.github/actions/gen-i18n
+      - name: Analyze player, chat and feed
+        working-directory: fushi
+        run: >
+          dart analyze lib/src/media/video/twitch lib/src/lookup/latin_word_lookup.dart
+          lib/src/media/video/subtitle_transcript_text.dart lib/src/media/video/live_chat_lookup.dart
+          lib/src/media/video/video_live_chat_{controller,panel,replay}.dart
+          lib/src/media/video/video_player_controller.dart lib/src/sync/remote_video_client.dart
+          lib/src/pages/implementations/video_fushi_page.dart lib/src/pages/implementations/video_library_shell.dart
+          lib/src/pages/implementations/media_library_shell.dart lib/src/pages/implementations/browse_online_sources_view.dart
+          lib/src/pages/implementations/game_shared.dart lib/src/pages/implementations/library_layout/apple/apple_library_layout.dart
+          lib/src/pages/implementations/music/music_library_page.dart lib/src/media/video/video_library_section.dart
+          lib/src/settings/settings_schema_services.dart lib/main.dart test/media/video/twitch
+      - name: Test multilingual lookup, moderation, replay and shell
+        working-directory: fushi
+        run: >
+          flutter test --no-pub --reporter expanded test/media/video/twitch
+          test/lookup/{latin_word_lookup,hyphenated_compound_lookup}_test.dart
+          test/media/video/{subtitle_lookup_term,subtitle_transcript_text,video_live_chat_panel,youtube_live_chat_replay}_test.dart
+          test/pages/video_library_shell_test.dart
+      - name: Verify store, design, FFI and dependency guards
+        working-directory: fushi
+        run: >
+          flutter test --no-pub --reporter expanded
+          test/build/{ios_store_compliance,design_widgets_import,fushi_icons,list_card_m3e,m3e_raw_component_ratchet,segmented_button_m3e,motion_type_token,ffi_typed_list_view,import_cycle}_guard_test.dart
+  dictionary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: gcc-14
+      CXX: g++-14
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify word boundaries and real Yomitan transformations
+        run: |
+          cmake -S native/fushidicts/tests -B "$RUNNER_TEMP/dicts" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/dicts" --target word_scan_test en_inflection_lookup_test european_inflection_lookup_test romance_inflection_lookup_test ja_kansai_ta_boundary_test
+          ctest --test-dir "$RUNNER_TEMP/dicts" --output-on-failure --no-tests=error -R '^(word_scan_test|(en|european|romance)_inflection_lookup_test|ja_kansai_ta_boundary_test)$'

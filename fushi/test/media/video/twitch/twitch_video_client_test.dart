@@ -1,0 +1,89 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
+import 'package:fushi_twitch/fushi_twitch.dart';
+
+void main() {
+  ResolvedPlaybackSource source({
+    String resolver = 'custom',
+    bool unsafe = false,
+  }) => ResolvedPlaybackSource.fromJson({
+    'sourceUri': 'https://example.org/master.m3u8',
+    'mediaType': 'hls',
+    'recoveryMetadata': {'resolver': resolver},
+    'headers': unsafe ? {'cookie': 'invalid'} : {},
+    'isLive': true,
+    'capabilities': {'isLive': true, 'hasLiveEdge': true},
+    'qualityVariants': [
+      for (final int height in [1080, 360, 0])
+        {
+          'label': '$height',
+          'height': height,
+          'bandwidth': height * 1000,
+          'uri': 'https://example.org/$height.m3u8',
+          'isSource': height == 1080,
+          'audioOnly': height == 0,
+        },
+    ],
+  });
+
+  test(
+    'live master probes selected media, supports DVR independently of rate',
+    () async {
+      final TwitchVideoClient video = TwitchVideoClient(
+        channel: 'test',
+        title: 'Test',
+        latencyProfile: 'low_bandwidth',
+        resolve: () async => source(),
+        probe: (url) async => HlsPlaylistInfo.fromJson({
+          'kind': 'media',
+          'isLive': true,
+          'supportsDvr': true,
+        }),
+      );
+      expect(video.canSeek, isFalse);
+      expect(
+        (await video.remoteVideoStreamUrls(video.info.id)).streamUrl,
+        endsWith('/360.m3u8'),
+      );
+      expect(video.supportsDvr, isTrue);
+      expect(video.canSeek, isTrue);
+      expect(video.canChangeSpeed, isFalse);
+      expect(video.supportsAudioOnly, isTrue);
+      video.streamVariantIndex = 2;
+      expect(
+        (await video.remoteVideoStreamUrls(video.info.id)).streamUrl,
+        endsWith('/0.m3u8'),
+      );
+      video.close();
+      await expectLater(
+        video.remoteVideoStreamUrls(video.info.id),
+        throwsStateError,
+      );
+    },
+  );
+
+  test(
+    'fixtures, credential headers and blocked variants fail closed',
+    () async {
+      for (final value in [
+        source(resolver: 'fixture'),
+        source(unsafe: true),
+        source(),
+      ]) {
+        final TwitchVideoClient video = TwitchVideoClient(
+          channel: 'test',
+          title: 'Test',
+          latencyProfile: 'standard',
+          resolve: () async => value,
+          probe: (_) async => throw const TwitchException('blocked_by_filter'),
+        );
+        await expectLater(
+          video.remoteVideoStreamUrls(video.info.id),
+          throwsA(isA<TwitchException>()),
+        );
+        expect(video.httpHeaderFields, isEmpty);
+        video.close();
+      }
+    },
+  );
+}

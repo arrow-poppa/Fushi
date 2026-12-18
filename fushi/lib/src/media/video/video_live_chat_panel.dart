@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/rendering.dart';
 import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
-import 'package:fushi/src/media/video/video_live_chat_replay.dart';
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_subtitle_jump_panel.dart'
     show VideoSubtitleJumpPanel, formatCueTimestamp;
 import 'package:fushi/src/utils/adaptive/adaptive_platform.dart';
@@ -15,7 +15,7 @@ import 'package:fushi/src/utils/components/glass/fushi_glass_feedback.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_lists.dart';
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/fushi_icons.dart';
-import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_inputs.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// 播放头之前这么久以内发出的消息算「当前时刻」，整行高亮。
@@ -26,7 +26,7 @@ const double _kFollowBreakPx = 48;
 
 /// 命中聊天栏某条消息的某个字符（查词浮层 dismiss barrier 用，同字幕列表 BUG-874）。
 typedef LiveChatHit = ({
-  YoutubeChatMessage message,
+  LiveChatEntry message,
   int graphemeIndex,
   Rect charRect,
   Rect anchorRect,
@@ -64,7 +64,7 @@ int videoLiveChatShownUntilMs({
 }
 
 /// [message] 是否落在「当前时刻」高亮窗口里。
-bool videoLiveChatIsCurrent(YoutubeChatMessage message, int positionMs) =>
+bool videoLiveChatIsCurrent(LiveChatEntry message, int positionMs) =>
     message.offsetMs <= positionMs &&
     message.offsetMs > positionMs - kVideoLiveChatCurrentWindowMs;
 
@@ -88,19 +88,17 @@ class VideoLiveChatPanel extends StatefulWidget {
     this.onClose,
     this.hitTester,
     this.lookupHighlightOf,
+    this.onSelection,
     this.fontSize = 14,
     this.fontFamily,
     super.key,
   });
 
-  final VideoLiveChatReplay chat;
+  final VideoLiveChatController chat;
+  final void Function(LiveChatEntry, int, int, Rect)? onSelection;
 
   /// 点消息第 [graphemeIndex] 个字位查词；[charRect] 是被点字符的全局矩形。
-  final void Function(
-    YoutubeChatMessage message,
-    int graphemeIndex,
-    Rect charRect,
-  )
+  final void Function(LiveChatEntry message, int graphemeIndex, Rect charRect)
   onLookup;
 
   final ColorScheme colorScheme;
@@ -118,7 +116,7 @@ class VideoLiveChatPanel extends StatefulWidget {
   final VideoLiveChatHitTester? hitTester;
 
   /// 这条消息上正在查的词（主题色底色带），null = 不高亮。
-  final SubtitleTranscriptHighlightRange? Function(YoutubeChatMessage message)?
+  final SubtitleTranscriptHighlightRange? Function(LiveChatEntry message)?
   lookupHighlightOf;
 
   final double fontSize;
@@ -129,10 +127,85 @@ class VideoLiveChatPanel extends StatefulWidget {
 }
 
 class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
+  final TextEditingController _draft = TextEditingController();
+  bool _sending = false, _sendFailed = false;
+  final Set<int> _pointers = {};
+  LiveChatHit? _first, _last;
+
+  void _syncFreeze() => widget.chat.freeze(
+    this,
+    !_following || _pointers.isNotEmpty || _first != null,
+  );
+
+  Future<void> _send() async {
+    final String text = _draft.text;
+    if (_sending || text.trim().isEmpty) return;
+    final VideoLiveChatController chat = widget.chat;
+    setState(() => _sending = true);
+    final bool sent = await chat.send(text);
+    if (!mounted || chat != widget.chat) return;
+    if (sent && _draft.text == text) _draft.clear();
+    setState(() {
+      _sending = false;
+      _sendFailed = !sent;
+    });
+  }
+
+  Widget _realtimeBody(Widget child) => Listener(
+    onPointerDown: (e) {
+      _pointers.add(e.pointer);
+      _syncFreeze();
+    },
+    onPointerCancel: (e) {
+      _pointers.remove(e.pointer);
+      _syncFreeze();
+    },
+    onPointerUp: (e) {
+      _pointers.remove(e.pointer);
+      _syncFreeze();
+    },
+    child: GestureDetector(
+      onLongPressStart: (e) {
+        setState(() => _first = _last = _hitTest(e.globalPosition));
+        _syncFreeze();
+      },
+      onLongPressMoveUpdate: (e) {
+        final LiveChatHit? hit = _hitTest(e.globalPosition);
+        if (hit != null && hit.message.id == _first?.message.id)
+          setState(() => _last = hit);
+      },
+      onLongPressCancel: _endSelection,
+      onLongPressEnd: (_) {
+        final LiveChatHit? a = _first, b = _last;
+        if (a != null &&
+            b != null &&
+            widget.chat.messages.contains(a.message)) {
+          if (a.graphemeIndex == b.graphemeIndex) {
+            widget.onLookup(a.message, a.graphemeIndex, a.anchorRect);
+          } else {
+            widget.onSelection?.call(
+              a.message,
+              math.min(a.graphemeIndex, b.graphemeIndex),
+              math.max(a.graphemeIndex, b.graphemeIndex) + 1,
+              a.charRect.expandToInclude(b.charRect),
+            );
+          }
+        }
+        _endSelection();
+      },
+      child: child,
+    ),
+  );
+
+  void _endSelection() {
+    if (_first == null) return;
+    setState(() => _first = _last = null);
+    _syncFreeze();
+  }
+
   final ScrollController _scroll = ScrollController();
   final Map<String, GlobalKey> _textKeys = <String, GlobalKey>{};
-  final Map<String, YoutubeChatMessage> _keyedMessages =
-      <String, YoutubeChatMessage>{};
+  final Map<String, LiveChatEntry> _keyedMessages = <String, LiveChatEntry>{};
 
   bool _following = true;
   int? _frozenAtMs;
@@ -156,7 +229,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     if (!identical(oldWidget.chat, widget.chat)) {
       oldWidget.chat.removeListener(_onChatChanged);
       oldWidget.chat.position.removeListener(_onPosition);
+      oldWidget.chat.freeze(this, false);
       oldWidget.chat.detachViewer();
+      _draft.clear();
+      _sending = _sendFailed = false;
+      _first = _last = null;
+      _pointers.clear();
       widget.chat.addListener(_onChatChanged);
       widget.chat.position.addListener(_onPosition);
       widget.chat.attachViewer();
@@ -172,7 +250,9 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   void dispose() {
     widget.chat.removeListener(_onChatChanged);
     widget.chat.position.removeListener(_onPosition);
+    widget.chat.freeze(this, false);
     widget.chat.detachViewer();
+    _draft.dispose();
     widget.hitTester?.unbind(_hitTest);
     _scroll.dispose();
     super.dispose();
@@ -188,7 +268,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   void _onChatChanged() {
     if (!mounted) return;
     // 会话跳转换了窗口（列表清空）：之前冻结的位置已不在新窗口里，回到跟随。
-    if (widget.chat.messages.isEmpty) {
+    if (widget.chat.messages.isEmpty && !widget.chat.realtime) {
       _resetFollow();
     } else {
       _pruneTextKeys();
@@ -202,11 +282,11 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   void _pruneTextKeys() {
     if (_textKeys.isEmpty) return;
     final Set<String> live = <String>{
-      for (final YoutubeChatMessage m in widget.chat.messages) m.id,
+      for (final LiveChatEntry m in widget.chat.messages) m.id,
     };
     _textKeys.removeWhere((String id, GlobalKey _) => !live.contains(id));
     _keyedMessages.removeWhere(
-      (String id, YoutubeChatMessage _) => !live.contains(id),
+      (String id, LiveChatEntry _) => !live.contains(id),
     );
   }
 
@@ -227,11 +307,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   );
 
   ({int shown, int currentStart}) _layoutKey() {
-    final List<YoutubeChatMessage> messages = widget.chat.messages;
+    final List<LiveChatEntry> messages = widget.chat.messages;
+    if (widget.chat.realtime) return (shown: messages.length, currentStart: 0);
     final int pos = widget.chat.positionMs;
     return (
-      shown: youtubeChatVisibleCount(messages, _shownUntilMs),
-      currentStart: youtubeChatVisibleCount(
+      shown: liveChatVisibleCount(messages, _shownUntilMs),
+      currentStart: liveChatVisibleCount(
         messages,
         pos - kVideoLiveChatCurrentWindowMs,
       ),
@@ -256,6 +337,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
         _frozenAtMs = null;
       });
     }
+    _syncFreeze();
     return false;
   }
 
@@ -264,6 +346,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       _following = true;
       _frozenAtMs = null;
     });
+    _syncFreeze();
     if (_scroll.hasClients) {
       _scroll.animateTo(
         0,
@@ -275,7 +358,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
 
   LiveChatHit? _hitTest(Offset globalPos, {bool exactOnly = false}) {
     for (final MapEntry<String, GlobalKey> entry in _textKeys.entries) {
-      final YoutubeChatMessage? message = _keyedMessages[entry.key];
+      final LiveChatEntry? message = _keyedMessages[entry.key];
       if (message == null) continue;
       final RenderObject? ro = entry.value.currentContext?.findRenderObject();
       if (ro is! RenderParagraph || !ro.attached) continue;
@@ -302,7 +385,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   @override
   Widget build(BuildContext context) {
     final ColorScheme cs = widget.colorScheme;
-    final List<YoutubeChatMessage> messages = widget.chat.messages;
+    final List<LiveChatEntry> messages = widget.chat.messages;
     final ({int shown, int currentStart}) key = _layoutKey();
     _lastShownCount = key.shown;
     _lastCurrentStart = key.currentStart;
@@ -322,17 +405,45 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             _buildHeader(context, cs),
+            if (widget.chat.gap)
+              const Text(
+                '… Some chat messages may be missing …',
+                textAlign: TextAlign.center,
+              ),
             const FushiDividerControl(height: 1),
             Expanded(
               child: Stack(
                 children: <Widget>[
                   Positioned.fill(
-                    child: _buildBody(context, cs, messages, key.shown),
+                    child: widget.chat.realtime
+                        ? _realtimeBody(
+                            _buildBody(context, cs, messages, key.shown),
+                          )
+                        : _buildBody(context, cs, messages, key.shown),
                   ),
                   _buildJumpToNow(context),
                 ],
               ),
             ),
+            if (widget.chat.canSend)
+              SafeArea(
+                top: false,
+                child: FushiTextFieldControl(
+                  controller: _draft,
+                  enabled: !_sending,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => _send(),
+                  decoration: InputDecoration(
+                    hintText: 'Chat',
+                    errorText: _sendFailed ? 'Message not sent' : null,
+                    suffixIcon: FushiIconButtonControl(
+                      tooltip: 'Send',
+                      icon: const FushiIcon(FushiIcons.arrowUp),
+                      onPressed: _send,
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -347,7 +458,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
         children: <Widget>[
           Expanded(
             child: Text(
-              t.video_live_chat_title,
+              widget.chat.realtime ? 'Chat' : t.video_live_chat_title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -381,17 +492,16 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   Widget _buildBody(
     BuildContext context,
     ColorScheme cs,
-    List<YoutubeChatMessage> messages,
+    List<LiveChatEntry> messages,
     int shown,
   ) {
-    final YoutubeChatReplayStatus status = widget.chat.status;
-    if (status == YoutubeChatReplayStatus.failed && shown == 0) {
+    final LiveChatStatus status = widget.chat.status;
+    if (status == LiveChatStatus.failed && shown == 0) {
       return _buildFailed(cs);
     }
     if (shown == 0) {
       final bool loading =
-          status == YoutubeChatReplayStatus.loading ||
-          status == YoutubeChatReplayStatus.idle;
+          status == LiveChatStatus.loading || status == LiveChatStatus.idle;
       return _buildHint(
         cs,
         loading ? t.video_live_chat_loading : t.video_live_chat_empty,
@@ -417,19 +527,19 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           padding: EdgeInsets.only(bottom: widget.safeAreaInsets.bottom),
           itemCount: shown,
           itemBuilder: fushiStaggeredItemBuilder((BuildContext context, int i) {
-            final YoutubeChatMessage m = messages[shown - 1 - i];
+            final LiveChatEntry m = messages[shown - 1 - i];
             return _buildRow(
               context,
               cs,
               m,
               textStyle,
-              current: videoLiveChatIsCurrent(m, pos),
+              current: !widget.chat.realtime && videoLiveChatIsCurrent(m, pos),
             );
           }),
         ),
       ),
     );
-    if (status != YoutubeChatReplayStatus.failed) return list;
+    if (status != LiveChatStatus.failed) return list;
     // 已有消息但后续页取失败：列表照常显示，顶上给一条可重试的提示。
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -443,7 +553,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   Widget _buildRow(
     BuildContext context,
     ColorScheme cs,
-    YoutubeChatMessage m,
+    LiveChatEntry m,
     TextStyle baseStyle, {
     required bool current,
   }) {
@@ -459,6 +569,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       cs,
       selected: current,
     );
+    final RichLiveChatEntry? rich = m is RichLiveChatEntry ? m : null;
     final String? amount = m.paidAmount;
     final bool showMeta =
         (widget.showAuthor && m.author.isNotEmpty) || amount != null;
@@ -486,7 +597,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                 TextSpan(
                   children: <InlineSpan>[
                     if (widget.showAuthor && m.author.isNotEmpty)
-                      TextSpan(text: m.author),
+                      TextSpan(
+                        text: '${rich?.prefix ?? ''}${m.author}',
+                        style: rich?.authorArgb == null
+                            ? null
+                            : TextStyle(color: Color(rich!.authorArgb!)),
+                      ),
                     if (widget.showAuthor &&
                         m.author.isNotEmpty &&
                         amount != null)
@@ -509,12 +625,41 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                   fontWeight: FontWeight.w600,
                 ),
               ),
+            if (rich != null && rich.reply.isNotEmpty)
+              Text(rich.reply, maxLines: 1, overflow: TextOverflow.ellipsis),
             if (m.text.isNotEmpty)
               SubtitleTranscriptText(
                 text: m.text,
                 style: baseStyle.copyWith(color: textColor),
                 textKey: textKey,
-                lookupHighlight: widget.lookupHighlightOf?.call(m),
+                richSpan: rich == null
+                    ? null
+                    : TextSpan(
+                        children: [
+                          for (final run in rich.runs)
+                            TextSpan(
+                              text: run.text,
+                              style: run.emphasized
+                                  ? TextStyle(
+                                      color: cs.primary,
+                                      fontWeight: FontWeight.w600,
+                                    )
+                                  : null,
+                            ),
+                        ],
+                      ),
+                lookupHighlight: _first?.message.id == m.id && _last != null
+                    ? (
+                        start: math.min(
+                          _first!.graphemeIndex,
+                          _last!.graphemeIndex,
+                        ),
+                        count:
+                            (_first!.graphemeIndex - _last!.graphemeIndex)
+                                .abs() +
+                            1,
+                      )
+                    : widget.lookupHighlightOf?.call(m),
                 onLookup: (int index, Rect rect) =>
                     widget.onLookup(m, index, rect),
               ),

@@ -40,6 +40,7 @@ extension _VideoSpeed on _VideoFushiPageState {
     bool persist = true,
     bool rebuild = true,
   }) async {
+    if (_mediaCapabilities?.canChangeSpeed == false) return;
     final double clamped = speed.clamp(0.25, 4.0).toDouble();
     final bool changed = (clamped - _playbackSpeed).abs() >= 0.001;
     if (!changed && !persist) return;
@@ -71,6 +72,7 @@ extension _VideoSpeed on _VideoFushiPageState {
   }
 
   void _handleVideoLongPressStart(LongPressStartDetails details) {
+    if (_mediaCapabilities?.canChangeSpeed == false) return;
     if (_longPressPreviousSpeed != null) return;
     // 沉浸锁定态跟随「沉浸模式」档位（LVLfqlFLVA）：长按是指针发起的播放控制，只有
     // full 档放行。start 早退后 move / end 都是空操作（[_longPressDragBaseSpeed] 与
@@ -155,6 +157,7 @@ extension _VideoSpeed on _VideoFushiPageState {
   /// 两条输入通道互斥、绝不叠加接管；键盘无指针位置，反馈走左上角 OSD 而非
   /// 跟随徽章。临时倍速一律 persist: false——松开恢复原速，绝不污染速度记忆。
   void _engageHoldSpeed() {
+    if (_mediaCapabilities?.canChangeSpeed == false) return;
     if (_holdSpeedActive) return;
     if (_longPressPreviousSpeed != null) return; // 手势长按已占用临时倍速
     _holdSpeedActive = true;

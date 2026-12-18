@@ -40,11 +40,25 @@ extension _VideoLiveChat on _VideoFushiPageState {
   Future<void> _loadLiveChatForCurrentVideo() async {
     final int seq = ++_liveChatProbeSeq;
     final VideoPlayerController? controller = _controller;
+    final Object? source = _effectiveRemoteClient;
+    if (source is VideoLiveChatSource && controller != null) {
+      if (identical(controller, _liveChatController) &&
+          _liveChat?.realtime == true)
+        return;
+      final VideoLiveChatController? live = source.createLiveChat(
+        controller.positionMsListenable,
+      );
+      final bool open =
+          _liveChatVisible.value || appModel.videoLiveChatAutoOpen;
+      _replaceLiveChat(live, controller: live == null ? null : controller);
+      if (open && live != null) _openLiveChat();
+      return;
+    }
     final String? watchUrl = _liveChatYoutubeWatchUrl;
     final String? videoId = watchUrl == null
         ? null
         : youtubeVideoIdOrNull(watchUrl);
-    final VideoLiveChatReplay? current = _liveChat;
+    final VideoLiveChatController? current = _liveChat;
     final bool sameVideo =
         current != null &&
         videoId != null &&
@@ -57,7 +71,7 @@ extension _VideoLiveChat on _VideoFushiPageState {
     final YoutubeChatReplayProbe probe = await probeYoutubeChatReplay(videoId);
     if (!mounted || seq != _liveChatProbeSeq) return;
     if (!identical(_controller, controller)) return;
-    final VideoLiveChatReplay? next = switch (probe) {
+    final VideoLiveChatController? next = switch (probe) {
       YoutubeChatReplayAvailable(:final String entryContinuation) =>
         VideoLiveChatReplay(
           videoId: videoId,
@@ -86,12 +100,13 @@ extension _VideoLiveChat on _VideoFushiPageState {
   /// 换上（或撤掉）聊天回放。撤掉时一并收起侧栏 / 把竖屏页签切回字幕；旧会话等这一帧
   /// 的面板卸载完再释放（面板在卸载时还要从它身上摘监听）。
   void _replaceLiveChat(
-    VideoLiveChatReplay? next, {
+    VideoLiveChatController? next, {
     required VideoPlayerController? controller,
   }) {
-    final VideoLiveChatReplay? old = _liveChat;
+    final VideoLiveChatController? old = _liveChat;
     if (old == null && next == null) return;
     _rebuild(() {
+      _chatLookupSequence++;
       _liveChat = next;
       _liveChatController = controller;
       _liveChatLookupHighlight = null;
@@ -143,10 +158,11 @@ extension _VideoLiveChat on _VideoFushiPageState {
   /// 消息发出那一刻正在播的字幕句（聊天是对那一刻的反应）；那一刻没有字幕时回落到播放头
   /// 所在句，与字幕查词的兜底一致。
   void _handleLiveChatLookup(
-    YoutubeChatMessage message,
+    LiveChatEntry message,
     int graphemeIndex,
     Rect charRect, {
     bool fromHover = false,
+    int? end,
   }) {
     if (!_immersiveAllowsLookup) return;
     final VideoPlayerController? controller = _controller;
@@ -158,30 +174,49 @@ extension _VideoLiveChat on _VideoFushiPageState {
       positionMs: message.offsetMs,
       delayMs: controller.miningDelayMs,
     );
-    final int spanStart = subtitleLookupSpan(message.text, graphemeIndex).start;
+    final VideoLiveChatController? chat = _liveChat;
+    final LiveChatLookup? lookup = LiveChatLookup.at(
+      message.text,
+      graphemeIndex,
+      end: end,
+      includePhrases: chat?.realtime == true,
+    );
+    if (lookup == null) return;
+    final int sequence = ++_chatLookupSequence;
+    final int spanStart = lookup.start;
+    chat?.freeze(_liveChatHitTester, true);
     unawaited(
       _lookupAt(
-        message.text,
-        graphemeIndex,
-        charRect,
-        overrideCue: anchor,
-      ).then((int count) {
-        if (!mounted) return;
-        final ({String messageId, int start, int count})? next =
-            count > 0 && spanStart >= 0
-            ? (messageId: message.id, start: spanStart, count: count)
-            : null;
-        if (next != _liveChatLookupHighlight) {
-          _rebuild(() => _liveChatLookupHighlight = next);
-        }
-      }),
+            message.text,
+            graphemeIndex,
+            charRect,
+            overrideCue: anchor,
+            chatLookup: lookup,
+          )
+          .then((int count) {
+            if (!mounted || sequence != _chatLookupSequence) return;
+            final ({String messageId, int start, int count})? next =
+                count > 0 && spanStart >= 0
+                ? (messageId: message.id, start: spanStart, count: count)
+                : null;
+            if (next != _liveChatLookupHighlight) {
+              _rebuild(() => _liveChatLookupHighlight = next);
+            }
+          })
+          .whenComplete(() {
+            if (mounted &&
+                sequence == _chatLookupSequence &&
+                !_hasVisiblePopup) {
+              chat?.freeze(_liveChatHitTester, false);
+            }
+          }),
     );
   }
 
   /// 聊天栏某条消息上「正在查的词」：只在查词浮层还开着时亮（同字幕高亮
   /// [_activeSubtitleLookupHighlight]）。
   SubtitleTranscriptHighlightRange? _liveChatHighlightFor(
-    YoutubeChatMessage message,
+    LiveChatEntry message,
   ) {
     final ({String messageId, int start, int count})? h =
         _liveChatLookupHighlight;
@@ -230,7 +265,7 @@ extension _VideoLiveChat on _VideoFushiPageState {
 
   /// 聊天栏面板本体：横屏侧栏与竖屏页签共用（[onClose] 为 null 时不出关闭钮）。
   Widget _buildLiveChatPanel(
-    VideoLiveChatReplay chat, {
+    VideoLiveChatController chat, {
     required double width,
     required EdgeInsets safeInsets,
     required ColorScheme colorScheme,
@@ -241,6 +276,8 @@ extension _VideoLiveChat on _VideoFushiPageState {
       key: key,
       chat: chat,
       onLookup: _handleLiveChatLookup,
+      onSelection: (message, start, end, rect) =>
+          _handleLiveChatLookup(message, start, rect, end: end),
       colorScheme: colorScheme,
       width: width,
       safeAreaInsets: safeInsets,
@@ -272,7 +309,7 @@ extension _VideoLiveChat on _VideoFushiPageState {
       right: systemPadding.right,
       bottom: systemPadding.bottom,
     );
-    final VideoLiveChatReplay? chat = _liveChat;
+    final VideoLiveChatController? chat = _liveChat;
     return VideoPushAsideRow(
       open: visible && chat != null,
       width: panelWidth + panelSafeInsets.right,
@@ -285,7 +322,7 @@ extension _VideoLiveChat on _VideoFushiPageState {
       curve: FushiMotion.standard,
       builder: (BuildContext _) {
         // 收起动画中途会话被撤掉（换到没有聊天回放的视频）：列里只剩底色。
-        final VideoLiveChatReplay? live = _liveChat;
+        final VideoLiveChatController? live = _liveChat;
         if (live == null) return const SizedBox.shrink();
         return _withSidePanelOpaqueCursor(
           _withSubtitleListCursorReveal(
@@ -304,7 +341,7 @@ extension _VideoLiveChat on _VideoFushiPageState {
   }
 
   /// 竖屏学习版式的「聊天回放」页签（有聊天回放才出现）。
-  VideoPortraitTabSpec _portraitLiveChatTab(VideoLiveChatReplay chat) {
+  VideoPortraitTabSpec _portraitLiveChatTab(VideoLiveChatController chat) {
     return VideoPortraitTabSpec(
       tab: VideoPortraitTab.chat,
       icon: FushiIcons.forum,

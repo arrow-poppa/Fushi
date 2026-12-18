@@ -350,12 +350,13 @@ import 'package:fushi_engine/media/video/youtube_source_resolver.dart'
         YoutubeManifestException;
 import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart'
     show
-        YoutubeChatMessage,
         YoutubeChatReplayAbsent,
         YoutubeChatReplayAvailable,
         YoutubeChatReplayProbe,
         YoutubeChatReplayProbeFailed,
         probeYoutubeChatReplay;
+import 'package:fushi/src/media/video/live_chat_lookup.dart';
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
 import 'package:fushi/src/media/video/video_resource_check.dart';
@@ -2645,7 +2646,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
 
   /// 当前 YouTube 视频的聊天回放；没有聊天回放 / 不是 YouTube 流时为 null
   /// （见 live_chat.part.dart）。
-  VideoLiveChatReplay? _liveChat;
+  VideoLiveChatController? _liveChat;
+  int _chatLookupSequence = 0;
 
   /// [_liveChat] 绑定的播放器（位置推送源）；换了播放器就重建会话。
   VideoPlayerController? _liveChatController;
@@ -4428,6 +4430,11 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// _resolvedStream*。二者互斥、至多一个非空。
   RemoteVideoInfo? get _effectiveRemoteInfo =>
       _activeRemoteMember ?? widget.remoteInfo ?? _resolvedStreamInfo;
+  RemoteVideoPlaybackCapabilities? get _mediaCapabilities {
+    final Object? client = _effectiveRemoteClient;
+    return client is RemoteVideoPlaybackCapabilities ? client : null;
+  }
+
   RemoteVideoClient? get _effectiveRemoteClient =>
       widget.remoteClient ?? _resolvedStreamClient;
 
@@ -6436,7 +6443,9 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     // 见 [shouldPersistStreamPosition]。
     if (!shouldPersistStreamPosition(
       isLiveChannel:
-          isIptvChannelBookUid(keyUid) || isIptvChannelBookUid(_activeBookUid),
+          _mediaCapabilities?.isLive == true ||
+          isIptvChannelBookUid(keyUid) ||
+          isIptvChannelBookUid(_activeBookUid),
       durationMs: _controller?.durationMs,
     )) {
       return;
@@ -7340,6 +7349,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     final bool isInitialVideoOpen = _controller == null;
     final VideoPlayerController controller =
         _controller ?? VideoPlayerController();
+    controller.mediaCapabilities = _mediaCapabilities;
+    if (_mediaCapabilities?.canChangeSpeed == false) _playbackSpeed = 1.0;
     // HDR 输出模式交给控制器。
     controller.configureHdrOutput(mode: _videoHdrOutputMode);
     controller.setSourceDolbyVisionHint(
@@ -7362,9 +7373,14 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
         _startPrimarySubtitleAlignmentCheck(
           externalSubtitlePath ?? _currentSubtitleSource,
         );
-    final VideoMpvConfig mpvConfig = VideoMpvConfig.decode(
-      appModel.videoMpvConfig,
-    );
+    VideoMpvConfig mpvConfig = VideoMpvConfig.decode(appModel.videoMpvConfig);
+    // Apply defaults before user options, so explicit mpv.conf values win.
+    if (_mediaCapabilities?.isLive == true &&
+        _mediaCapabilities?.latencyProfile == 'low_latency') {
+      mpvConfig = mpvConfig.copyWith(
+        rawConf: 'cache-secs=3\ncache-pause-wait=0.15\n${mpvConfig.rawConf}',
+      );
+    }
     // 解析启用的 mpv 着色器为绝对路径（桌面 libmpv 生效，移动端最终静默）。
     // 「画质增强」主开关关闭时保留持久化勾选，但运行时旁路所有 shader。
     final List<String> shaderPaths = mpvConfig.highQuality
@@ -9563,6 +9579,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     }
     setState(() => _popup.dismissAt(index));
     final bool stackEmpty = !_hasVisiblePopup;
+    if (stackEmpty) _liveChat?.freeze(_liveChatHitTester, false);
     // videoEnterCaret：光标跟随弹窗栈——还有可见层则跟到新顶层；全关且光标在弹窗
     // 面上则回落字幕主面（环留在原字符上，保持暂停继续选词）。
     if (_videoCaret.active) {
@@ -11730,6 +11747,25 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   }
 
   bool _shouldRenderControlItem(VideoControlItem item) {
+    final RemoteVideoPlaybackCapabilities? media = _mediaCapabilities;
+    if (media != null) {
+      if (!media.canChangeSpeed && item == VideoControlItem.speed) return false;
+      if (!media.canSeek &&
+          const {
+            VideoControlItem.previousCue,
+            VideoControlItem.nextCue,
+            VideoControlItem.replayCue,
+            VideoControlItem.seekBackward,
+            VideoControlItem.seekForward,
+            VideoControlItem.longSeekBackward,
+            VideoControlItem.longSeekForward,
+            VideoControlItem.previousChapter,
+            VideoControlItem.nextChapter,
+            VideoControlItem.frameBackward,
+            VideoControlItem.frameForward,
+          }.contains(item))
+        return false;
+    }
     // 自定义「快捷键」按钮：**已绑的照常显示，未绑的只露一个加号**（用户拍板改口，
     // 此前是 4 个空槽全摆——一排一模一样的图标既占地方又看不出差别）。
     //

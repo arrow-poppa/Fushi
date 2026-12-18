@@ -147,7 +147,7 @@ extension _VideoControlsTheme on _VideoFushiPageState {
       // ——Windows / macOS 无窗口级背光 API，诚实降级为只有音量，不做画面暗化层冒充
       // 亮度）。fork 侧只认 touch / stylus 指针（[TouchSwipeGestureLayer]），鼠标拖动
       // 一律不进这些识别器；手势层在控制条下方、起点落在按钮 / 进度条上时让给控件。
-      touchSeekGesture: true,
+      touchSeekGesture: _mediaCapabilities?.canSeek ?? true,
       horizontalSeekResolver: _resolveTouchSeekDelta,
       relativeSeekBasePosition: () =>
           Duration(milliseconds: controller.captureRelativeSeekBaseMs() ?? 0),
@@ -238,7 +238,10 @@ extension _VideoControlsTheme on _VideoFushiPageState {
       // （`displaySeekBar`，默认 true），本仓此前从未设过。
       // Apple 桌面：进度条在底部条行内（[_appleInlineSeekLaneContent] 自己挂
       // [MaterialDesktopSeekBar]），fork 不再单独画一条。
-      displaySeekBar: _controlsDensity.showSeekBar && !_appleInlineSeekLane,
+      displaySeekBar:
+          _mediaCapabilities?.isLive != true &&
+          _controlsDensity.showSeekBar &&
+          !_appleInlineSeekLane,
       // 方案 D（BUG-1864 同源缺口）：media_kit 这层**故意留空**，不再是视频快捷键的
       // 挂载点。它只包 `AdaptiveVideoControls` 子树，而字幕列表 / 剧集轨 / 侧栏是
       // `Video` 的**兄弟**——焦点一进面板（[PanelFocusScope] 会主动抢），整张表就够不
@@ -346,13 +349,22 @@ extension _VideoControlsTheme on _VideoFushiPageState {
     required double surfaceWidth,
     required Duration duration,
     required Duration position,
-  }) => VideoHorizontalSeekGesture.resolveDelta(
-    dragDx: dragDx,
-    surfaceWidth: surfaceWidth,
-    duration: duration,
-    position: position,
-    sensitivity: _asbConfig.dragSeekSensitivity,
-  );
+  }) {
+    final Duration delta = VideoHorizontalSeekGesture.resolveDelta(
+      dragDx: dragDx,
+      surfaceWidth: surfaceWidth,
+      duration: duration,
+      position: position,
+      sensitivity: _asbConfig.dragSeekSensitivity,
+    );
+    if (_mediaCapabilities?.isLive != true) return delta;
+    final int? target = _controller?.allowedSeekTarget(
+      (position + delta).inMilliseconds,
+    );
+    return target == null
+        ? Duration.zero
+        : Duration(milliseconds: target) - position;
+  }
 
   /// media_kit 移动控制主题（Android/iOS）：[AdaptiveVideoControls] 在移动端渲染
   /// [MaterialVideoControls]（读本主题），桌面端渲染 [MaterialDesktopVideoControls]
@@ -479,7 +491,7 @@ extension _VideoControlsTheme on _VideoFushiPageState {
       // MaterialVideoControls.onHorizontalDragUpdate/End）：拖动中算目标、松手
       // player.seek，拖回原点（增量 0）自动取消。仅移动端 theme 启用；桌面
       // [_desktopControlsTheme] 不含此字段（鼠标拖进度条 + 键盘 seek 键，诚实降级）。
-      seekGesture: true,
+      seekGesture: _mediaCapabilities?.canSeek ?? true,
       // BUG-1485：把像素→时间的换算从 fork 内建公式换成 Fushi 侧纯函数。fork 默认
       // `seconds = dragDx * duration / 1000` 让**每像素跨越的时间与总时长成正比**，
       // 2 小时的片子每像素 7.2 秒、拖满屏宽 = 48 分钟，用户「一拽就起飞」的根因。
@@ -530,7 +542,8 @@ extension _VideoControlsTheme on _VideoFushiPageState {
       seekBarThumbSize: _videoSeekBarThumbSize * density,
       seekBarHeight: _videoSeekBarTrackHeight * density,
       // 同桌面 theme：mini 档收掉整条进度条，进度交给视频最下方的细线。
-      displaySeekBar: _controlsDensity.showSeekBar,
+      displaySeekBar:
+          _mediaCapabilities?.isLive != true && _controlsDensity.showSeekBar,
       // chrome 前景固定亮色（同桌面 theme，UI 巡检 PR-4 P1）：压固定深色 scrim
       // （material.dart 0x66000000），不随 colorScheme。
       seekBarPositionColor: _videoChromeAccent(cs),

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:fushi/src/sync/remote_video_client.dart'
+    show RemoteVideoPlaybackCapabilities;
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -209,6 +211,29 @@ int chapterIndexForPositionIn(List<VideoChapter> chapters, int posMs) {
 ///   暴露给单测——单测只调 [setCues] + [debugUpdateCueForPosition]，不触发 Player。
 class VideoPlayerController extends ChangeNotifier
     implements VideoPlaybackSource {
+  RemoteVideoPlaybackCapabilities? mediaCapabilities;
+
+  /// The most recent mpv snapshot is conservative for live DVR. Never
+  /// extrapolate across holes in the cached seekable ranges.
+  int? allowedSeekTarget(int targetMs) {
+    final RemoteVideoPlaybackCapabilities? media = mediaCapabilities;
+    if (media == null) return targetMs;
+    if (!media.canSeek) return null;
+    if (!media.isLive) return targetMs;
+    if (!media.supportsDvr) return null;
+    int? nearest;
+    for (final MpvSeekableRange range in _seekableRangesSnapshot) {
+      final int min = (range.start * 1000).ceil();
+      final int max = (range.end * 1000).floor();
+      if (max < min) continue;
+      final int possible = targetMs.clamp(min, max);
+      if (nearest == null ||
+          (targetMs - possible).abs() < (targetMs - nearest).abs())
+        nearest = possible;
+    }
+    return nearest;
+  }
+
   VideoPlayerController() {
     _live.add(this);
   }
@@ -6932,7 +6957,9 @@ class VideoPlayerController extends ChangeNotifier
   /// 修「±秒跳转到 gap 后旧字幕不消失」（尤其暂停重听时）。[skipToCue] 自带 cue-snap，走
   /// [_rawSeekMs] 不吃本保护，避免权威同步先把目标清成 preRoll gap、下一拍才 snap 回而闪烁。
   Future<void> seekMs(int positionMs) async {
-    final int clampedMs = positionMs.clamp(0, 1 << 30);
+    final int? target = allowedSeekTarget(positionMs);
+    if (target == null) return;
+    final int clampedMs = target.clamp(0, 1 << 30);
     _clearSeekTargetSnap();
     // 用户主动改变播放位置 = 放弃「只播这一句就停」的意图（[_oneShotHoldCueIndex]）。
     _oneShotHoldCueIndex = null;
@@ -6972,6 +6999,7 @@ class VideoPlayerController extends ChangeNotifier
   /// 相对当前位置 seek（±[deltaMs]，如 ±10 秒），clamp 到 [0, duration]。
   /// 未 load（无位置）时 no-op 安全。
   Future<void> seekRelative(int deltaMs) async {
+    if (mediaCapabilities?.canSeek == false) return;
     // 用户主动相对 seek 是「离开当前跳转目标」的明确意图：立刻作废主动跳转快照 + 在途
     // seek 宽限，让下个 tick 按真实位置纯推导高亮，不被旧 [skipToCue] 目标误 snap
     // （TODO-565：手动 seek 与 skipToCue 不同路径，手动 seek 仍能清快照）。
@@ -7000,6 +7028,7 @@ class VideoPlayerController extends ChangeNotifier
 
   /// 设置播放倍速（未 load 时也记下 [_lastSpeed]，下次 load 不丢）。
   Future<void> setSpeed(double rate) async {
+    if (mediaCapabilities?.canChangeSpeed == false) return;
     _lastSpeed = rate;
     await _syncAudioSpdif();
     await _player?.setRate(rate);
@@ -7071,6 +7100,7 @@ class VideoPlayerController extends ChangeNotifier
   /// 钳到「上一句起点」以免余量过大串回前一句。上一句起点经 [_prevCueStartMsBefore]
   /// 在升序 [_cues] 上二分求得（无上一句时为 null）。
   Future<void> skipToCue(AudioCue cue) async {
+    if (mediaCapabilities?.canSeek == false) return;
     // 解析目标下标（TODO-565）：seek 落点因 preRoll 偏到目标句之前，落地后那一瞬 position
     // 反推会判成上一句，靠这个快照让 [_syncCueForPosition] 在 preRoll 引导窗口内把高亮
     // snap 回目标句，消除「点第 N 行高亮 N-1」。解析不到下标（cue 不在 _cues）时为 null，
@@ -7087,6 +7117,7 @@ class VideoPlayerController extends ChangeNotifier
       preRollMs: kCueSeekPreRollMs,
       prevCueStartMs: _prevCueStartMsBefore(cue.startMs),
     ).clamp(0, 1 << 30);
+    if (allowedSeekTarget(landingMs) != landingMs) return;
     await _rawSeekMs(landingMs);
     _seekTargetCueIndex = targetIndex;
     // 充满在途 seek 宽限（TODO-565 复核退回的真机时序）：异步 seek 落地前 tick 会先读到
@@ -7114,6 +7145,7 @@ class VideoPlayerController extends ChangeNotifier
   /// [until] 非空时从 [cue] 句首一直播到 [until] 句尾才停（制卡「调整上下文」试听
   /// 多句合并区间用）：一次性 hold 挂在 [until] 上，中间各句照常走过。
   Future<void> replayCue(AudioCue cue, {AudioCue? until}) async {
+    if (mediaCapabilities?.canSeek == false) return;
     // 先 seek（内部 [_rawSeekMs] 会清掉上一次的一次性 hold），再置本次目标——顺序与
     // [skipToCue] 置 [_seekTargetCueIndex] 同构，故绝不会被自清。
     await skipToCue(cue);

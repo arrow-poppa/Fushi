@@ -1,3 +1,4 @@
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -8,7 +9,7 @@ import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart';
 /// 只是引擎会话 [YoutubeChatReplaySession] 的 [ChangeNotifier] 外壳：状态与分页逻辑都在
 /// 会话里，这里不另存一份。播放位置只在有聊天栏挂着（[attachViewer]）时才喂给会话——
 /// 没人看聊天时不向 YouTube 发分页请求。
-class VideoLiveChatReplay extends ChangeNotifier {
+class VideoLiveChatReplay extends VideoLiveChatController {
   VideoLiveChatReplay({
     required this.videoId,
     required String entryContinuation,
@@ -39,6 +40,7 @@ class VideoLiveChatReplay extends ChangeNotifier {
        _session = null;
 
   /// 这份聊天回放属于哪个视频（换集 / 换源时据此判断要不要重建）。
+  @override
   final String videoId;
 
   final ValueListenable<int?> _position;
@@ -52,12 +54,15 @@ class VideoLiveChatReplay extends ChangeNotifier {
   bool _reprobing = false;
 
   /// 是不是「探测失败」的占位（见 [VideoLiveChatReplay.probeFailed]）。
+  @override
   bool get probeFailed => _session == null;
 
   /// 播放头附近的消息窗口（升序，只读视图）。
+  @override
   List<YoutubeChatMessage> get messages =>
       _session?.messages ?? const <YoutubeChatMessage>[];
 
+  @override
   YoutubeChatReplayStatus get status {
     final YoutubeChatReplaySession? session = _session;
     if (session != null) return session.status;
@@ -67,9 +72,11 @@ class VideoLiveChatReplay extends ChangeNotifier {
   }
 
   /// 当前播放位置（毫秒）；播放器还没报过位置时为 0。
+  @override
   int get positionMs => _position.value ?? 0;
 
   /// 位置推送源（聊天栏据此算「已发出」的条数与高亮）。
+  @override
   ValueListenable<int?> get position => _position;
 
   /// 是否有聊天栏在看（[attachViewer] 计数 > 0）。
@@ -77,6 +84,7 @@ class VideoLiveChatReplay extends ChangeNotifier {
 
   /// 聊天栏挂载时调：第一个观看者出现就开始按播放位置分页，并立刻同步一次。横屏侧栏
   /// 收起动画期间与竖屏页签可能短暂同时挂着，所以按计数而不是开关。
+  @override
   void attachViewer() {
     if (_disposed) return;
     _viewers++;
@@ -87,6 +95,7 @@ class VideoLiveChatReplay extends ChangeNotifier {
   }
 
   /// 聊天栏卸载时调：最后一个观看者走了就不再向 YouTube 取页。
+  @override
   void detachViewer() {
     if (_disposed || _viewers == 0) return;
     _viewers--;
@@ -102,6 +111,7 @@ class VideoLiveChatReplay extends ChangeNotifier {
   }
 
   /// 失败后「重试」：取页失败重取这一页；探测失败重新探测。
+  @override
   void retry() {
     final YoutubeChatReplaySession? session = _session;
     if (session != null) {

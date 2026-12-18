@@ -60,16 +60,16 @@ extension _VideoLookupFavorite on _VideoFushiPageState {
     AudioCue? overrideCue,
     int? maxGraphemes,
     bool measureMatch = false,
+    LiveChatLookup? chatLookup,
   }) async {
     final VideoPlayerController? controller = _controller;
     if (controller == null) return 0;
     // BUG-3685：本页（或全屏路由）被别的页面盖住时不起新查词——浮层此刻停靠在屏外，
     // 起了也看不见，却会暂停视频、改高亮。
     if (lookupOwnerRouteCovered) return 0;
-    final ({int start, String term}) span = subtitleLookupSpan(
-      sentence,
-      graphemeIndex,
-    );
+    final ({int start, String term}) span = chatLookup == null
+        ? subtitleLookupSpan(sentence, graphemeIndex)
+        : (start: chatLookup.start, term: chatLookup.term);
     final String term = capSubtitleLookupTerm(span.term, maxGraphemes);
     // 先判空再暂停：空词不弹浮层，不能暂停后无浮层可关→恢复路径永不触发（卡暂停）。
     if (term.isEmpty) return 0;
@@ -86,8 +86,8 @@ extension _VideoLookupFavorite on _VideoFushiPageState {
     // stays whole for mining.
     if (_companionHook.isActive &&
         await routeCompanionLookup(
-          text: maxGraphemes == null ? sentence : term,
-          charIndex: maxGraphemes == null
+          text: maxGraphemes == null && chatLookup == null ? sentence : term,
+          charIndex: maxGraphemes == null && chatLookup == null
               ? videoCompanionCharIndex(sentence, graphemeIndex)
               : -1,
           sentence: sentence,
@@ -126,7 +126,7 @@ extension _VideoLookupFavorite on _VideoFushiPageState {
     // 反馈 rLCxUJ-2i4：被点的行和别的行同时显示、属于同一句（ASS 把一句拆成几条
     // Dialogue）时，制卡 / 收藏 / 「+句」用整句。高亮仍按被点的行（[sentence]）。
     final AudioCue? anchorCue = _lastLookupCue;
-    if (anchorCue != null) {
+    if (anchorCue != null && chatLookup == null) {
       _lastLookupSentence = videoLookupMiningSentence(
         cues: controller.cueStreamOwning(anchorCue),
         anchor: anchorCue,
@@ -148,7 +148,10 @@ extension _VideoLookupFavorite on _VideoFushiPageState {
     final AudioCue? highlightCue = overrideCue ?? _lastLookupCue;
     final int graphemeCount = lookupHighlightGraphemeCount(term, matchedRunes);
     final SubtitleLookupHighlight? nextHighlight =
-        graphemeCount > 0 && highlightCue != null && span.start >= 0
+        chatLookup == null &&
+            graphemeCount > 0 &&
+            highlightCue != null &&
+            span.start >= 0
         ? SubtitleLookupHighlight(
             sentence: sentence,
             cueStartMs: highlightCue.startMs,

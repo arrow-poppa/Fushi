@@ -623,3 +623,15 @@ abstract interface class RemoteVideoPlaybackSync {
   /// checkStatus），调用方 best-effort 捕获——本地 prefs 已持久化，不阻塞播放。
   Future<void> putRemoteVideoPlayback(String id, VideoPlaybackSyncState state);
 }
+
+/// Properties of the currently resolved media. Re-read after each source change.
+/// Missing capabilities preserve the legacy behavior of other remote clients.
+abstract interface class RemoteVideoPlaybackCapabilities {
+  bool get isLive;
+  bool get canSeek;
+  bool get canChangeSpeed;
+  bool get hasLiveEdge;
+  bool get supportsDvr;
+  bool get supportsAudioOnly;
+  String get latencyProfile;
+}

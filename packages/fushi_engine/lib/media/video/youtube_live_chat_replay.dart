@@ -24,6 +24,7 @@
 library;
 
 import 'dart:async';
+import 'package:fushi_engine/media/video/live_chat_entry.dart';
 import 'dart:collection' show UnmodifiableListView;
 import 'dart:convert' show jsonDecode;
 import 'dart:isolate' show Isolate;
@@ -44,43 +45,8 @@ const String kYoutubeChatWebClientVersion = '2.20261119.07.00';
 /// 单次请求上限：连上后被 tarpit 时不让聊天栏永远停在「加载中」。
 const Duration kYoutubeChatRequestTimeout = Duration(seconds: 20);
 
-/// 一条聊天回放消息。[offsetMs] 是它在视频时间轴上的位置（`videoOffsetTimeMsec`）。
-@immutable
-class YoutubeChatMessage {
-  const YoutubeChatMessage({
-    required this.id,
-    required this.offsetMs,
-    required this.author,
-    required this.text,
-    this.paidAmount,
-  });
-
-  final String id;
-  final int offsetMs;
-  final String author;
-
-  /// 正文：文字段原样拼接；Unicode 表情是字符本身；频道自定义表情用它的短码
-  /// （`:_shukkin:`，与 YouTube 图片的替代文本一致）。
-  final String text;
-
-  /// Super Chat 金额（`¥1,000`）；普通消息为 null。
-  final String? paidAmount;
-
-  @override
-  bool operator ==(Object other) =>
-      other is YoutubeChatMessage &&
-      other.id == id &&
-      other.offsetMs == offsetMs &&
-      other.author == author &&
-      other.text == text &&
-      other.paidAmount == paidAmount;
-
-  @override
-  int get hashCode => Object.hash(id, offsetMs, author, text, paidAmount);
-
-  @override
-  String toString() => 'YoutubeChatMessage($offsetMs, $author: $text)';
-}
+/// Compatibility name for the replay API.
+typedef YoutubeChatMessage = LiveChatEntry;
 
 /// `get_live_chat_replay` 的一页。
 @immutable
@@ -427,22 +393,7 @@ YoutubeChatReplayPage decodeYoutubeChatReplayPage(String body) {
 }
 
 /// 聊天回放会话的状态。
-enum YoutubeChatReplayStatus {
-  /// 还没取过（或刚跳转，旧窗口已清）且没有请求在途。
-  idle,
-
-  /// 有请求在途。
-  loading,
-
-  /// 已有一段连续窗口，可接着往后取。
-  ready,
-
-  /// 窗口已到聊天回放末尾（再往后没有消息）。
-  ended,
-
-  /// 最近一次请求失败；[YoutubeChatReplaySession.retry] 之前不再自动请求。
-  failed,
-}
+typedef YoutubeChatReplayStatus = LiveChatStatus;
 
 /// 一个视频的聊天回放会话：持有「播放头附近的一段连续消息窗口」并按播放进度分页。
 ///
@@ -673,16 +624,7 @@ class YoutubeChatReplaySession {
 
 /// [messages]（按时间升序）里 `offsetMs <= positionMs` 的条数——即播放到此刻「已经发出」
 /// 的消息数（二分）。
-int youtubeChatVisibleCount(List<YoutubeChatMessage> messages, int positionMs) {
-  int lo = 0;
-  int hi = messages.length;
-  while (lo < hi) {
-    final int mid = (lo + hi) >> 1;
-    if (messages[mid].offsetMs <= positionMs) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
-}
+int youtubeChatVisibleCount(
+  List<YoutubeChatMessage> messages,
+  int positionMs,
+) => liveChatVisibleCount(messages, positionMs);

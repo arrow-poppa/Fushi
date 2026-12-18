@@ -11763,8 +11763,9 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
             VideoControlItem.nextChapter,
             VideoControlItem.frameBackward,
             VideoControlItem.frameForward,
-          }.contains(item))
+          }.contains(item)) {
         return false;
+      }
     }
     // 自定义「快捷键」按钮：**已绑的照常显示，未绑的只露一个加号**（用户拍板改口，
     // 此前是 4 个空槽全摆——一排一模一样的图标既占地方又看不出差别）。

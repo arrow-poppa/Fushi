@@ -43,8 +43,9 @@ extension _VideoLiveChat on _VideoFushiPageState {
     final Object? source = _effectiveRemoteClient;
     if (source is VideoLiveChatSource && controller != null) {
       if (identical(controller, _liveChatController) &&
-          _liveChat?.realtime == true)
+          _liveChat?.realtime == true) {
         return;
+      }
       final VideoLiveChatController? live = source.createLiveChat(
         controller.positionMsListenable,
       );

@@ -36,7 +36,7 @@ Future<void> playTwitchLive(
     probe: client.fetchPlaylist,
     chat: client.authenticated && client.auth.scopes.contains('user:read:chat')
         ? (ValueListenable<int?> position) => TwitchLiveChatController(
-            client: client,
+            transport: ClientChatTransport(client),
             channel: channel,
             position: position,
           )
@@ -147,8 +147,9 @@ final class TwitchVideoClient
     String id, {
     int episodeIndex = 0,
   }) async {
-    if (_closed || id != info.id || episodeIndex != 0)
+    if (_closed || id != info.id || episodeIndex != 0) {
       throw StateError('Invalid live channel');
+    }
     final int generation = ++_generation;
     // Refresh on each open/retry. Signed playlist URIs never serve as stable IDs.
     final ResolvedPlaybackSource source = await resolve();
@@ -183,12 +184,14 @@ final class TwitchVideoClient
         final QualityVariant v = variants[i];
         if (!v.audioOnly &&
             v.bandwidth > 0 &&
-            (index < 0 || v.bandwidth < variants[index].bandwidth))
+            (index < 0 || v.bandwidth < variants[index].bandwidth)) {
           index = i;
+        }
       }
     }
-    if (index < 0)
+    if (index < 0) {
       index = variants.indexWhere((v) => v.isSource && !v.audioOnly);
+    }
     if (index < 0) index = variants.indexWhere((v) => !v.audioOnly);
     final String uri = index < 0 ? source.sourceUri : variants[index].uri;
     bool dvr = false;
@@ -203,8 +206,9 @@ final class TwitchVideoClient
         final HlsPlaylistInfo media = await probe!(uri);
         dvr = media.kind == 'media' && media.isLive && media.supportsDvr;
       } on TwitchException catch (error) {
-        if (error.code == 'blocked_by_filter' || error.code == 'cancelled')
+        if (error.code == 'blocked_by_filter' || error.code == 'cancelled') {
           rethrow;
+        }
         // The playable source is still usable without optional DVR metadata.
       }
     }

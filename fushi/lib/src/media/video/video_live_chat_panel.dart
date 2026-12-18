@@ -171,8 +171,9 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       },
       onLongPressMoveUpdate: (e) {
         final LiveChatHit? hit = _hitTest(e.globalPosition);
-        if (hit != null && hit.message.id == _first?.message.id)
+        if (hit != null && hit.message.id == _first?.message.id) {
           setState(() => _last = hit);
+        }
       },
       onLongPressCancel: _endSelection,
       onLongPressEnd: (_) {
@@ -458,7 +459,9 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
         children: <Widget>[
           Expanded(
             child: Text(
-              widget.chat.realtime ? 'Chat' : t.video_live_chat_title,
+              widget.chat.realtime
+                  ? widget.chat.contextTitle ?? 'Chat'
+                  : t.video_live_chat_title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(

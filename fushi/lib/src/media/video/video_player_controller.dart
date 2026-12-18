@@ -228,8 +228,9 @@ class VideoPlayerController extends ChangeNotifier
       if (max < min) continue;
       final int possible = targetMs.clamp(min, max);
       if (nearest == null ||
-          (targetMs - possible).abs() < (targetMs - nearest).abs())
+          (targetMs - possible).abs() < (targetMs - nearest).abs()) {
         nearest = possible;
+      }
     }
     return nearest;
   }

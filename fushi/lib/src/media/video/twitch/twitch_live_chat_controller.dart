@@ -60,6 +60,11 @@ final class TwitchChatWindow {
   late final List<TwitchChatEntry> messages = UnmodifiableListView(_visible);
   int _units = 0, _pendingUnits = 0;
   bool gap = false;
+
+  void markGap() {
+    gap = true;
+  }
+
   int get pendingCount => _pending.length;
 
   void _append(TwitchChatEntry entry) {
@@ -121,14 +126,63 @@ final class TwitchChatWindow {
   }
 }
 
+/// Keep EventSub and Helix in the existing client. A narrow interface lets
+/// tests drive real lifecycle and moderation callbacks without an FFI worker.
+abstract interface class TwitchChatTransport {
+  Stream<ChatBatchEvent> get batches;
+  Stream<ChatSessionEvent> get sessions;
+  Stream<ChatResyncEvent> get resyncs;
+  Future<ChatSession> join(String channel);
+  Future<void> leave(ChatSession session);
+  bool get writable;
+  Future<bool> send(String broadcaster, String text);
+  Future<String> refresh(String channel);
+}
+
+final class ClientChatTransport implements TwitchChatTransport {
+  const ClientChatTransport(this.client);
+  final TwitchClient client;
+  @override
+  Stream<ChatBatchEvent> get batches => client.chatBatches;
+  @override
+  Stream<ChatSessionEvent> get sessions => client.chatSessions;
+  @override
+  Stream<ChatResyncEvent> get resyncs => client.chatResyncs;
+  @override
+  Future<ChatSession> join(String channel) => client.joinChat(channel);
+  @override
+  Future<void> leave(ChatSession session) async {
+    if (identical(client.chatSession, session)) await client.leaveChat();
+  }
+
+  @override
+  bool get writable => client.auth.scopes.contains('user:write:chat');
+  @override
+  Future<bool> send(String broadcaster, String text) async =>
+      (await client.sendChatMessage(
+        broadcasterId: broadcaster,
+        message: text,
+      )).isSent;
+  @override
+  Future<String> refresh(String channel) async {
+    final TwitchChannelProfile profile = await client.channelProfile(
+      login: channel,
+    );
+    return profile.stream?.title ?? profile.channel.title;
+  }
+}
+
 final class TwitchLiveChatController extends VideoLiveChatController {
   TwitchLiveChatController({
-    required this.client,
+    required this.transport,
     required this.channel,
     required this.position,
   });
-  final TwitchClient client;
+  final TwitchChatTransport transport;
   final String channel;
+  int? _refreshing;
+  @override
+  String? contextTitle;
   @override
   final ValueListenable<int?> position;
   final TwitchChatWindow _window = TwitchChatWindow();
@@ -153,19 +207,14 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   LiveChatStatus status = LiveChatStatus.idle;
   @override
   bool get canSend =>
-      status == LiveChatStatus.ready &&
-      _session != null &&
-      client.auth.scopes.contains('user:write:chat');
+      status == LiveChatStatus.ready && _session != null && transport.writable;
 
   @override
   Future<bool> send(String text) async {
     final ChatSession? session = _session;
     if (!canSend || session == null || text.trim().isEmpty) return false;
     try {
-      return (await client.sendChatMessage(
-        broadcasterId: session.broadcasterId,
-        message: text,
-      )).isSent;
+      return await transport.send(session.broadcasterId, text);
     } on TwitchException {
       return false;
     }
@@ -179,10 +228,11 @@ final class TwitchLiveChatController extends VideoLiveChatController {
         _holds.isEmpty &&
         _window.pendingCount > 0) {
       _window.resume();
-      if (!_disposed)
+      if (!_disposed) {
         scheduleMicrotask(() {
           if (!_disposed) notifyListeners();
         });
+      }
     }
   }
 
@@ -211,54 +261,64 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       id == _session?.sessionId &&
       generation == _session?.generation;
 
+  Future<void> _refreshMetadata(int epoch) async {
+    if (_refreshing == epoch) return;
+    _refreshing = epoch;
+    try {
+      final String title = await transport.refresh(channel);
+      if (_disposed || epoch != _epoch) return;
+      contextTitle = title;
+      notifyListeners();
+    } on TwitchException {
+      // A metadata failure must not interrupt an otherwise healthy socket.
+    } finally {
+      if (_refreshing == epoch) _refreshing = null;
+    }
+  }
+
   Future<void> _join() async {
     final int epoch = ++_epoch;
     status = LiveChatStatus.loading;
     try {
-      final ChatSession session = await client.joinChat(channel);
+      final ChatSession session = await transport.join(channel);
       if (_disposed || epoch != _epoch) {
-        if (identical(client.chatSession, session) && _viewers == 0)
-          unawaited(_leave());
+        if (_viewers == 0) {
+          unawaited(_leave(session));
+        }
         return;
       }
       _session = session;
       status = LiveChatStatus.ready;
       _subscriptions.add(
-        client.chatBatches.listen((batch) {
+        transport.batches.listen((batch) {
           if (_accept(batch.sessionId, batch.generation) &&
               _window.apply(
                 batch.items,
                 frozen: _holds.isNotEmpty,
                 positionMs: positionMs,
-              ))
+              )) {
             notifyListeners();
+          }
         }),
       );
       _subscriptions.add(
-        client.chatResyncs.listen((event) {
+        transport.resyncs.listen((event) {
           if (!_accept(event.sessionId, event.generation)) return;
-          _window.gap = true;
+          _window.markGap();
+          unawaited(_refreshMetadata(epoch));
           notifyListeners();
         }),
       );
       _subscriptions.add(
-        client.chatSessions.listen((event) {
+        transport.sessions.listen((event) {
           if (!_accept(event.sessionId, event.generation)) return;
+          if (event.detail == 'worker_crashed') _window.markGap();
           status = switch (event.state) {
             'closed' || 'error' => LiveChatStatus.failed,
             'connected' => LiveChatStatus.ready,
             _ => LiveChatStatus.loading,
           };
           notifyListeners();
-        }),
-      );
-      _subscriptions.add(
-        client.events.listen((event) {
-          if (event.error == 'worker_crashed' && epoch == _epoch) {
-            _window.gap = true;
-            status = LiveChatStatus.failed;
-            notifyListeners();
-          }
         }),
       );
     } on TwitchException {
@@ -268,9 +328,9 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     notifyListeners();
   }
 
-  Future<void> _leave() async {
+  Future<void> _leave(ChatSession session) async {
     try {
-      await client.leaveChat();
+      await transport.leave(session);
     } on TwitchException {
       // The hub may already have closed this worker during logout.
     }
@@ -282,10 +342,10 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       unawaited(sub.cancel());
     }
     _subscriptions.clear();
-    if (_session != null && identical(client.chatSession, _session))
-      unawaited(_leave());
+    final ChatSession? session = _session;
+    if (session != null) unawaited(_leave(session));
     _session = null;
-    if (messages.isNotEmpty) _window.gap = true;
+    if (messages.isNotEmpty) _window.markGap();
   }
 
   @override

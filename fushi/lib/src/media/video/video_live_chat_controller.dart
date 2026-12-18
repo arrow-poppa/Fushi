@@ -16,6 +16,7 @@ abstract class VideoLiveChatController extends ChangeNotifier {
   void detachViewer();
   void retry();
   bool get realtime => false;
+  String? get contextTitle => null;
   bool get gap => false;
   bool get canSend => false;
   Future<bool> send(String text) async => false;

@@ -251,6 +251,9 @@ import 'package:fushi_engine/media/video/video_book_repository.dart';
 import 'package:fushi/src/pages/implementations/dictionary_popup_webview.dart';
 import 'package:fushi/src/pages/implementations/video_fushi_page.dart';
 import 'package:fushi/src/media/video/external_video_ingest.dart';
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/profile/extension_profile_adapter.dart';
 import 'package:fushi/src/profile/profile_view_model.dart';
 import 'package:fushi_core/fushi_core.dart'
@@ -2376,6 +2379,12 @@ class _FushiReaderAppState extends ConsumerState<FushiReaderApp>
     if (uri == null || uri.host != 'auth' || uri.pathSegments.isEmpty) return;
 
     final String provider = uri.pathSegments.first;
+    // Twitch answers a refusal with `error=` and no code, so it is handled
+    // before the cloud-sync providers' "code is required" check.
+    if (provider == 'twitch') {
+      await _handleTwitchRedirect(uri);
+      return;
+    }
     final String? code = uri.queryParameters['code'];
     final String? error = uri.queryParameters['error'];
     if (code == null) {
@@ -2403,6 +2412,45 @@ class _FushiReaderAppState extends ConsumerState<FushiReaderApp>
       );
     } catch (e) {
       FushiToast.show(msg: friendlySyncError(e), severity: ToastSeverity.error);
+    }
+  }
+
+  /// Completes a Twitch browser sign-in from `fushi://auth/twitch?code=..&state=..`.
+  /// Only a build with Twitch ([isTwitchSourcesAvailable]) looks at it. The core
+  /// checks `state` against the one it issued; the redirect is never logged and
+  /// nothing of it is shown.
+  Future<void> _handleTwitchRedirect(Uri uri) async {
+    if (!isTwitchSourcesAvailable) return;
+    final TwitchSessionHub hub = TwitchSessionHub.instance;
+    final TwitchRedirectResult result = await hub.handlePkceRedirect(
+      uri,
+      database: ref.read(appProvider).database,
+    );
+    switch (result) {
+      case TwitchRedirectResult.ignored:
+        return;
+      case TwitchRedirectResult.signedIn:
+        FushiToast.show(
+          msg: TwitchText.signInSucceeded,
+          severity: ToastSeverity.success,
+        );
+      case TwitchRedirectResult.denied:
+        FushiToast.show(
+          msg: TwitchText.signInRedirectDenied,
+          severity: ToastSeverity.error,
+        );
+      case TwitchRedirectResult.invalid:
+        FushiToast.show(
+          msg: TwitchText.signInRedirectInvalid,
+          severity: ToastSeverity.error,
+        );
+      case TwitchRedirectResult.failed:
+        FushiToast.show(
+          msg: TwitchText.errorFor(
+            hub.lastRedirectErrorCode ?? TwitchText.unexpected,
+          ),
+          severity: ToastSeverity.error,
+        );
     }
   }
 

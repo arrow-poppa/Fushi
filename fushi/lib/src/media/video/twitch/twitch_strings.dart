@@ -1,0 +1,358 @@
+/// User-visible text of the Twitch front end.
+///
+/// The whole front end exists only in builds with `FUSHI_TWITCH=true`
+/// (`twitch_gate.dart`), so its text is kept in one place as plain English
+/// constants, like the Stremio validation route. Move these to generated locale
+/// keys (`dart fushi/tool/i18n_sync.dart`) before enabling the feature by
+/// default.
+///
+/// Error text is **value-free**: it is chosen from the short error code of the
+/// native core and never carries a URL, a token, a header or a response body.
+library;
+
+import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
+import 'package:fushi_twitch/fushi_twitch.dart' show TwitchException;
+
+abstract final class TwitchText {
+  // ── names ────────────────────────────────────────────────────────────────
+
+  static const String name = 'Twitch';
+  static const String settingsTitle = 'Twitch';
+  static const String settingsRowSubtitle =
+      'Client ID, sign-in, live resolver, filter and diagnostics';
+
+  // ── hub status ───────────────────────────────────────────────────────────
+
+  static const String statusUnavailable = 'Not available in this build';
+  static const String statusDisabled = 'Turned off';
+  static const String statusNeedsClientId = 'Client ID needed';
+  static const String statusIdle = 'Ready to start';
+  static const String statusStarting = 'Starting…';
+  static const String statusReady = 'Connected';
+  static const String statusFailed = 'Could not start';
+  static const String statusCrashed = 'Worker stopped';
+
+  // ── client ID and account ────────────────────────────────────────────────
+
+  static const String accountSection = 'Account';
+  static const String clientIdSection = 'Twitch application';
+  static const String clientIdHelp =
+      'Fushi ships no Twitch application of its own. Create one in the Twitch '
+      'Developer Console and paste its Client ID here. Nothing starts until '
+      'you do.';
+  static const String clientIdLabel = 'Client ID';
+  static const String clientIdSave = 'Save';
+  static const String clientIdRemove = 'Remove';
+  static const String clientIdInvalid =
+      'This does not look like a Twitch Client ID.';
+  static const String clientIdChangeNote =
+      'Changing or removing the Client ID signs you out.';
+  static const String clientIdSaved = 'Client ID saved';
+
+  static const String signedOut = 'Not signed in';
+  static String signedInAs(String login) =>
+      login.isEmpty ? 'Signed in' : 'Signed in as $login';
+  static const String signIn = 'Sign in with a code';
+  static const String signInHelp =
+      'Twitch shows a short code. Open its page on any device, enter the code '
+      'and confirm. No redirect address is needed.';
+  static const String signInCodeLabel = 'Your code';
+  static const String signInOpenPage = 'Open the Twitch page';
+  static const String signInWaiting = 'Waiting for you to confirm on Twitch…';
+  static const String signInDenied = 'The sign-in was refused on Twitch.';
+  static const String signInExpired = 'The code expired. Start again.';
+  static const String signInCancelled = 'Sign-in cancelled.';
+  static const String signInCancel = 'Cancel';
+  static const String signInSucceeded = 'Signed in to Twitch';
+  static const String signInRedirectDenied = 'The Twitch sign-in was refused.';
+  static const String signInRedirectInvalid =
+      'The Twitch sign-in answer was not valid.';
+  static const String signInBrowser = 'Sign in with the browser';
+  static const String signInBrowserHint =
+      'Advanced. Needs the redirect address below to be registered in your '
+      'Twitch application.';
+  static const String redirectAddress = 'Redirect address';
+  static const String signOut = 'Sign out';
+  static const String needsSignIn =
+      'Sign in to browse live channels. You can still open a channel by name.';
+
+  // ── switch and worker ────────────────────────────────────────────────────
+
+  static const String activeTitle = 'Use Twitch';
+  static const String activeHint =
+      'Off keeps Twitch out of the way and stops its background worker. Your '
+      'settings and sign-in are kept.';
+  static const String workerSection = 'Background worker';
+  static const String restartWorker = 'Restart worker';
+  static const String restartHint =
+      'Starts a fresh native worker. Use it after a crash or after changing '
+      'the event transport.';
+  static const String restartNeeded = 'Restart the worker to apply this.';
+  static const String working = 'Working…';
+
+  // ── feed ─────────────────────────────────────────────────────────────────
+
+  static const String feedSection = 'Feed';
+  static const String feedLanguagesTitle = 'Feed languages';
+  static const String feedLanguagesHint =
+      'Only streams in these languages are listed. None selected shows every '
+      'language. This is independent from the app and the language you learn.';
+  static const String feedLanguagesAll = 'All languages';
+  static const String latencyTitle = 'Latency profile';
+  static const String latencyHint = 'Applies to the next live stream you open.';
+  static const String latencyStandard = 'Standard';
+  static const String latencyLow = 'Low latency';
+  static const String latencyLowBandwidth = 'Low bandwidth';
+
+  static String latencyLabel(String profile) => switch (profile) {
+    'low_latency' => latencyLow,
+    'low_bandwidth' => latencyLowBandwidth,
+    _ => latencyStandard,
+  };
+
+  // ── live resolver ────────────────────────────────────────────────────────
+
+  static const String resolverSection = 'Live resolver';
+  static const String resolverHint =
+      'Fushi plays live channels only through an address you provide and '
+      'ships none. Twitch sign-in tokens are never sent to it.';
+  static const String endpointsEmpty = 'No endpoint profiles yet.';
+  static const String endpointAdd = 'Add profile';
+  static const String endpointEdit = 'Edit';
+  static const String endpointDelete = 'Delete';
+  static const String endpointSave = 'Save profile';
+  static const String endpointCancel = 'Cancel';
+  static const String endpointNeedsAttention =
+      'Needs attention: not applied until fixed.';
+  static const String endpointDisabledTag = 'Off';
+  static const String endpointSaveFailed =
+      'The profile could not be saved to the secure storage.';
+  static const String endpointStorageUnreadable =
+      'The secure storage could not be read, so profiles cannot be edited.';
+  static const String endpointUrlHelp =
+      r'A base address such as https://host, or a template that contains '
+      r'$channelName (or {channelName}) where the channel goes. Only https '
+      r'is accepted. The address is stored in the secure storage and never '
+      r'shown in full.';
+  static const String fieldId = 'Identifier';
+  static const String fieldName = 'Name (optional)';
+  static const String fieldUrl = 'Address';
+  static const String fieldPriority = 'Priority (lower first)';
+  static const String fieldTimeout = 'Connect timeout (ms)';
+  static const String fieldHealthUrl = 'Health check address (optional)';
+  static const String fieldHeaders =
+      'Headers (optional, one Name: value per line)';
+  static const String fieldHeadersHint =
+      'Allowed: User-Agent, Referer, Origin, Accept-Language.';
+  static const String fieldEnabled = 'Enabled';
+
+  // ── routing ──────────────────────────────────────────────────────────────
+
+  static const String policySection = 'Routing';
+  static const String policySelected = 'Preferred profile';
+  static const String policyByPriority = 'By priority';
+  static const String policyAutoFailover = 'Fail over automatically';
+  static const String policyAutoFailoverHint =
+      'Try the next profile when the preferred one fails.';
+  static const String policyRetries = 'Retries per profile';
+  static const String policyFailureThreshold = 'Failures before cooling down';
+  static const String policyCooldown = 'Cool-down (seconds)';
+  static const String policyHealthInterval = 'Health check every (seconds)';
+  static const String policyHealthIntervalHint =
+      '0 turns periodic checks off; otherwise 5 to 3600.';
+  static const String policySaved = 'Routing saved';
+
+  // ── health ───────────────────────────────────────────────────────────────
+
+  static const String healthSection = 'Health';
+  static const String healthCheck = 'Check now';
+  static const String healthNone = 'No endpoint has been checked yet.';
+  static const String healthNoEndpoints = 'Add a profile to check it.';
+  static const String healthChecking = 'Checking…';
+
+  static String healthState(String state) => switch (state) {
+    'healthy' => 'Healthy',
+    'degraded' => 'Degraded',
+    'cooling_down' || 'open' => 'Cooling down',
+    'disabled' => 'Off',
+    'unknown' => 'Not checked',
+    _ => state.isEmpty ? 'Not checked' : state,
+  };
+
+  static String healthDetail({
+    required int successes,
+    required int failures,
+    int? latencyMs,
+    String? lastError,
+  }) {
+    final List<String> parts = <String>[
+      '$successes ok / $failures failed',
+      if (latencyMs != null) '$latencyMs ms',
+      if (lastError != null && lastError.isNotEmpty) errorFor(lastError),
+    ];
+    return parts.join(' · ');
+  }
+
+  // ── request filter ───────────────────────────────────────────────────────
+
+  static const String filterSection = 'Request filter';
+  static const String filterHint =
+      'Optional. Checks every address the Twitch worker is about to request '
+      'against your rules and refuses the ones that match.';
+  static const String filterEnable = 'Enable the request filter';
+  static const String filterBuiltin = 'Include the built-in domain list';
+  static const String filterBlock = 'Block rules (one per line)';
+  static const String filterAllow = 'Allow rules (one per line, always win)';
+  static const String filterApply = 'Apply rules';
+  static const String filterApplied = 'Rules applied';
+  static const String filterStatsNone = 'Start the worker to see statistics.';
+
+  static String filterStats({
+    required int blocked,
+    required int allowed,
+    required int domainRules,
+    required int urlRules,
+    required int allowRules,
+    required int builtinRules,
+  }) =>
+      '$blocked blocked · $allowed allowed · $domainRules domain, '
+      '$urlRules URL, $allowRules allow, $builtinRules built-in rules';
+
+  // ── diagnostics ──────────────────────────────────────────────────────────
+
+  static const String diagnosticsSection = 'Diagnostics';
+  static const String transportTitle = 'Event transport';
+  static const String transportHint =
+      'How chat and health events travel from the native core. Auto uses the '
+      'binary lane when the library has it. Applies after restarting the '
+      'worker.';
+  static const String transportAuto = 'Auto';
+  static const String transportBinary = 'Binary only';
+  static const String transportJson = 'JSON poll';
+  static const String diagnosticsEmpty =
+      'Start the worker to see its diagnostics.';
+
+  static String transportLabel(String transport) => switch (transport) {
+    'binary' => transportBinary,
+    'json' => transportJson,
+    _ => transportAuto,
+  };
+
+  // ── errors ───────────────────────────────────────────────────────────────
+
+  static const String unexpected = 'unexpected';
+
+  static String errorFor(String code) => switch (code) {
+    // Package and library.
+    'native' => 'The Twitch native library could not be loaded on this device.',
+    'abi' => 'The Twitch native library does not match this version of Fushi.',
+    'bridge' => 'The Twitch worker stopped responding.',
+    'busy' =>
+      'Twitch is still shutting down an earlier worker. Try again in a moment.',
+    'storage' => 'The secure storage could not be read or written.',
+    'closed' => 'Twitch was closed.',
+    'cancelled' => 'The request was cancelled.',
+    'not_ready' => 'Twitch is not ready yet.',
+    // Network and service.
+    'network' => 'Could not reach Twitch. Check your connection.',
+    'timeout' => 'Twitch took too long to answer.',
+    'unauthorized' => 'Your Twitch session expired. Sign in again.',
+    'forbidden' => 'Twitch refused this request for your account.',
+    'not_found' => 'Twitch has no such channel or item.',
+    'rate_limited' => 'Twitch is limiting requests. Wait a little and retry.',
+    'server_error' ||
+    'http_status' => 'Twitch had a problem answering. Try again later.',
+    'malformed' ||
+    'response_too_large' => 'Twitch sent an answer Fushi could not read.',
+    'insecure_url' || 'redirect_blocked' =>
+      'A request was blocked because its address is unsafe.',
+    // Sign-in.
+    'not_configured' => 'Add your Twitch Client ID in the Twitch settings.',
+    'no_pending_flow' => 'No sign-in is in progress. Start again.',
+    'state_mismatch' => 'The sign-in answer did not match the request.',
+    'access_denied' => 'The sign-in was refused.',
+    'device_code_expired' => 'The sign-in code expired. Start again.',
+    'unsupported_by_helix_api' => 'Twitch does not offer this action to apps.',
+    // Playback.
+    'authorization_required' || 'direct_unavailable' =>
+      'Fushi does not play Twitch directly. Add your own live resolver in the '
+          'Twitch settings.',
+    'invalid_channel' => 'That is not a valid Twitch channel name.',
+    'invalid_profile' =>
+      'An endpoint profile is not valid. Check it in the Twitch settings.',
+    'no_endpoint' =>
+      'No live resolver is set up. Add one in the Twitch settings.',
+    'circuit_open' =>
+      'Every live resolver is cooling down after failures. Try again soon.',
+    'endpoint_failed' => 'The live resolver did not return a stream.',
+    'unsupported_kind' ||
+    'playlist_invalid' => 'The resolver returned something Fushi cannot play.',
+    'invalid_source' => 'The resolver returned a source that is not allowed.',
+    'blocked_by_filter' => 'The request filter blocked this address.',
+    'not_joined' => 'Chat is not connected.',
+    // Hub.
+    'unavailable' => 'Twitch is not available in this build.',
+    'disabled' => 'Twitch is turned off in the settings.',
+    'client_id_missing' => 'Add your Twitch Client ID in the Twitch settings.',
+    'not_attached' => 'Twitch is not set up yet.',
+    'crashed' =>
+      'The Twitch worker stopped. Restart it from the Twitch settings.',
+    _ => 'Something went wrong with Twitch.',
+  };
+
+  // ── endpoint validation ──────────────────────────────────────────────────
+
+  static String endpointIssue(TwitchEndpointIssue issue) => switch (issue) {
+    TwitchEndpointIssue.idEmpty => 'Give the profile an identifier.',
+    TwitchEndpointIssue.idInvalid =>
+      'The identifier may only use letters, digits, "_", "." and "-" '
+          '(up to $kTwitchEndpointIdMaxLength characters).',
+    TwitchEndpointIssue.idDuplicate =>
+      'Another profile already uses this identifier.',
+    TwitchEndpointIssue.nameTooLong =>
+      'The name is too long or has control characters.',
+    TwitchEndpointIssue.urlEmpty => 'Enter the resolver address.',
+    TwitchEndpointIssue.urlTooLong => 'The address is too long.',
+    TwitchEndpointIssue.urlInvalid => 'This is not a valid address.',
+    TwitchEndpointIssue.urlNotHttps => 'Only https:// addresses are accepted.',
+    TwitchEndpointIssue.urlHasCredentials =>
+      'Do not put a user name or password in the address.',
+    TwitchEndpointIssue.urlHasFragment => 'Remove the part after "#".',
+    TwitchEndpointIssue.urlQueryWithoutTemplate =>
+      r'A base address cannot have a query. Use a template with $channelName '
+          'instead.',
+    TwitchEndpointIssue.urlTemplateInHost =>
+      'The channel placeholder cannot be part of the host name.',
+    TwitchEndpointIssue.healthUrlInvalid =>
+      'The health check address must be a plain https:// address.',
+    TwitchEndpointIssue.timeoutOutOfRange =>
+      'The timeout must be between $kTwitchEndpointMinTimeoutMs and '
+          '$kTwitchEndpointMaxTimeoutMs ms.',
+    TwitchEndpointIssue.priorityOutOfRange =>
+      'The priority must be between -$kTwitchEndpointPriorityLimit and '
+          '$kTwitchEndpointPriorityLimit.',
+    TwitchEndpointIssue.headerNotAllowed =>
+      'Only User-Agent, Referer, Origin and Accept-Language headers are '
+          'allowed.',
+    TwitchEndpointIssue.headerValueInvalid =>
+      'A header value is empty, too long or has control characters.',
+    TwitchEndpointIssue.tooManyProfiles =>
+      'At most $kTwitchMaxEndpointProfiles profiles can be kept.',
+  };
+}
+
+/// Text for [error] that carries no value: the short error code mapped to an
+/// actionable sentence. Never includes a message, URL or token.
+String describeTwitchError(Object error) {
+  if (error is TwitchHubFailure) return TwitchText.errorFor(error.displayCode);
+  if (error is TwitchException) return TwitchText.errorFor(error.code);
+  return TwitchText.errorFor(TwitchText.unexpected);
+}
+
+/// Anything with a short code the UI can show (implemented by the hub's
+/// exception, so this file does not import the hub).
+abstract interface class TwitchHubFailure {
+  /// The code whose text explains the failure best: the underlying native code
+  /// when there is one, else the hub's own.
+  String get displayCode;
+}

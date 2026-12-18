@@ -1,0 +1,814 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/media/video/twitch/twitch_device_login.dart';
+import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
+import 'package:fushi/src/media/video/twitch/twitch_endpoint_store.dart';
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
+import 'package:fushi_twitch/fushi_twitch.dart'
+    show TwitchClient, TwitchEventTransport, TwitchException, TwitchVault;
+
+// These tests never start the native client: the hub's whole point is that the
+// paths below (gate closed, no Client ID, switched off, a failing start) create
+// nothing. A client factory that is reached unexpectedly is counted and fails
+// the start, so the assertions on `clientsCreated` catch it.
+
+const String _clientId = 'abcdef0123456789';
+const String _otherClientId = 'zyxwvu9876543210';
+const Map<String, String> _withClientId = <String, String>{
+  kTwitchClientIdKey: '"$_clientId"',
+};
+
+class _FakeDatabase extends Fake implements FushiDatabase {}
+
+class _MemoryVault implements TwitchVault {
+  _MemoryVault([this.value]);
+
+  String? value;
+  bool failRead = false;
+  int reads = 0;
+  final List<String?> writes = <String?>[];
+
+  @override
+  Future<String?> read() async {
+    reads++;
+    if (failRead) throw StateError('locked');
+    return value;
+  }
+
+  @override
+  Future<void> write(String? next) async {
+    writes.add(next);
+    value = next;
+  }
+}
+
+class _Storage {
+  _Storage([Map<String, String>? initial])
+    : values = <String, String>{...?initial};
+
+  final Map<String, String> values;
+  int reads = 0;
+  final List<String> writes = <String>[];
+
+  Future<String?> read(String key) async {
+    reads++;
+    return values[key];
+  }
+
+  Future<void> write(String key, String value) async {
+    writes.add(key);
+    values[key] = value;
+  }
+}
+
+class _Rig {
+  _Rig({
+    this.gate = true,
+    Map<String, String>? prefs,
+    String? profilesJson,
+    String? credential,
+    TwitchClient Function(String, TwitchEventTransport)? clientFactory,
+  }) : storage = _Storage(prefs),
+       profiles = _MemoryVault(profilesJson),
+       credentials = _MemoryVault(credential),
+       _make = clientFactory;
+
+  bool gate;
+  final _Storage storage;
+  final _MemoryVault profiles;
+  final _MemoryVault credentials;
+  final TwitchClient Function(String, TwitchEventTransport)? _make;
+  final FushiDatabase database = _FakeDatabase();
+  int clientsCreated = 0;
+  int prefsCreated = 0;
+  int storesCreated = 0;
+
+  late final TwitchSessionHub hub = TwitchSessionHub.forTesting(
+    gate: () => gate,
+    clientFactory: (String id, TwitchEventTransport transport) {
+      clientsCreated++;
+      final TwitchClient Function(String, TwitchEventTransport)? make = _make;
+      if (make == null) {
+        throw StateError('the native client must not be created here');
+      }
+      return make(id, transport);
+    },
+    prefsFactory: (FushiDatabase db) {
+      prefsCreated++;
+      return TwitchPrefsStore(read: storage.read, write: storage.write);
+    },
+    endpointsFactory: () {
+      storesCreated++;
+      return TwitchEndpointStore(vault: profiles);
+    },
+    credentialVaultFactory: () => credentials,
+  );
+}
+
+/// A rig whose hub is disposed when the test ends.
+_Rig _rig({
+  bool gate = true,
+  Map<String, String>? prefs,
+  String? profilesJson,
+  String? credential,
+  TwitchClient Function(String, TwitchEventTransport)? clientFactory,
+}) {
+  final _Rig rig = _Rig(
+    gate: gate,
+    prefs: prefs,
+    profilesJson: profilesJson,
+    credential: credential,
+    clientFactory: clientFactory,
+  );
+  addTearDown(() => rig.hub.dispose());
+  return rig;
+}
+
+Matcher _hubError(String code) => throwsA(
+  isA<TwitchHubException>().having(
+    (TwitchHubException e) => e.code,
+    'code',
+    code,
+  ),
+);
+
+void main() {
+  group('closed gate', () {
+    test('creates, reads and writes nothing', () async {
+      final _Rig rig = _rig(gate: false, prefs: _withClientId);
+      final TwitchSessionHub hub = rig.hub;
+      hub.attach(rig.database);
+      await hub.prepare(rig.database);
+      await hub.loadSettings();
+      expect(hub.status, TwitchHubStatus.unavailable);
+      expect(hub.prefs, isNull);
+      expect(hub.endpoints, isNull);
+      expect(hub.prepared, isFalse);
+      await expectLater(
+        hub.ensureReady(),
+        _hubError(TwitchHubCode.unavailable),
+      );
+      expect(hub.startDeviceLogin, throwsA(isA<TwitchHubException>()));
+      expect(
+        await hub.handlePkceRedirect(
+          Uri.parse('fushi://auth/twitch?code=abc&state=xyz'),
+          database: rig.database,
+        ),
+        TwitchRedirectResult.ignored,
+      );
+      expect(await hub.setClientId(_otherClientId), isFalse);
+      await hub.setActive(false);
+      await hub.setEventTransport('json');
+      await hub.setProviderInUse(Object(), inUse: true);
+      await hub.restart();
+      expect(rig.prefsCreated, 0);
+      expect(rig.storesCreated, 0);
+      expect(rig.clientsCreated, 0);
+      expect(rig.storage.reads, 0);
+      expect(rig.storage.writes, isEmpty);
+      expect(rig.profiles.reads, 0);
+      expect(rig.credentials.reads, 0);
+      expect(rig.credentials.writes, isEmpty);
+    });
+
+    test('the status follows the gate live', () async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      expect(rig.hub.status, TwitchHubStatus.idle);
+      rig.gate = false;
+      expect(rig.hub.status, TwitchHubStatus.unavailable);
+      rig.gate = true;
+      expect(rig.hub.status, TwitchHubStatus.idle);
+    });
+  });
+
+  group('lazy', () {
+    test('a hub nobody asked anything has done nothing', () {
+      final _Rig rig = _rig();
+      final TwitchSessionHub hub = rig.hub;
+      expect(hub.status, TwitchHubStatus.idle);
+      expect(hub.prefs, isNull);
+      expect(hub.prepared, isFalse);
+      expect(hub.client, isNull);
+      expect(hub.diagnostics, isNull);
+      expect(hub.auth.authenticated, isFalse);
+      expect(hub.signedIn, isFalse);
+      expect(hub.login, isNull);
+      expect(hub.health, isEmpty);
+      expect(hub.restartNeeded, isFalse);
+      expect(hub.errorCode, isNull);
+      expect(hub.configErrorCode, isNull);
+      expect(rig.prefsCreated + rig.storesCreated + rig.clientsCreated, 0);
+    });
+
+    test('attach binds the stores without any read, and only once', () {
+      final _Rig rig = _rig();
+      rig.hub.attach(rig.database);
+      rig.hub.attach(rig.database);
+      expect(rig.prefsCreated, 1);
+      expect(rig.storesCreated, 1);
+      expect(rig.hub.prefs, isNotNull);
+      expect(rig.hub.endpoints, isNotNull);
+      expect(rig.hub.prepared, isFalse);
+      expect(rig.storage.reads, 0);
+      expect(rig.profiles.reads, 0);
+      expect(rig.credentials.reads, 0);
+      expect(rig.clientsCreated, 0);
+    });
+
+    test(
+      'prepare reads the settings once, shared by concurrent callers',
+      () async {
+        final _Rig rig = _rig();
+        await Future.wait(<Future<void>>[
+          rig.hub.prepare(rig.database),
+          rig.hub.prepare(rig.database),
+        ]);
+        expect(rig.hub.prepared, isTrue);
+        expect(rig.storage.reads, kTwitchPrefKeys.length);
+        expect(rig.profiles.reads, 1);
+        expect(
+          rig.credentials.reads,
+          0,
+          reason: 'the session record belongs to the native client',
+        );
+        expect(rig.clientsCreated, 0);
+      },
+    );
+
+    test('a Client ID alone starts nothing', () async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      expect(rig.hub.status, TwitchHubStatus.idle);
+      expect(rig.hub.client, isNull);
+      expect(rig.clientsCreated, 0);
+    });
+
+    test('before attach there is nothing to start', () async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await expectLater(
+        rig.hub.ensureReady(),
+        _hubError(TwitchHubCode.notAttached),
+      );
+      expect(rig.clientsCreated, 0);
+    });
+
+    test(
+      'without a Client ID the onboarding shows and nothing starts',
+      () async {
+        final _Rig rig = _rig();
+        await rig.hub.prepare(rig.database);
+        expect(rig.hub.status, TwitchHubStatus.needsClientId);
+        await expectLater(
+          rig.hub.ensureReady(),
+          _hubError(TwitchHubCode.clientIdMissing),
+        );
+        expect(rig.hub.errorCode, isNull);
+        expect(rig.hub.client, isNull);
+        expect(rig.clientsCreated, 0);
+      },
+    );
+
+    test(
+      'switched off, nothing starts and that wins over the missing ID',
+      () async {
+        final _Rig rig = _rig(
+          prefs: const <String, String>{
+            kTwitchClientIdKey: '"$_clientId"',
+            kTwitchActiveKey: 'false',
+          },
+        );
+        await rig.hub.prepare(rig.database);
+        expect(rig.hub.status, TwitchHubStatus.disabled);
+        await expectLater(
+          rig.hub.ensureReady(),
+          _hubError(TwitchHubCode.disabled),
+        );
+        expect(rig.clientsCreated, 0);
+
+        final _Rig noId = _rig(
+          prefs: const <String, String>{kTwitchActiveKey: 'false'},
+        );
+        await noId.hub.prepare(noId.database);
+        expect(noId.hub.status, TwitchHubStatus.disabled);
+      },
+    );
+  });
+
+  group('a start that fails', () {
+    test(
+      'is reported with the native code and retried by the next call',
+      () async {
+        int attempts = 0;
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: (String id, TwitchEventTransport transport) {
+            attempts++;
+            throw const TwitchException('native');
+          },
+        );
+        await rig.hub.prepare(rig.database);
+        int notified = 0;
+        rig.hub.addListener(() => notified++);
+        await expectLater(
+          rig.hub.ensureReady(),
+          throwsA(
+            isA<TwitchHubException>()
+                .having(
+                  (TwitchHubException e) => e.code,
+                  'code',
+                  TwitchHubCode.initFailed,
+                )
+                .having((TwitchHubException e) => e.cause, 'cause', 'native'),
+          ),
+        );
+        expect(rig.hub.status, TwitchHubStatus.failed);
+        expect(rig.hub.errorCode, 'native');
+        expect(rig.hub.client, isNull);
+        expect(notified, greaterThan(0));
+        await expectLater(
+          rig.hub.ensureReady(),
+          throwsA(isA<TwitchHubException>()),
+        );
+        expect(attempts, 2);
+      },
+    );
+
+    test('any other failure is a bridge failure', () async {
+      final _Rig rig = _rig(
+        prefs: _withClientId,
+        clientFactory: (String id, TwitchEventTransport transport) =>
+            throw StateError('boom'),
+      );
+      await rig.hub.prepare(rig.database);
+      await expectLater(
+        rig.hub.ensureReady(),
+        throwsA(
+          isA<TwitchHubException>().having(
+            (TwitchHubException e) => e.cause,
+            'cause',
+            'bridge',
+          ),
+        ),
+      );
+      expect(rig.hub.errorCode, 'bridge');
+      expect(rig.hub.status, TwitchHubStatus.failed);
+    });
+
+    test('the client gets the stored Client ID and event transport', () async {
+      String? seenId;
+      TwitchEventTransport? seenTransport;
+      final _Rig rig = _rig(
+        prefs: const <String, String>{
+          kTwitchClientIdKey: '"$_clientId"',
+          kTwitchEventTransportKey: '"json"',
+        },
+        clientFactory: (String id, TwitchEventTransport transport) {
+          seenId = id;
+          seenTransport = transport;
+          throw const TwitchException('native');
+        },
+      );
+      await rig.hub.prepare(rig.database);
+      await expectLater(
+        rig.hub.ensureReady(),
+        throwsA(isA<TwitchHubException>()),
+      );
+      expect(seenId, _clientId);
+      expect(seenTransport, TwitchEventTransport.timerJsonFallback);
+    });
+  });
+
+  group('settings', () {
+    test(
+      'the Client ID is validated, saved, and the old session forgotten only when it changes',
+      () async {
+        final _Rig rig = _rig(credential: 'stored-session-record');
+        await rig.hub.prepare(rig.database);
+
+        expect(await rig.hub.setClientId('short'), isFalse);
+        expect(rig.storage.writes, isEmpty);
+        expect(rig.credentials.writes, isEmpty);
+        expect(rig.credentials.value, 'stored-session-record');
+
+        expect(await rig.hub.setClientId('  $_clientId '), isTrue);
+        expect(rig.hub.prefs!.clientId, _clientId);
+        expect(rig.storage.values[kTwitchClientIdKey], '"$_clientId"');
+        expect(rig.credentials.writes, <String?>[null]);
+        expect(rig.credentials.value, isNull);
+        expect(rig.hub.status, TwitchHubStatus.idle);
+
+        expect(await rig.hub.setClientId(_clientId), isTrue);
+        expect(
+          rig.credentials.writes,
+          hasLength(1),
+          reason: 'same application',
+        );
+
+        expect(await rig.hub.setClientId(_otherClientId), isTrue);
+        expect(rig.credentials.writes, hasLength(2));
+
+        expect(await rig.hub.setClientId(''), isTrue);
+        expect(rig.hub.status, TwitchHubStatus.needsClientId);
+        expect(rig.credentials.writes, hasLength(3));
+        expect(rig.clientsCreated, 0);
+      },
+    );
+
+    test('a Client ID cannot be saved before the hub is attached', () async {
+      final _Rig rig = _rig();
+      expect(await rig.hub.setClientId(_clientId), isFalse);
+      expect(rig.credentials.writes, isEmpty);
+      expect(rig.storage.writes, isEmpty);
+    });
+
+    test('the master switch is stored and moves the hub to disabled', () async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await rig.hub.setActive(false);
+      expect(rig.hub.status, TwitchHubStatus.disabled);
+      expect(rig.storage.values[kTwitchActiveKey], 'false');
+      await rig.hub.setActive(true);
+      expect(rig.hub.status, TwitchHubStatus.idle);
+      expect(rig.storage.values[kTwitchActiveKey], 'true');
+      expect(rig.clientsCreated, 0);
+    });
+
+    test(
+      'the event transport is stored; no worker, no restart needed',
+      () async {
+        final _Rig rig = _rig(prefs: _withClientId);
+        await rig.hub.prepare(rig.database);
+        await rig.hub.setEventTransport('json');
+        expect(rig.storage.values[kTwitchEventTransportKey], '"json"');
+        expect(
+          rig.hub.prefs!.eventTransportMode,
+          TwitchEventTransport.timerJsonFallback,
+        );
+        expect(rig.hub.restartNeeded, isFalse);
+      },
+    );
+
+    test(
+      'the routing policy and the request filter are saved clamped and clean',
+      () async {
+        final _Rig rig = _rig();
+        await rig.hub.prepare(rig.database);
+        await rig.hub.savePolicy(
+          const TwitchEndpointPolicy(selectedProfile: 'main', maxRetries: 9),
+        );
+        expect(
+          rig.hub.prefs!.policy.maxRetries,
+          TwitchEndpointPolicy.maxRetriesLimit,
+        );
+        final TwitchEndpointPolicy storedPolicy = TwitchEndpointPolicy.decode(
+          rig.storage.values[kTwitchPolicyKey],
+        );
+        expect(storedPolicy.selectedProfile, 'main');
+        expect(storedPolicy.maxRetries, TwitchEndpointPolicy.maxRetriesLimit);
+
+        await rig.hub.saveFilter(
+          const TwitchFilterSettings(
+            enabled: true,
+            block: <String>[' ads.example ', 'ads.example', ''],
+          ),
+        );
+        expect(rig.hub.prefs!.filter.enabled, isTrue);
+        expect(rig.hub.prefs!.filter.block, <String>['ads.example']);
+        expect(
+          TwitchFilterSettings.decode(
+            rig.storage.values[kTwitchFilterKey],
+          ).block,
+          <String>['ads.example'],
+        );
+        expect(rig.clientsCreated, 0);
+      },
+    );
+
+    test('policy, filter and profiles need the hub to be attached', () async {
+      final _Rig rig = _rig();
+      await expectLater(
+        rig.hub.savePolicy(const TwitchEndpointPolicy()),
+        _hubError(TwitchHubCode.notAttached),
+      );
+      await expectLater(
+        rig.hub.saveFilter(const TwitchFilterSettings()),
+        _hubError(TwitchHubCode.notAttached),
+      );
+      await expectLater(
+        rig.hub.saveEndpointProfile(
+          const TwitchEndpointProfile(
+            id: 'main',
+            url: 'https://resolver.example',
+          ),
+        ),
+        _hubError(TwitchHubCode.notAttached),
+      );
+      await expectLater(
+        rig.hub.removeEndpointProfile('main'),
+        _hubError(TwitchHubCode.notAttached),
+      );
+    });
+  });
+
+  group('endpoint profiles', () {
+    const TwitchEndpointProfile profile = TwitchEndpointProfile(
+      id: 'main',
+      url: r'https://resolver.example/private-key/$channelName',
+    );
+
+    test('go to the secure entry only and need no worker', () async {
+      final _Rig rig = _rig();
+      await rig.hub.prepare(rig.database);
+      await rig.hub.saveEndpointProfile(profile);
+      expect(rig.hub.endpoints!.profiles.single.id, 'main');
+      expect(rig.profiles.value, contains('resolver.example'));
+      await rig.hub.savePolicy(
+        const TwitchEndpointPolicy(selectedProfile: 'main'),
+      );
+      await rig.hub.saveFilter(const TwitchFilterSettings(enabled: true));
+      expect(rig.storage.values, isNotEmpty);
+      for (final String stored in rig.storage.values.values) {
+        expect(stored, isNot(contains('resolver.example')));
+        expect(stored, isNot(contains('private-key')));
+      }
+      expect(rig.credentials.writes, isEmpty);
+      expect(rig.clientsCreated, 0);
+
+      await rig.hub.saveEndpointProfile(profile.copyWith(name: 'Renamed'));
+      expect(rig.hub.endpoints!.profiles, hasLength(1));
+      expect(rig.hub.endpoints!.profiles.single.name, 'Renamed');
+
+      await rig.hub.removeEndpointProfile('main');
+      expect(rig.hub.endpoints!.profiles, isEmpty);
+      expect(
+        rig.profiles.value,
+        isNull,
+        reason: 'an empty list deletes the entry',
+      );
+    });
+
+    test('saved before the first read, the stored ones are kept', () async {
+      final _Rig rig = _rig(
+        profilesJson: encodeTwitchEndpointProfiles(
+          const <TwitchEndpointProfile>[
+            TwitchEndpointProfile(id: 'old', url: 'https://old.example'),
+          ],
+        ),
+      );
+      rig.hub.attach(rig.database);
+      await rig.hub.saveEndpointProfile(profile);
+      expect(
+        <String>[
+          for (final TwitchEndpointProfile p in rig.hub.endpoints!.profiles)
+            p.id,
+        ],
+        <String>['old', 'main'],
+      );
+    });
+
+    test('an unreadable entry is never overwritten', () async {
+      final _Rig rig = _rig(
+        profilesJson: encodeTwitchEndpointProfiles(
+          const <TwitchEndpointProfile>[
+            TwitchEndpointProfile(id: 'old', url: 'https://old.example'),
+          ],
+        ),
+      );
+      rig.profiles.failRead = true;
+      await rig.hub.prepare(rig.database);
+      expect(rig.hub.endpoints!.loadFailed, isTrue);
+      expect(rig.hub.endpoints!.profiles, isEmpty);
+      await expectLater(rig.hub.saveEndpointProfile(profile), throwsStateError);
+      expect(rig.profiles.writes, isEmpty);
+      expect(rig.profiles.value, contains('old.example'));
+    });
+  });
+
+  group('sign-in', () {
+    Future<TwitchRedirectResult> redirect(_Rig rig, String query) =>
+        rig.hub.handlePkceRedirect(
+          Uri.parse('fushi://auth/twitch$query'),
+          database: rig.database,
+        );
+
+    test('a redirect is classified before anything is started', () async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      expect(
+        await redirect(rig, '?error=access_denied&error_description=no'),
+        TwitchRedirectResult.denied,
+      );
+      expect(
+        await redirect(rig, '?error=access_denied&code=abc&state=xyz'),
+        TwitchRedirectResult.denied,
+      );
+      for (final String query in <String>[
+        '',
+        '?code=abc',
+        '?state=xyz',
+        '?code=&state=',
+      ]) {
+        expect(
+          await redirect(rig, query),
+          TwitchRedirectResult.invalid,
+          reason: query,
+        );
+      }
+      expect(rig.clientsCreated, 0);
+      expect(rig.hub.lastRedirectErrorCode, isNull);
+    });
+
+    test(
+      'a redirect that cannot start the worker fails with the reason',
+      () async {
+        final _Rig noId = _rig();
+        expect(
+          await redirect(noId, '?code=abc&state=xyz'),
+          TwitchRedirectResult.failed,
+        );
+        expect(noId.hub.lastRedirectErrorCode, TwitchHubCode.clientIdMissing);
+        expect(noId.clientsCreated, 0);
+
+        final _Rig broken = _rig(
+          prefs: _withClientId,
+          clientFactory: (String id, TwitchEventTransport transport) =>
+              throw const TwitchException('native'),
+        );
+        expect(
+          await redirect(broken, '?code=abc&state=xyz'),
+          TwitchRedirectResult.failed,
+        );
+        expect(broken.hub.lastRedirectErrorCode, 'native');
+
+        final _Rig detached = _rig(prefs: _withClientId);
+        expect(
+          await detached.hub.handlePkceRedirect(
+            Uri.parse('fushi://auth/twitch?code=abc&state=xyz'),
+          ),
+          TwitchRedirectResult.failed,
+        );
+        expect(detached.hub.lastRedirectErrorCode, TwitchHubCode.notAttached);
+        expect(detached.prefsCreated, 0);
+      },
+    );
+
+    test(
+      'the redirect that opened the app binds the hub to the database',
+      () async {
+        final _Rig rig = _rig();
+        await redirect(rig, '?error=access_denied');
+        expect(rig.prefsCreated, 1);
+        expect(rig.hub.prefs, isNotNull);
+      },
+    );
+
+    test(
+      'a device sign-in without a Client ID ends with that reason',
+      () async {
+        final _Rig rig = _rig();
+        await rig.hub.prepare(rig.database);
+        final TwitchDeviceLogin login = rig.hub.startDeviceLogin();
+        expect(login.state, TwitchDeviceLoginState.starting);
+        expect(rig.hub.login, same(login));
+        expect(
+          rig.hub.startDeviceLogin(),
+          same(login),
+          reason: 'one sign-in at a time',
+        );
+        await login.run();
+        expect(login.state, TwitchDeviceLoginState.failed);
+        expect(login.errorCode, TwitchHubCode.clientIdMissing);
+        expect(rig.clientsCreated, 0);
+
+        final TwitchDeviceLogin again = rig.hub.startDeviceLogin();
+        expect(again, isNot(same(login)), reason: 'a finished one is replaced');
+        await again.run();
+        expect(again.state, TwitchDeviceLoginState.failed);
+      },
+    );
+
+    test(
+      'a native failure while starting the sign-in keeps its code',
+      () async {
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: (String id, TwitchEventTransport transport) =>
+              throw const TwitchException('native'),
+        );
+        await rig.hub.prepare(rig.database);
+        final TwitchDeviceLogin login = rig.hub.startDeviceLogin();
+        await login.run();
+        expect(login.state, TwitchDeviceLoginState.failed);
+        expect(login.errorCode, 'native');
+      },
+    );
+
+    test(
+      'signing out without a worker deletes the stored credential record',
+      () async {
+        final _Rig rig = _rig(credential: 'stored-session-record');
+        await rig.hub.prepare(rig.database);
+        await rig.hub.signOut();
+        expect(rig.credentials.value, isNull);
+        expect(rig.credentials.writes, <String?>[null]);
+        expect(rig.clientsCreated, 0);
+
+        final _Rig broken = _rig(
+          prefs: _withClientId,
+          credential: 'stored-session-record',
+          clientFactory: (String id, TwitchEventTransport transport) =>
+              throw const TwitchException('native'),
+        );
+        await broken.hub.prepare(broken.database);
+        await broken.hub.signOut();
+        expect(broken.credentials.value, isNull);
+        expect(broken.clientsCreated, 1);
+      },
+    );
+  });
+
+  group('misc', () {
+    test(
+      'the provider flag and a restart are harmless without a worker',
+      () async {
+        final _Rig rig = _rig();
+        await rig.hub.prepare(rig.database);
+        final Object owner = Object();
+        await rig.hub.setProviderInUse(owner, inUse: true);
+        await rig.hub.setProviderInUse(owner, inUse: false);
+        await rig.hub.restart();
+        expect(rig.hub.status, TwitchHubStatus.needsClientId);
+        expect(rig.clientsCreated, 0);
+      },
+    );
+
+    test(
+      'preference changes notify the listeners, and not after dispose',
+      () async {
+        final _Rig rig = _Rig();
+        await rig.hub.prepare(rig.database);
+        int notified = 0;
+        rig.hub.addListener(() => notified++);
+        await rig.hub.prefs!.toggleFeedLanguage('en');
+        expect(notified, greaterThan(0));
+        final TwitchPrefsStore prefs = rig.hub.prefs!;
+        rig.hub.dispose();
+        await prefs.toggleFeedLanguage('fr');
+        expect(prefs.feedLanguages, <String>['en', 'fr']);
+      },
+    );
+
+    test('errors are described by their short code only', () {
+      expect(
+        describeTwitchError(
+          const TwitchHubException(TwitchHubCode.initFailed, cause: 'network'),
+        ),
+        TwitchText.errorFor('network'),
+      );
+      expect(
+        describeTwitchError(const TwitchHubException(TwitchHubCode.disabled)),
+        TwitchText.errorFor('disabled'),
+      );
+      expect(
+        describeTwitchError(
+          const TwitchException('rate_limited', message: 'secret detail'),
+        ),
+        TwitchText.errorFor('rate_limited'),
+      );
+      final String other = describeTwitchError(StateError('token=abc123'));
+      expect(other, TwitchText.errorFor(TwitchText.unexpected));
+      expect(other, isNot(contains('abc123')));
+      expect(
+        const TwitchHubException(
+          TwitchHubCode.initFailed,
+          cause: 'x',
+        ).displayCode,
+        'x',
+      );
+      expect(
+        const TwitchHubException(TwitchHubCode.crashed).displayCode,
+        TwitchHubCode.crashed,
+      );
+    });
+
+    test('every hub code has its own sentence', () {
+      final Set<String> sentences = <String>{
+        for (final String code in <String>[
+          TwitchHubCode.unavailable,
+          TwitchHubCode.disabled,
+          TwitchHubCode.clientIdMissing,
+          TwitchHubCode.notAttached,
+          TwitchHubCode.crashed,
+        ])
+          TwitchText.errorFor(code),
+      };
+      expect(sentences, hasLength(5));
+      expect(
+        sentences,
+        isNot(contains(TwitchText.errorFor(TwitchText.unexpected))),
+      );
+    });
+  });
+}

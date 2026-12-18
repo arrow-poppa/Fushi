@@ -48,6 +48,12 @@ abstract final class TwitchText {
   static const String clientIdChangeNote =
       'Changing or removing the Client ID signs you out.';
   static const String clientIdSaved = 'Client ID saved';
+  static const String clientIdRemoved = 'Client ID removed';
+  static const String clientIdNone = 'No Client ID saved yet.';
+  static const String clientIdReplace = 'Paste a new Client ID to replace it';
+
+  static String clientIdStored(String shortened) =>
+      'Saved Client ID: $shortened';
 
   static const String signedOut = 'Not signed in';
   static String signedInAs(String login) =>
@@ -75,6 +81,21 @@ abstract final class TwitchText {
   static const String signOut = 'Sign out';
   static const String needsSignIn =
       'Sign in to browse live channels. You can still open a channel by name.';
+  static const String signInStarting = 'Asking Twitch for a code…';
+  static const String signInCopyCode = 'Copy code';
+  static const String signInCodeCopied = 'Code copied';
+  static const String signInTryAgain = 'Try again';
+  static const String signInOpenFailed =
+      'The page could not be opened in a browser.';
+  static const String browserSignInOpened =
+      'The browser was opened. Finish the sign-in there.';
+  static const String advancedShow = 'Show the browser sign-in';
+  static const String advancedHide = 'Hide the browser sign-in';
+  static const String accountNotChecked = 'Not checked yet';
+  static const String accountCheck = 'Check sign-in';
+  static const String accountNeedsSetup =
+      'Turn Twitch on and add your Client ID to sign in.';
+  static const String dismiss = 'Dismiss';
 
   // ── switch and worker ────────────────────────────────────────────────────
 
@@ -89,6 +110,19 @@ abstract final class TwitchText {
       'the event transport.';
   static const String restartNeeded = 'Restart the worker to apply this.';
   static const String working = 'Working…';
+  static const String startWorker = 'Start Twitch';
+  static const String startWorkerHint =
+      'Twitch starts by itself the first time you use it. Start it now to '
+      'check the sign-in and the live resolver.';
+  static const String workerRunning = 'The background worker is running.';
+
+  // ── settings page ────────────────────────────────────────────────────────
+
+  static const String settingsNotAvailable =
+      'Twitch is not available in this build.';
+  static const String settingsLoading = 'Loading the Twitch settings…';
+  static const String settingsNeedsClientId =
+      'Add your Twitch Client ID to use Twitch.';
 
   // ── feed ─────────────────────────────────────────────────────────────────
 
@@ -134,6 +168,30 @@ abstract final class TwitchText {
       r'$channelName (or {channelName}) where the channel goes. Only https '
       r'is accepted. The address is stored in the secure storage and never '
       r'shown in full.';
+  static const String endpointSaved = 'Profile saved';
+  static const String endpointDeleted = 'Profile deleted';
+  static const String endpointDeleteConfirm = 'Delete it';
+  static const String endpointKeep = 'Keep it';
+  static const String endpointLimit = 'Profile limit reached';
+  static const String endpointNumberInvalid = 'Enter a whole number.';
+  static const String endpointHeadersInvalid =
+      'Write each header on its own line as Name: value.';
+  static const String endpointUrlHint = 'https://…';
+  static const String endpointInsertPlaceholder = 'Insert the channel:';
+  static const String endpointRemoveHealth = 'Remove the health address';
+  static const String endpointKeepHealth = 'Keep the health address';
+  static const String placeholderDollar = r'$channelName';
+  static const String placeholderBrace = '{channelName}';
+
+  /// The hint of the address field while editing: the saved address is never
+  /// shown again, only its host.
+  static String endpointKeepAddress(String host) => host.isEmpty
+      ? 'Leave empty to keep the saved address'
+      : 'Leave empty to keep the saved address ($host)';
+
+  /// The second line of a profile card (the host, never the full address).
+  static String profileSummary(String where, int priority) =>
+      '$where · priority $priority';
   static const String fieldId = 'Identifier';
   static const String fieldName = 'Name (optional)';
   static const String fieldUrl = 'Address';
@@ -156,11 +214,28 @@ abstract final class TwitchText {
       'Try the next profile when the preferred one fails.';
   static const String policyRetries = 'Retries per profile';
   static const String policyFailureThreshold = 'Failures before cooling down';
-  static const String policyCooldown = 'Cool-down (seconds)';
-  static const String policyHealthInterval = 'Health check every (seconds)';
+  static const String policyCooldown = 'Cool-down';
+  static const String policyHealthInterval = 'Periodic health check';
   static const String policyHealthIntervalHint =
-      '0 turns periodic checks off; otherwise 5 to 3600.';
+      'Off checks only when you ask; otherwise every 5 seconds to 1 hour.';
   static const String policySaved = 'Routing saved';
+  static const String policyApply = 'Apply routing';
+  static const String policyReset = 'Reset';
+  static const String policyDirty =
+      'These changes are not applied yet. Apply routing to use them.';
+
+  /// A duration in the largest whole unit: `30 s`, `5 min`.
+  static String durationLabel(int ms) {
+    if (ms <= 0) return '0 s';
+    if (ms < 1000) return '$ms ms';
+    if (ms % 60000 == 0) return '${ms ~/ 60000} min';
+    if (ms % 1000 == 0) return '${ms ~/ 1000} s';
+    return '${(ms / 1000).toStringAsFixed(1)} s';
+  }
+
+  /// The periodic health check interval; 0 is off.
+  static String healthIntervalLabel(int ms) =>
+      ms <= 0 ? 'Off' : durationLabel(ms);
 
   // ── health ───────────────────────────────────────────────────────────────
 
@@ -168,7 +243,13 @@ abstract final class TwitchText {
   static const String healthCheck = 'Check now';
   static const String healthNone = 'No endpoint has been checked yet.';
   static const String healthNoEndpoints = 'Add a profile to check it.';
+  static const String healthNotChecked =
+      'Not checked yet. Check now asks every profile that has a health '
+      'address.';
   static const String healthChecking = 'Checking…';
+
+  static String cooldownRemaining(int seconds) =>
+      'Cooling down for $seconds more seconds';
 
   static String healthState(String state) => switch (state) {
     'healthy' => 'Healthy',
@@ -205,6 +286,11 @@ abstract final class TwitchText {
   static const String filterAllow = 'Allow rules (one per line, always win)';
   static const String filterApply = 'Apply rules';
   static const String filterApplied = 'Rules applied';
+  static const String filterRefreshStats = 'Refresh statistics';
+  static const String filterRulesHelp =
+      'A domain (example.com), ||example.com^, *.example.com, or any text '
+      'with a "/" to match inside the address. Lines starting with # or ! '
+      'are comments.';
   static const String filterStatsNone = 'Start the worker to see statistics.';
 
   static String filterStats({
@@ -231,6 +317,9 @@ abstract final class TwitchText {
   static const String transportJson = 'JSON poll';
   static const String diagnosticsEmpty =
       'Start the worker to see its diagnostics.';
+  static const String diagnosticsRefresh = 'Refresh';
+  static const String diagnosticsCopy = 'Copy diagnostics';
+  static const String diagnosticsCopied = 'Diagnostics copied';
 
   static String transportLabel(String transport) => switch (transport) {
     'binary' => transportBinary,
@@ -280,6 +369,8 @@ abstract final class TwitchText {
     'invalid_channel' => 'That is not a valid Twitch channel name.',
     'invalid_profile' =>
       'An endpoint profile is not valid. Check it in the Twitch settings.',
+    'too_many_profiles' =>
+      'At most $kTwitchMaxEndpointProfiles profiles can be kept.',
     'no_endpoint' =>
       'No live resolver is set up. Add one in the Twitch settings.',
     'circuit_open' =>

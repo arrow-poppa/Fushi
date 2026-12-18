@@ -1,0 +1,535 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
+import 'package:fushi/src/media/video/twitch/twitch_endpoint_store.dart';
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_account.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_endpoints.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_network.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/utils/components/fushi_material_components.dart'
+    show FushiSelectableChip, FushiTextField;
+import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart'
+    show FushiFilledButton, FushiOutlinedButton;
+import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
+import 'package:fushi_twitch/fushi_twitch.dart'
+    show TwitchEventTransport, TwitchVault;
+import 'package:material_ui/material_ui.dart';
+
+// The settings are built from the hub only, so these tests give them a hub with
+// in-memory storage and a client factory that must not be reached (or fails
+// with a message that looks like a secret). The native library is never loaded.
+
+const String _clientId = 'abcdefghij0123456789';
+const Map<String, String> _withClientId = <String, String>{
+  kTwitchClientIdKey: '"$_clientId"',
+};
+const String _secretUrl =
+    r'https://resolver.example/key-SECRET123/$channelName';
+const String _secretMessage = 'secret=hunter2';
+
+class _FakeDatabase extends Fake implements FushiDatabase {}
+
+class _Storage {
+  _Storage([Map<String, String>? initial])
+    : values = <String, String>{...?initial};
+
+  final Map<String, String> values;
+  int reads = 0;
+  final List<String> writes = <String>[];
+
+  Future<String?> read(String key) async {
+    reads++;
+    return values[key];
+  }
+
+  Future<void> write(String key, String value) async {
+    writes.add(key);
+    values[key] = value;
+  }
+}
+
+class _MemoryVault implements TwitchVault {
+  _MemoryVault([this.value]);
+
+  String? value;
+  int reads = 0;
+  final List<String?> writes = <String?>[];
+
+  @override
+  Future<String?> read() async {
+    reads++;
+    return value;
+  }
+
+  @override
+  Future<void> write(String? next) async {
+    writes.add(next);
+    value = next;
+  }
+}
+
+class _Rig {
+  _Rig({this.gate = true, Map<String, String>? prefs, String? profilesJson})
+    : storage = _Storage(prefs),
+      profiles = _MemoryVault(profilesJson);
+
+  final bool gate;
+  final _Storage storage;
+  final _MemoryVault profiles;
+  final _MemoryVault credentials = _MemoryVault();
+  final FushiDatabase database = _FakeDatabase();
+  int clientsCreated = 0;
+
+  late final TwitchSessionHub hub = TwitchSessionHub.forTesting(
+    gate: () => gate,
+    clientFactory: (String id, TwitchEventTransport transport) {
+      clientsCreated++;
+      throw StateError(_secretMessage);
+    },
+    prefsFactory: (FushiDatabase db) =>
+        TwitchPrefsStore(read: storage.read, write: storage.write),
+    endpointsFactory: () => TwitchEndpointStore(vault: profiles),
+    credentialVaultFactory: () => credentials,
+  );
+}
+
+_Rig _rig({
+  bool gate = true,
+  Map<String, String>? prefs,
+  String? profilesJson,
+}) {
+  final _Rig rig = _Rig(gate: gate, prefs: prefs, profilesJson: profilesJson);
+  addTearDown(() => rig.hub.dispose());
+  return rig;
+}
+
+String get _oneProfile =>
+    encodeTwitchEndpointProfiles(const <TwitchEndpointProfile>[
+      TwitchEndpointProfile(id: 'main', url: _secretUrl, name: 'Main'),
+    ]);
+
+/// Shows [child] in a tall window so every section is on screen.
+Future<void> _show(WidgetTester tester, Widget child) async {
+  tester.view.physicalSize = const Size(900, 4000);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: Padding(padding: const EdgeInsets.all(16), child: child),
+        ),
+      ),
+    ),
+  );
+  await tester.pump();
+  await tester.pumpAndSettle();
+}
+
+Future<void> _tapText(WidgetTester tester, String text) async {
+  await tester.tap(find.text(text));
+  await tester.pumpAndSettle();
+}
+
+bool _chipSelected(WidgetTester tester, String label) => tester
+    .widget<FushiSelectableChip>(
+      find.widgetWithText(FushiSelectableChip, label),
+    )
+    .selected;
+
+VoidCallback? _pressOf<T extends Widget>(
+  WidgetTester tester,
+  String label,
+  VoidCallback? Function(T) press,
+) => press(tester.widget<T>(find.widgetWithText(T, label)));
+
+void main() {
+  group('the page', () {
+    testWidgets(
+      'a closed gate shows the not-available text and reads nothing',
+      (WidgetTester tester) async {
+        final _Rig rig = _rig(gate: false, prefs: _withClientId);
+        await _show(
+          tester,
+          TwitchSettingsPage(
+            database: rig.database,
+            standalone: false,
+            hub: rig.hub,
+          ),
+        );
+        expect(find.text(TwitchText.settingsNotAvailable), findsOneWidget);
+        expect(find.byType(FushiTextField), findsNothing);
+        expect(rig.storage.reads, 0);
+        expect(rig.profiles.reads, 0);
+        expect(rig.clientsCreated, 0);
+      },
+    );
+
+    testWidgets('opening it reads the settings and starts nothing', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await _show(
+        tester,
+        TwitchSettingsPage(
+          database: rig.database,
+          standalone: false,
+          hub: rig.hub,
+        ),
+      );
+      expect(
+        find.byKey(const ValueKey<String>('twitch-settings')),
+        findsOneWidget,
+      );
+      expect(rig.hub.prepared, isTrue);
+      expect(rig.hub.status, TwitchHubStatus.idle);
+      expect(find.text(TwitchText.statusIdle), findsOneWidget);
+      expect(rig.clientsCreated, 0);
+      expect(rig.credentials.reads, 0);
+    });
+
+    testWidgets('without a Client ID it asks for one and cannot start', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig();
+      await _show(
+        tester,
+        TwitchSettingsPage(
+          database: rig.database,
+          standalone: false,
+          hub: rig.hub,
+        ),
+      );
+      expect(rig.hub.status, TwitchHubStatus.needsClientId);
+      expect(rig.hub.canStart, isFalse);
+      expect(find.text(TwitchText.statusNeedsClientId), findsOneWidget);
+      expect(find.text(TwitchText.settingsNeedsClientId), findsOneWidget);
+      expect(find.text(TwitchText.accountNeedsSetup), findsOneWidget);
+      expect(find.text(TwitchText.signIn), findsNothing);
+      expect(
+        _pressOf<FushiFilledButton>(
+          tester,
+          TwitchText.startWorker,
+          (FushiFilledButton b) => b.onPressed,
+        ),
+        isNull,
+      );
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('a saved Client ID is shown shortened and starts nothing', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig();
+      await _show(
+        tester,
+        TwitchSettingsPage(
+          database: rig.database,
+          standalone: false,
+          hub: rig.hub,
+        ),
+      );
+      await tester.enterText(find.byType(FushiTextField).first, _clientId);
+      await tester.pump();
+      await _tapText(tester, TwitchText.clientIdSave);
+      expect(rig.hub.prefs!.clientId, _clientId);
+      expect(rig.storage.values[kTwitchClientIdKey], contains(_clientId));
+      // The whole value is never on screen, not even in the field.
+      expect(find.textContaining(_clientId), findsNothing);
+      expect(find.text(TwitchText.clientIdStored('abcd…6789')), findsOneWidget);
+      expect(find.text(TwitchText.clientIdSaved), findsOneWidget);
+      expect(rig.hub.status, TwitchHubStatus.idle);
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('something that is not a Client ID is refused', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig();
+      await _show(
+        tester,
+        TwitchSettingsPage(
+          database: rig.database,
+          standalone: false,
+          hub: rig.hub,
+        ),
+      );
+      await tester.enterText(
+        find.byType(FushiTextField).first,
+        'not a client id!',
+      );
+      await tester.pump();
+      await _tapText(tester, TwitchText.clientIdSave);
+      expect(find.text(TwitchText.clientIdInvalid), findsOneWidget);
+      expect(rig.hub.prefs!.clientId, isEmpty);
+      expect(rig.storage.writes, isEmpty);
+    });
+  });
+
+  group('the account', () {
+    testWidgets(
+      'signing in starts the worker only when asked, and fails by code',
+      (WidgetTester tester) async {
+        final _Rig rig = _rig(prefs: _withClientId);
+        await rig.hub.prepare(rig.database);
+        await _show(tester, TwitchAccountSection(hub: rig.hub));
+        expect(rig.clientsCreated, 0);
+        await _tapText(tester, TwitchText.signIn);
+        expect(rig.clientsCreated, 1);
+        // A start that failed says why by its code, never by what it said.
+        expect(find.text(TwitchText.errorFor('bridge')), findsOneWidget);
+        expect(find.textContaining('hunter2'), findsNothing);
+        expect(rig.hub.status, TwitchHubStatus.failed);
+      },
+    );
+  });
+
+  group('the live resolver', () {
+    testWidgets('a stored address is never shown again', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId, profilesJson: _oneProfile);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchEndpointsSection(hub: rig.hub));
+      expect(find.text('Main'), findsOneWidget);
+      expect(
+        find.text(TwitchText.profileSummary('https://resolver.example', 100)),
+        findsOneWidget,
+      );
+      expect(find.textContaining('SECRET123'), findsNothing);
+      expect(find.textContaining('key-'), findsNothing);
+
+      await _tapText(tester, TwitchText.endpointEdit);
+      expect(find.textContaining('SECRET123'), findsNothing);
+      for (final EditableText field in tester.widgetList<EditableText>(
+        find.byType(EditableText),
+      )) {
+        expect(field.controller.text, isNot(contains('SECRET123')));
+      }
+    });
+
+    testWidgets('saving without retyping the address keeps the stored one', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId, profilesJson: _oneProfile);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchEndpointsSection(hub: rig.hub));
+      await _tapText(tester, TwitchText.endpointEdit);
+      await _tapText(tester, TwitchText.endpointSave);
+      expect(find.text(TwitchText.endpointSaved), findsOneWidget);
+      expect(find.text(TwitchText.endpointSave), findsNothing);
+      expect(rig.hub.endpoints!.profiles, hasLength(1));
+      expect(rig.hub.endpoints!.profiles.single.url, _secretUrl);
+      expect(rig.profiles.value, contains('SECRET123'));
+      expect(find.textContaining('SECRET123'), findsNothing);
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('an address that is not https is explained and not saved', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchEndpointsSection(hub: rig.hub));
+      await _tapText(tester, TwitchText.endpointAdd);
+      await tester.enterText(find.byType(FushiTextField).at(0), 'Bad');
+      await tester.enterText(
+        find.byType(FushiTextField).at(1),
+        'http://insecure.example/x',
+      );
+      await _tapText(tester, TwitchText.endpointSave);
+      expect(
+        find.text(TwitchText.endpointIssue(TwitchEndpointIssue.urlNotHttps)),
+        findsOneWidget,
+      );
+      expect(rig.profiles.writes, isEmpty);
+      expect(rig.hub.endpoints!.profiles, isEmpty);
+    });
+
+    testWidgets('a new profile gets an identifier from its name', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchEndpointsSection(hub: rig.hub));
+      await _tapText(tester, TwitchText.endpointAdd);
+      await tester.enterText(find.byType(FushiTextField).at(0), 'My resolver');
+      await tester.enterText(
+        find.byType(FushiTextField).at(1),
+        'https://resolver.example',
+      );
+      await _tapText(tester, TwitchText.endpointSave);
+      final TwitchEndpointProfile saved = rig.hub.endpoints!.profiles.single;
+      expect(saved.id, 'my-resolver');
+      expect(saved.name, 'My resolver');
+      expect(saved.url, 'https://resolver.example');
+      expect(saved.priority, kTwitchEndpointDefaultPriority);
+      expect(find.text('My resolver'), findsOneWidget);
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('deleting asks for a second tap', (WidgetTester tester) async {
+      final _Rig rig = _rig(prefs: _withClientId, profilesJson: _oneProfile);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchEndpointsSection(hub: rig.hub));
+      await _tapText(tester, TwitchText.endpointDelete);
+      expect(rig.hub.endpoints!.profiles, hasLength(1));
+      expect(find.text(TwitchText.endpointDeleteConfirm), findsOneWidget);
+
+      await _tapText(tester, TwitchText.endpointKeep);
+      expect(find.text(TwitchText.endpointDeleteConfirm), findsNothing);
+      expect(rig.hub.endpoints!.profiles, hasLength(1));
+
+      await _tapText(tester, TwitchText.endpointDelete);
+      await _tapText(tester, TwitchText.endpointDeleteConfirm);
+      expect(rig.hub.endpoints!.profiles, isEmpty);
+      expect(rig.profiles.value, isNull);
+      expect(find.text(TwitchText.endpointDeleted), findsOneWidget);
+    });
+
+    testWidgets('routing is a draft until it is applied', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchRoutingSection(hub: rig.hub));
+      expect(
+        _pressOf<FushiFilledButton>(
+          tester,
+          TwitchText.policyApply,
+          (FushiFilledButton b) => b.onPressed,
+        ),
+        isNull,
+      );
+      expect(find.text(TwitchText.policyDirty), findsNothing);
+
+      await _tapText(tester, '15 s');
+      expect(find.text(TwitchText.policyDirty), findsOneWidget);
+      expect(rig.hub.prefs!.policy.healthIntervalMs, 0);
+
+      await _tapText(tester, TwitchText.policyReset);
+      expect(find.text(TwitchText.policyDirty), findsNothing);
+
+      await _tapText(tester, '15 s');
+      await _tapText(tester, TwitchText.policyApply);
+      expect(rig.hub.prefs!.policy.healthIntervalMs, 15000);
+      expect(find.text(TwitchText.policySaved), findsOneWidget);
+      expect(find.text(TwitchText.policyDirty), findsNothing);
+      expect(rig.clientsCreated, 0);
+    });
+  });
+
+  group('the network', () {
+    testWidgets('rules are trimmed and deduplicated when applied', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchFilterSection(hub: rig.hub));
+      await tester.enterText(
+        find.byType(FushiTextField).at(0),
+        'ads.example\n  ads.example  \n||track.example^\n\n',
+      );
+      await _tapText(tester, TwitchText.filterApply);
+      expect(rig.hub.prefs!.filter.block, <String>[
+        'ads.example',
+        '||track.example^',
+      ]);
+      expect(rig.hub.prefs!.filter.allow, isEmpty);
+      expect(find.text(TwitchText.filterApplied), findsOneWidget);
+      final EditableText area = tester.widget<EditableText>(
+        find.descendant(
+          of: find.byType(FushiTextField).at(0),
+          matching: find.byType(EditableText),
+        ),
+      );
+      expect(area.controller.text, 'ads.example\n||track.example^');
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('statistics need a worker that may start', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig();
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchFilterSection(hub: rig.hub));
+      expect(
+        _pressOf<FushiOutlinedButton>(
+          tester,
+          TwitchText.filterRefreshStats,
+          (FushiOutlinedButton b) => b.onPressed,
+        ),
+        isNull,
+      );
+      expect(find.text(TwitchText.filterStatsNone), findsOneWidget);
+    });
+
+    testWidgets('checking health starts the worker once and fails by code', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId, profilesJson: _oneProfile);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchHealthSection(hub: rig.hub));
+      expect(find.text(TwitchText.healthNotChecked), findsOneWidget);
+      expect(rig.clientsCreated, 0);
+      await _tapText(tester, TwitchText.healthCheck);
+      expect(rig.clientsCreated, 1);
+      expect(find.text(TwitchText.errorFor('bridge')), findsOneWidget);
+      expect(find.textContaining('hunter2'), findsNothing);
+    });
+
+    testWidgets('the event transport is saved and needs no restart yet', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchDiagnosticsSection(hub: rig.hub));
+      expect(find.text(TwitchText.diagnosticsEmpty), findsOneWidget);
+      await _tapText(tester, TwitchText.transportJson);
+      expect(rig.hub.prefs!.eventTransport, kTwitchTransportJson);
+      expect(rig.hub.restartNeeded, isFalse);
+      expect(rig.clientsCreated, 0);
+    });
+  });
+
+  group('the feed', () {
+    testWidgets('language chips toggle one language each, All clears them', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchFeedSettingsSection(hub: rig.hub));
+      expect(rig.hub.prefs!.feedLanguages, isEmpty);
+      expect(_chipSelected(tester, TwitchText.feedLanguagesAll), isTrue);
+      await _tapText(tester, 'Japanese');
+      await _tapText(tester, 'French');
+      expect(rig.hub.prefs!.feedLanguages, <String>['fr', 'ja']);
+      // The chips follow the preferences (the hub forwards their changes).
+      expect(_chipSelected(tester, 'Japanese'), isTrue);
+      expect(_chipSelected(tester, 'French'), isTrue);
+      expect(_chipSelected(tester, TwitchText.feedLanguagesAll), isFalse);
+      await _tapText(tester, 'French');
+      expect(rig.hub.prefs!.feedLanguages, <String>['ja']);
+      expect(_chipSelected(tester, 'French'), isFalse);
+      await _tapText(tester, TwitchText.feedLanguagesAll);
+      expect(rig.hub.prefs!.feedLanguages, isEmpty);
+      expect(_chipSelected(tester, 'Japanese'), isFalse);
+      expect(_chipSelected(tester, TwitchText.feedLanguagesAll), isTrue);
+    });
+
+    testWidgets('the latency profile is chosen from three', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchFeedSettingsSection(hub: rig.hub));
+      expect(rig.hub.prefs!.latencyProfile, kTwitchLatencyStandard);
+      await _tapText(tester, TwitchText.latencyLow);
+      expect(rig.hub.prefs!.latencyProfile, kTwitchLatencyLow);
+      await _tapText(tester, TwitchText.latencyLowBandwidth);
+      expect(rig.hub.prefs!.latencyProfile, kTwitchLatencyLowBandwidth);
+    });
+  });
+}

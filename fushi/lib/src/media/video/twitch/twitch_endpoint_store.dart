@@ -12,7 +12,31 @@ library;
 
 import 'package:flutter/foundation.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart'
+    show TwitchHubFailure;
 import 'package:fushi_twitch/fushi_twitch.dart' show TwitchVault;
+
+/// Why the store refused a change. It carries a short code only (never a
+/// profile, an address or a header), which `describeTwitchError` turns into
+/// text, so whatever the secure storage said stays out of the UI and the logs.
+final class TwitchEndpointStoreException
+    implements Exception, TwitchHubFailure {
+  const TwitchEndpointStoreException(this.code);
+
+  /// The secure storage could not be read or written.
+  static const String storage = 'storage';
+
+  /// The list would hold more than [kTwitchMaxEndpointProfiles] profiles.
+  static const String tooManyProfiles = 'too_many_profiles';
+
+  final String code;
+
+  @override
+  String get displayCode => code;
+
+  @override
+  String toString() => 'TwitchEndpointStoreException($code)';
+}
 
 class TwitchEndpointStore extends ChangeNotifier {
   TwitchEndpointStore({required TwitchVault vault}) : _vault = vault;
@@ -57,26 +81,37 @@ class TwitchEndpointStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Replaces the stored list. Throws when the secure storage refuses the
-  /// write (the list is then unchanged) or when the list is not storable.
-  /// An unread entry is read first, so it is never replaced by a list built
-  /// without it.
+  /// Replaces the stored list. Throws a [TwitchEndpointStoreException] when the
+  /// secure storage refuses the write (the list is then unchanged) or when the
+  /// list is not storable. An unread entry is read first, so it is never
+  /// replaced by a list built without it.
   Future<void> save(List<TwitchEndpointProfile> next) {
     final Future<void> write = _tail.then((_) async {
       await load();
       if (_loadFailed) {
-        throw StateError('Endpoint storage could not be read');
+        throw const TwitchEndpointStoreException(
+          TwitchEndpointStoreException.storage,
+        );
       }
       final List<TwitchEndpointProfile> clean = <TwitchEndpointProfile>[
         for (final TwitchEndpointProfile profile in next)
           if (profile.id.isNotEmpty) profile,
       ];
       if (clean.length > kTwitchMaxEndpointProfiles) {
-        throw StateError('Too many endpoint profiles');
+        throw const TwitchEndpointStoreException(
+          TwitchEndpointStoreException.tooManyProfiles,
+        );
       }
-      await _vault.write(
-        clean.isEmpty ? null : encodeTwitchEndpointProfiles(clean),
-      );
+      try {
+        await _vault.write(
+          clean.isEmpty ? null : encodeTwitchEndpointProfiles(clean),
+        );
+      } on Object {
+        // Whatever the storage said may mention the entry: drop it.
+        throw const TwitchEndpointStoreException(
+          TwitchEndpointStoreException.storage,
+        );
+      }
       _profiles = List<TwitchEndpointProfile>.unmodifiable(clean);
       notifyListeners();
     });

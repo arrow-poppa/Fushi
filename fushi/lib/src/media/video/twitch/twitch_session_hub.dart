@@ -292,6 +292,16 @@ class TwitchSessionHub extends ChangeNotifier {
     return _runtime;
   }
 
+  /// Whether [ensureReady] may start a worker: the gate, the master switch and
+  /// the Client ID allow it. The start itself can still fail ([status] says
+  /// so). Screens use this to enable the buttons that start the worker.
+  bool get canStart => switch (status) {
+    TwitchHubStatus.unavailable ||
+    TwitchHubStatus.disabled ||
+    TwitchHubStatus.needsClientId => false,
+    _ => true,
+  };
+
   /// Short code of why the last start failed (for [describeTwitchError]), or
   /// null.
   String? get errorCode => _errorCode;

@@ -27,6 +27,7 @@ class _MemoryVault implements TwitchVault {
 
   String? value;
   bool failRead = false;
+  bool failWrite = false;
   int reads = 0;
   final List<String?> writes = <String?>[];
 
@@ -39,6 +40,8 @@ class _MemoryVault implements TwitchVault {
 
   @override
   Future<void> write(String? next) async {
+    // The message deliberately looks like something that must never surface.
+    if (failWrite) throw StateError('secret=hunter2');
     writes.add(next);
     value = next;
   }
@@ -134,6 +137,14 @@ Matcher _hubError(String code) => throwsA(
   ),
 );
 
+Matcher _storeError(String code) => throwsA(
+  isA<TwitchEndpointStoreException>().having(
+    (TwitchEndpointStoreException e) => e.code,
+    'code',
+    code,
+  ),
+);
+
 void main() {
   group('closed gate', () {
     test('creates, reads and writes nothing', () async {
@@ -181,6 +192,28 @@ void main() {
       expect(rig.hub.status, TwitchHubStatus.unavailable);
       rig.gate = true;
       expect(rig.hub.status, TwitchHubStatus.idle);
+    });
+
+    test('canStart follows the gate, the switch and the Client ID', () async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      expect(rig.hub.canStart, isTrue);
+
+      await rig.hub.setActive(false);
+      expect(rig.hub.status, TwitchHubStatus.disabled);
+      expect(rig.hub.canStart, isFalse);
+      await rig.hub.setActive(true);
+      expect(rig.hub.canStart, isTrue);
+
+      rig.gate = false;
+      expect(rig.hub.canStart, isFalse);
+      rig.gate = true;
+      expect(rig.hub.canStart, isTrue);
+
+      expect(await rig.hub.setClientId(''), isTrue);
+      expect(rig.hub.status, TwitchHubStatus.needsClientId);
+      expect(rig.hub.canStart, isFalse);
+      expect(rig.clientsCreated, 0);
     });
   });
 
@@ -355,6 +388,21 @@ void main() {
       );
       expect(rig.hub.errorCode, 'bridge');
       expect(rig.hub.status, TwitchHubStatus.failed);
+    });
+
+    test('leaves the user able to try again', () async {
+      final _Rig rig = _rig(
+        prefs: _withClientId,
+        clientFactory: (String id, TwitchEventTransport transport) =>
+            throw const TwitchException('native'),
+      );
+      await rig.hub.prepare(rig.database);
+      await expectLater(
+        rig.hub.ensureReady(),
+        throwsA(isA<TwitchHubException>()),
+      );
+      expect(rig.hub.status, TwitchHubStatus.failed);
+      expect(rig.hub.canStart, isTrue);
     });
 
     test('the client gets the stored Client ID and event transport', () async {
@@ -581,9 +629,60 @@ void main() {
       await rig.hub.prepare(rig.database);
       expect(rig.hub.endpoints!.loadFailed, isTrue);
       expect(rig.hub.endpoints!.profiles, isEmpty);
-      await expectLater(rig.hub.saveEndpointProfile(profile), throwsStateError);
+      await expectLater(
+        rig.hub.saveEndpointProfile(profile),
+        _storeError(TwitchEndpointStoreException.storage),
+      );
       expect(rig.profiles.writes, isEmpty);
       expect(rig.profiles.value, contains('old.example'));
+    });
+
+    test('a refused write is reported by code and changes nothing', () async {
+      final _Rig rig = _rig();
+      await rig.hub.prepare(rig.database);
+      rig.profiles.failWrite = true;
+      Object? caught;
+      try {
+        await rig.hub.saveEndpointProfile(profile);
+      } on Object catch (e) {
+        caught = e;
+      }
+      expect(caught, isA<TwitchEndpointStoreException>());
+      expect(
+        (caught! as TwitchEndpointStoreException).code,
+        TwitchEndpointStoreException.storage,
+      );
+      // Nothing the storage said reaches the text shown to the user.
+      expect(caught.toString(), isNot(contains('hunter2')));
+      expect(describeTwitchError(caught), TwitchText.errorFor('storage'));
+      expect(rig.hub.endpoints!.profiles, isEmpty);
+      // The failed write does not poison the next one.
+      rig.profiles.failWrite = false;
+      await rig.hub.saveEndpointProfile(profile);
+      expect(rig.hub.endpoints!.profiles, hasLength(1));
+    });
+
+    test('more profiles than the limit are refused', () async {
+      final _Rig rig = _rig();
+      await rig.hub.prepare(rig.database);
+      final List<TwitchEndpointProfile> many = <TwitchEndpointProfile>[
+        for (int i = 0; i <= kTwitchMaxEndpointProfiles; i++)
+          TwitchEndpointProfile(id: 'p$i', url: 'https://p$i.example'),
+      ];
+      await expectLater(
+        rig.hub.endpoints!.save(many),
+        _storeError(TwitchEndpointStoreException.tooManyProfiles),
+      );
+      expect(rig.profiles.writes, isEmpty);
+      expect(rig.hub.endpoints!.profiles, isEmpty);
+      expect(
+        describeTwitchError(
+          const TwitchEndpointStoreException(
+            TwitchEndpointStoreException.tooManyProfiles,
+          ),
+        ),
+        contains('$kTwitchMaxEndpointProfiles'),
+      );
     });
   });
 

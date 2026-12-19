@@ -141,6 +141,13 @@ jobs:
           flutter pub get --enforce-lockfile
           dart analyze lib test
           dart test -r expanded
+      - name: Prepare the Flutter app for the release-library tests
+        if: matrix.platform == 'linux'
+        run: |
+          flutter pub get --enforce-lockfile
+          bash ci/apply-patches.sh
+      - uses: ./.github/actions/gen-i18n
+        if: matrix.platform == 'linux'
       - name: Exercise Flutter session recovery with release B2 and JSON transports
         if: matrix.platform == 'linux'
         working-directory: fushi

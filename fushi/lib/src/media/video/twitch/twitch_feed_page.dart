@@ -40,7 +40,7 @@ Uri? twitchExternalUri(String url) {
       uri.port != 443 ||
       !(uri.host == 'twitch.tv' || uri.host.endsWith('.twitch.tv'))) {
     return null;
-}
+  }
   return uri;
 }
 
@@ -581,7 +581,7 @@ class _PagedState<T> extends State<_Paged<T>> {
                   ],
                 ),
               );
-}
+            }
             final offset = index * columns;
             return FushiStaggeredEntrance(
               index: index,
@@ -637,7 +637,7 @@ class _ProfileState extends State<_Profile> {
           return const Center(
             child: Text('Session ended. Return to Twitch to sign in.'),
           );
-}
+        }
         return FutureBuilder<TwitchChannelProfile>(
           future: profile,
           builder: (context, snapshot) {
@@ -646,15 +646,15 @@ class _ProfileState extends State<_Profile> {
                 child: FushiTextButton(
                   onPressed: () => setState(() {
                     profile = widget.client.channelProfile(login: widget.login);
-}
                   }),
                   child: Text('${describeTwitchError(snapshot.error!)} Retry'),
                 ),
               );
+            }
             final data = snapshot.data;
             if (data == null) {
               return Center(child: adaptiveIndicator(context: context));
-}
+            }
             final user = data.user;
             final stream = data.stream;
             return Column(

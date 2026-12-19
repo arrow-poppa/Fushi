@@ -36,6 +36,17 @@ void main() {
       expect(FushiDicts.scanLengthFor("mother-in-law's-house is"), 21);
     });
 
+    test(
+      'long closed compounds and selected phrases reach the shared dictionary intact',
+      () {
+        const compound = 'Donaudampfschifffahrt';
+        const phrase = 'take something off';
+        expect(FushiDicts.scanLengthFor('$compound Kappa 🙂'), compound.length);
+        expect(FushiDicts.scanLengthFor(phrase), phrase.length);
+        expect(FushiDicts.scanLengthFor('何度も何度も何度も何度も何度も何度も'), 16);
+      },
+    );
+
     test('the window is capped', () {
       final String huge = List<String>.filled(30, 'abc').join('-');
       expect(
@@ -49,18 +60,21 @@ void main() {
       expect(FushiDicts.scanLengthFor('abcdefghijklmnopqrstu-'), 16);
     });
 
-    test('the native scan window keeps the compound and its right boundary', () {
-      const String text = 'jack-of-all-trades and more';
-      // Callers pass the window for the text (upstream contract); for a long
-      // compound that is the grown window from scanLengthFor.
-      expect(
-        FushiDicts.scanWindowOf(
-          text,
-          scanLength: FushiDicts.scanLengthFor(text),
-        ),
-        'jack-of-all-trades ',
-      );
-    });
+    test(
+      'the native scan window keeps the compound and its right boundary',
+      () {
+        const String text = 'jack-of-all-trades and more';
+        // Callers pass the window for the text (upstream contract); for a long
+        // compound that is the grown window from scanLengthFor.
+        expect(
+          FushiDicts.scanWindowOf(
+            text,
+            scanLength: FushiDicts.scanLengthFor(text),
+          ),
+          'jack-of-all-trades ',
+        );
+      },
+    );
   });
 
   group('latinLookupStartAt', () {

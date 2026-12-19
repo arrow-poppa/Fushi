@@ -29,6 +29,7 @@ void main() {
           text,
           prefix.characters.length + i,
         )!;
+        expect(hit.explicitBoundary, isFalse);
         expect(hit.sentence, text);
         expect(hit.term, '$word 👨‍👩‍👧‍👦');
         expect(hit.utf8Start, utf8.encode(prefix).length);
@@ -94,6 +95,7 @@ void main() {
       matchedUnits: (_) => throw StateError('unexpected probe'),
     )!;
     expect(hit.sentence, text);
+    expect(hit.explicitBoundary, isTrue);
     expect(text.substring(hit.utf16Start, hit.utf16End), phrase);
     expect(
       utf8.decode(utf8.encode(text).sublist(hit.utf8Start, hit.utf8End)),

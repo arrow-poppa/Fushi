@@ -135,6 +135,8 @@ extension _VideoLookupFavorite on _VideoFushiPageState {
     }
     final int matchedRunes = await pushNestedPopup(
       query: term,
+      contextSentence: chatLookup?.sentence ?? '',
+      explicitBoundary: chatLookup?.explicitBoundary ?? false,
       selectionRect: charRect,
       controller: _popup,
       replaceStack: true,

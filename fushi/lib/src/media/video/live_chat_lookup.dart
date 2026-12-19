@@ -8,7 +8,14 @@ import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
 /// The complete, immutable source remains the sentence for mining.
 @immutable
 final class LiveChatLookup {
-  const LiveChatLookup._(this.sentence, this.start, this.end, this.term);
+  const LiveChatLookup._(
+    this.sentence,
+    this.start,
+    this.end,
+    this.term, {
+    this.explicitBoundary = false,
+  });
+  final bool explicitBoundary;
   final String sentence, term;
   final int start, end;
   int get utf16Start => sentence.characters.take(start).string.length;
@@ -31,7 +38,13 @@ final class LiveChatLookup {
       if (end <= index || end > length) return null;
       final String query = sentence.characters.getRange(index, end).string;
       if (query.trim().isEmpty) return null;
-      return LiveChatLookup._(sentence, index, end, query);
+      return LiveChatLookup._(
+        sentence,
+        index,
+        end,
+        query,
+        explicitBoundary: true,
+      );
     }
     final span = subtitleTranscriptLookupSpan(
       sentence,

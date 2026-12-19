@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/media/video/video_watch_tracker.dart'
+    show shouldPersistStreamPosition;
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
@@ -47,6 +49,14 @@ void main() {
       );
       expect(video.supportsDvr, isTrue);
       expect(video.canSeek, isTrue);
+      expect(
+        shouldPersistStreamPosition(
+          isLiveChannel: false,
+          confirmedLive: video.isLive,
+          durationMs: 60000,
+        ),
+        isFalse,
+      );
       expect(video.canChangeSpeed, isFalse);
       expect(video.supportsAudioOnly, isTrue);
       video.streamVariantIndex = 2;

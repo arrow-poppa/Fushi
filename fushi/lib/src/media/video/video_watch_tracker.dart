@@ -35,7 +35,12 @@ bool shouldMarkCompleted(int? positionMs, int? durationMs, bool already) {
 bool shouldPersistStreamPosition({
   required bool isLiveChannel,
   required int? durationMs,
-}) => !isLiveChannel || (durationMs != null && durationMs > 0);
+  // A DVR duration describes a moving window. It never makes the position
+  // of a confirmed live broadcast resumable across sessions.
+  bool confirmedLive = false,
+}) =>
+    !confirmedLive &&
+    (!isLiveChannel || (durationMs != null && durationMs > 0));
 
 /// 一句 cue 计入字幕字数所需的最低真实播放停留（媒体时间，毫秒）。
 /// 短 cue 取自身时长为门（日语字幕大量 cue 短于该值，固定阈值会让它们永远不计）。

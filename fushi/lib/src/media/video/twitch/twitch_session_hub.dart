@@ -510,7 +510,7 @@ class TwitchSessionHub extends ChangeNotifier {
     final List<TwitchEndpointProfile> profiles = twitchApplicableProfiles(
       _endpoints?.profiles ?? const <TwitchEndpointProfile>[],
     );
-    Future<void> attempt(Future<Object?> Function() call) async {
+    Future<void> attempt(Future<void> Function() call) async {
       try {
         await call();
       } on TwitchException catch (e) {

@@ -6497,10 +6497,9 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     // 其它远端（互联转码 / Jellyfin 渐进式 …）mpv 暂时报不出时长也照常写与上报。
     // 见 [shouldPersistStreamPosition]。
     if (!shouldPersistStreamPosition(
+      confirmedLive: _mediaCapabilities?.isLive == true,
       isLiveChannel:
-          _mediaCapabilities?.isLive == true ||
-          isIptvChannelBookUid(keyUid) ||
-          isIptvChannelBookUid(_activeBookUid),
+          isIptvChannelBookUid(keyUid) || isIptvChannelBookUid(_activeBookUid),
       durationMs: _controller?.durationMs,
     )) {
       return;

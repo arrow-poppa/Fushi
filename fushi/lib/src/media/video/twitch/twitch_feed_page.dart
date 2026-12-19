@@ -100,8 +100,9 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
       }
       await _hub.setProviderInUse(this, inUse: _active);
       if (!mounted || !_active) return;
-      if (retry || _hub.status == TwitchHubStatus.idle)
+      if (retry || _hub.status == TwitchHubStatus.idle) {
         await _hub.ensureReady();
+      }
     } catch (e) {
       _error = describeTwitchError(e);
     } finally {
@@ -212,8 +213,9 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
                   try {
                     await _hub.prefs!.setFeedLanguages(selection);
                   } catch (e) {
-                    if (mounted)
+                    if (mounted) {
                       setState(() => _error = describeTwitchError(e));
+                    }
                   }
                 },
                 error: _error,

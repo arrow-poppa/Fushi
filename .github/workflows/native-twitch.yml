@@ -241,7 +241,7 @@ jobs:
           dart analyze lib/src/media/video/twitch lib/src/lookup/latin_word_lookup.dart
           lib/src/media/video/subtitle_transcript_text.dart lib/src/media/video/live_chat_lookup.dart
           lib/src/media/video/video_live_chat_{controller,panel,replay}.dart
-          lib/src/media/video/video_player_controller.dart lib/src/sync/remote_video_client.dart
+          lib/src/media/video/video_player_controller.dart lib/src/media/video/video_watch_tracker.dart lib/src/sync/remote_video_client.dart
           lib/src/pages/implementations/video_fushi_page.dart lib/src/pages/implementations/video_library_shell.dart
           lib/src/pages/implementations/media_library_shell.dart lib/src/pages/implementations/browse_online_sources_view.dart
           lib/src/pages/implementations/game_shared.dart lib/src/pages/implementations/library_layout/apple/apple_library_layout.dart
@@ -252,7 +252,7 @@ jobs:
         run: >
           flutter test --no-pub --reporter expanded test/media/video/twitch
           test/lookup/{latin_word_lookup,hyphenated_compound_lookup}_test.dart
-          test/media/video/{subtitle_lookup_term,subtitle_transcript_text,video_live_chat_panel,youtube_live_chat_replay}_test.dart
+          test/media/video/{strm_stream_launch,subtitle_lookup_term,subtitle_transcript_text,video_live_chat_panel,youtube_live_chat_replay}_test.dart
           test/pages/video_library_shell_test.dart
           test/ai/app_model_ai_fallback_test.dart
           test/media/{media_cover_write_guard,cover_write_sink_bug_2496_guard}_test.dart

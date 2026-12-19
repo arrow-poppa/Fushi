@@ -43,7 +43,9 @@ class _Harness {
         pollCount++;
         final Object next = polls.removeAt(0);
         if (next is DeviceAuthPoll) return next;
-        throw next;
+        if (next is Exception) throw next;
+        if (next is Error) throw next;
+        throw StateError('Unexpected poll fixture');
       },
       wait: (Duration d) async {
         waits.add(d);

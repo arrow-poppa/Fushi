@@ -79,7 +79,7 @@ class SourceLookupStrip extends StatelessWidget {
     return ClipRect(
       child: AnimatedSize(
         duration: duration,
-        curve: Curves.easeOutCubic,
+        curve: FushiMotion.standard,
         alignment: Alignment.topCenter,
         child: Row(
           crossAxisAlignment: collapsed

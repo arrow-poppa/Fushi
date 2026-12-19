@@ -358,6 +358,7 @@ import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart'
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi_twitch/fushi_twitch.dart' show TwitchClient;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
@@ -1053,16 +1054,24 @@ Future<void> playTwitchLive(
     context,
     listen: false,
   ).read(appProvider);
+  Future<void> ensureSession() =>
+      TwitchSessionHub.instance.ensurePlayerSession(client);
   final TwitchVideoClient video = TwitchVideoClient(
     channel: channel,
     title: title,
     thumbnail: thumbnail,
     latencyProfile: latencyProfile,
-    resolve: () => client.resolve(channel: channel, resolver: 'custom'),
+    resolve: () async {
+      await ensureSession();
+      return client.resolve(channel: channel, resolver: 'custom');
+    },
     probe: client.fetchPlaylist,
     chat: client.authenticated && client.auth.scopes.contains('user:read:chat')
         ? (ValueListenable<int?> position) => TwitchLiveChatController(
-            transport: ClientChatTransport(client),
+            transport: ClientChatTransport(
+              client,
+              ensureSession: ensureSession,
+            ),
             channel: channel,
             position: position,
           )

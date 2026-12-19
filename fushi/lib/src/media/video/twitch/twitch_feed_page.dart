@@ -142,6 +142,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
     }
     try {
       final client = await _hub.ensureReady();
+      await _hub.ensurePlayerSession(client);
       final report = await client.checkEndpoints();
       if (!mounted || !from.mounted || client != _hub.client) return;
       if (!report.endpoints.any((e) => e.enabled)) {
@@ -179,7 +180,13 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
         latencyProfile: _hub.prefs!.latencyProfile,
       );
     } catch (e) {
-      if (mounted) setState(() => _error = describeTwitchError(e));
+      if (mounted) {
+        setState(
+          () => _error = _hub.restartNeeded
+              ? 'Restart Twitch in settings to apply the changes.'
+              : describeTwitchError(e),
+        );
+      }
     }
   }
 

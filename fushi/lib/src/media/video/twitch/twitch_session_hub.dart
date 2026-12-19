@@ -8,7 +8,7 @@
 /// * [isTwitchSourcesAvailable] (the `FUSHI_TWITCH` build and a platform that
 ///   may host online sources);
 /// * the user has not switched Twitch off;
-/// * the user saved their own Client ID. Without one the hub stays in
+/// * a saved or build-provided Client ID is available. Otherwise the hub stays in
 ///   [TwitchHubStatus.needsClientId] and creates nothing: the UI shows the
 ///   onboarding.
 ///
@@ -410,6 +410,24 @@ class TwitchSessionHub extends ChangeNotifier {
     ).whenComplete(() => _starting = null);
     _starting = started;
     return started;
+  }
+
+  /// Explicit retries from an open player can recover the same worker. Never
+  /// reconnect a stale player to a different account or a replaced client.
+  Future<void> ensurePlayerSession(TwitchClient expected) async {
+    if (!identical(_client, expected) || !canStart) {
+      throw const TwitchException('closed');
+    }
+    try {
+      if (!identical(await ensureReady(), expected) || client != expected) {
+        throw const TwitchException('closed');
+      }
+    } on TwitchHubException {
+      throw const TwitchException('worker_crashed');
+    }
+    if (_configError != null || _restartNeeded) {
+      throw const TwitchException('configuration_required');
+    }
   }
 
   Future<TwitchClient> _start(

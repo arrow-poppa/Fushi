@@ -378,6 +378,8 @@ abstract final class TwitchText {
     'endpoint_failed' => 'The live resolver did not return a stream.',
     'unsupported_kind' ||
     'playlist_invalid' => 'The resolver returned something Fushi cannot play.',
+    'configuration_required' =>
+      'Check the Twitch settings and restart the provider.',
     'invalid_source' => 'The resolver returned a source that is not allowed.',
     'blocked_by_filter' => 'The request filter blocked this address.',
     'not_joined' => 'Chat is not connected.',

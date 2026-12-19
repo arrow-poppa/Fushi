@@ -26,6 +26,29 @@ TwitchPrefsStore _store(_Storage storage) =>
     TwitchPrefsStore(read: storage.read, write: storage.write);
 
 void main() {
+  test(
+    'a public build ID is a default and clearing it survives restart',
+    () async {
+      final storage = _Storage();
+      TwitchPrefsStore open() => TwitchPrefsStore(
+        read: storage.read,
+        write: storage.write,
+        buildClientId: 'example1234',
+      );
+      final store = open();
+      await store.load();
+      expect(store.clientId, 'example1234');
+      expect(storage.writes, isEmpty);
+      await store.setClientId('');
+      final restored = open();
+      await restored.load();
+      expect(restored.clientId, isEmpty);
+      expect(
+        decodeTwitchPrefs({}, buildClientId: 'https://invalid').clientId,
+        isEmpty,
+      );
+    },
+  );
   group('languages', () {
     test('the quick toggles come first and are independent of the UI', () {
       final List<String> codes = <String>[

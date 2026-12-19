@@ -140,7 +140,8 @@ abstract interface class TwitchChatTransport {
 }
 
 final class ClientChatTransport implements TwitchChatTransport {
-  const ClientChatTransport(this.client);
+  const ClientChatTransport(this.client, {required this.ensureSession});
+  final Future<void> Function() ensureSession;
   final TwitchClient client;
   @override
   Stream<ChatBatchEvent> get batches => client.chatBatches;
@@ -149,7 +150,11 @@ final class ClientChatTransport implements TwitchChatTransport {
   @override
   Stream<ChatResyncEvent> get resyncs => client.chatResyncs;
   @override
-  Future<ChatSession> join(String channel) => client.joinChat(channel);
+  Future<ChatSession> join(String channel) async {
+    await ensureSession();
+    return client.joinChat(channel);
+  }
+
   @override
   Future<void> leave(ChatSession session) async {
     if (identical(client.chatSession, session)) await client.leaveChat();

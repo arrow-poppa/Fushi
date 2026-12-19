@@ -136,10 +136,10 @@ void main() {
       );
       expect(
         hub.indexOf('if(!_gate())throwconstTwitchHubException'),
-        lessThan(hub.indexOf('await loadSettings();')),
+        lessThan(hub.indexOf('awaitloadSettings();')),
       );
       expect(
-        hub.indexOf('await loadSettings();'),
+        hub.indexOf('awaitloadSettings();'),
         lessThan(hub.indexOf('_start(clientId,')),
         reason: 'settings first, then the lazy start.',
       );

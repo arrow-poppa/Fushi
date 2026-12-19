@@ -168,10 +168,15 @@ String sanitizeTwitchEventTransport(String value) =>
     kTwitchEventTransports.contains(value) ? value : kTwitchTransportAuto;
 
 /// Decodes every preference from [raw] (key -> stored string, or null/absent).
-TwitchPrefsData decodeTwitchPrefs(Map<String, String?> raw) {
+TwitchPrefsData decodeTwitchPrefs(
+  Map<String, String?> raw, {
+  String buildClientId = '',
+}) {
   final String clientId = decodeTwitchString(
     raw[kTwitchClientIdKey],
-    fallback: '',
+    // Removing an ID persists an explicit empty string, including on builds
+    // with a default public ID. Only the first launch uses that default.
+    fallback: raw[kTwitchClientIdKey] == null ? buildClientId : '',
   ).trim();
   return TwitchPrefsData(
     clientId: isValidTwitchClientId(clientId) ? clientId : '',
@@ -227,12 +232,20 @@ class TwitchPrefsStore extends ChangeNotifier {
   TwitchPrefsStore({
     required TwitchPrefReader read,
     required TwitchPrefWriter write,
-  }) : _read = read,
+    String buildClientId = '',
+  }) : _buildClientId = buildClientId,
+       _read = read,
        _write = write;
 
   /// The store on top of the app database.
   factory TwitchPrefsStore.forDatabase(FushiDatabase database) =>
-      TwitchPrefsStore(read: database.getPref, write: database.setPref);
+      TwitchPrefsStore(
+        read: database.getPref,
+        write: database.setPref,
+        buildClientId: const String.fromEnvironment('FUSHI_TWITCH_CLIENT_ID'),
+      );
+
+  final String _buildClientId;
 
   final TwitchPrefReader _read;
   final TwitchPrefWriter _write;
@@ -295,7 +308,7 @@ class TwitchPrefsStore extends ChangeNotifier {
           }
         }(),
     ]);
-    _data = decodeTwitchPrefs(raw);
+    _data = decodeTwitchPrefs(raw, buildClientId: _buildClientId);
     _loaded = true;
     _revision++;
     notifyListeners();

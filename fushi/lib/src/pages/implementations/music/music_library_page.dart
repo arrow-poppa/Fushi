@@ -1033,6 +1033,7 @@ class _MusicLibraryPageState extends ConsumerState<MusicLibraryPage> {
       case LibrarySectionGroup.library:
         _lastLibrarySection = v;
       case LibrarySectionGroup.stremio:
+      case LibrarySectionGroup.twitch:
         break;
       case LibrarySectionGroup.online:
         _lastOnlineSection = v;

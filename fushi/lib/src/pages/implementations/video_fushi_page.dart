@@ -356,6 +356,10 @@ import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart'
         YoutubeChatReplayProbeFailed,
         probeYoutubeChatReplay;
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
+import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
+import 'package:fushi_twitch/fushi_twitch.dart' show TwitchClient;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
@@ -1033,6 +1037,48 @@ class _PlaylistEpisodeRef {
   /// 卡片角标集号的显式值：播放列表是列表顺位（标题里的数字不是集号）。null = 按
   /// [path] / [title] 解析（BUG-1544）。
   final int? episodeNumber;
+}
+
+Future<void> playTwitchLive(
+  BuildContext context, {
+  required TwitchClient client,
+  required String channel,
+  required String title,
+  String? broadcasterId,
+  String? thumbnail,
+  required String latencyProfile,
+}) async {
+  if (!isTwitchSourcesAvailable) return;
+  final AppModel app = ProviderScope.containerOf(
+    context,
+    listen: false,
+  ).read(appProvider);
+  final TwitchVideoClient video = TwitchVideoClient(
+    channel: channel,
+    title: title,
+    thumbnail: thumbnail,
+    latencyProfile: latencyProfile,
+    resolve: () => client.resolve(channel: channel, resolver: 'custom'),
+    probe: client.fetchPlaylist,
+    chat: client.authenticated && client.auth.scopes.contains('user:read:chat')
+        ? (ValueListenable<int?> position) => TwitchLiveChatController(
+            transport: ClientChatTransport(client),
+            channel: channel,
+            position: position,
+          )
+        : null,
+  );
+  await Navigator.of(context).push(
+    adaptivePageRoute<void>(
+      context: context,
+      builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
+        info: video.info,
+        client: video,
+        repo: VideoBookRepository(app.database),
+        ownsRemoteClient: true,
+      ),
+    ),
+  );
 }
 
 class VideoFushiPage extends ConsumerStatefulWidget {

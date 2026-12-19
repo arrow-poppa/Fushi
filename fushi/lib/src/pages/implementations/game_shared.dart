@@ -273,6 +273,7 @@ LibraryChromeGroup<GameSection>? _gameChromeGroup(
     label: switch (candidate) {
       LibrarySectionGroup.library => t.game_library,
       LibrarySectionGroup.stremio => 'Stremio',
+      LibrarySectionGroup.twitch => 'Twitch',
       LibrarySectionGroup.online =>
         members.length == 1
             ? gameSectionTabLabel(members.single)

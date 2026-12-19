@@ -1,59 +1,11 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/widgets.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
-import 'package:fushi/src/models/app_model.dart';
-import 'package:fushi/src/pages/implementations/video_fushi_page.dart';
 import 'package:fushi/src/sync/remote_video_client.dart';
-import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
-import 'package:fushi_engine/media/video/video_book_repository.dart';
 import 'package:fushi_engine/sync/fushi_library_host_service.dart'
     show RemoteVideoInfo, RemoteVideoStreamUrls;
 import 'package:fushi_twitch/fushi_twitch.dart';
-
-Future<void> playTwitchLive(
-  BuildContext context, {
-  required TwitchClient client,
-  required String channel,
-  required String title,
-  String? broadcasterId,
-  String? thumbnail,
-  required String latencyProfile,
-}) async {
-  final AppModel app = ProviderScope.containerOf(
-    context,
-    listen: false,
-  ).read(appProvider);
-  final TwitchVideoClient video = TwitchVideoClient(
-    channel: channel,
-    title: title,
-    thumbnail: thumbnail,
-    latencyProfile: latencyProfile,
-    resolve: () => client.resolve(channel: channel, resolver: 'custom'),
-    probe: client.fetchPlaylist,
-    chat: client.authenticated && client.auth.scopes.contains('user:read:chat')
-        ? (ValueListenable<int?> position) => TwitchLiveChatController(
-            transport: ClientChatTransport(client),
-            channel: channel,
-            position: position,
-          )
-        : null,
-  );
-  await Navigator.of(context).push(
-    adaptivePageRoute<void>(
-      context: context,
-      builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
-        info: video.info,
-        client: video,
-        repo: VideoBookRepository(app.database),
-        ownsRemoteClient: true,
-      ),
-    ),
-  );
-}
 
 /// One channel per player. The session hub retains ownership of the worker.
 final class TwitchVideoClient

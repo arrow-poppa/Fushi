@@ -871,7 +871,7 @@ void main() {
       expect(
         sources,
         contains(
-          'OnlineSourcesDomain.video=>isVideoOnlineSourcesAvailable||isStremioSourcesAvailable,',
+          'OnlineSourcesDomain.video=>isVideoOnlineSourcesAvailable||isStremioSourcesAvailable||isTwitchSourcesAvailable,',
         ),
         reason: '浏览页签是否出现视频域也问同一道门。',
       );
@@ -1466,6 +1466,31 @@ void main() {
         }
       }
       expect(offenders, isEmpty);
+    });
+
+    test('Twitch feed stays lazy and both entry points require the store gate', () {
+      final String shell = compactCode(
+        read('lib/src/pages/implementations/video_library_shell.dart'),
+      );
+      final String sources = compactCode(
+        read('lib/src/pages/implementations/browse_online_sources_view.dart'),
+      );
+      expect(
+        shell,
+        contains(
+          'if(isTwitchSourcesAvailable)constLibrarySectionTab<VideoLibrarySection>(value:VideoLibrarySection.twitch,',
+        ),
+      );
+      expect(
+        shell,
+        contains('if(_twitchVisited&&isTwitchSourcesAvailable)Offstage('),
+      );
+      expect(
+        sources,
+        contains(
+          'if(widget.section==OnlineSourcesSection.sources&&isTwitchSourcesAvailable)SliverToBoxAdapter(',
+        ),
+      );
     });
 
     test('the video sources view shows the entry only behind the gate', () {

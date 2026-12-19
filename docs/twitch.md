@@ -33,7 +33,7 @@
    * Decision: introduce an optional non-breaking capability interface `RemoteVideoPlaybackCapabilities` in `fushi/lib/src/sync/remote_video_client.dart` exposing `isLive`, `canSeek`, `canChangeSpeed`, `hasLiveEdge`, `supportsDvr`, `supportsAudioOnly`, and `latencyProfile`. Existing clients remain untouched; capability checks prevent invalid seeks, speed changes, or subtitle-jump actions on live streams.
 3. **Provider-Independent Chat Host Slot**:
    * `VideoLiveChatPanel` and `live_chat.part.dart` are currently typed directly to `YoutubeChatMessage` and `VideoLiveChatReplay`.
-   * Decision: in Milestone 2, abstract a provider-independent chat surface / model adapter so YouTube live chat replay and Twitch live/VOD chat share the same push-aside landscape sidebar, portrait tab, control-bar button, scroll-freeze/jump-to-now UX, and Immersion Kit dictionary/Anki mining chain without duplicating UI shells.
+   * Decision: in Milestone 2, abstract a provider-independent chat surface / model adapter so YouTube live chat replay and Twitch live chat share the same push-aside landscape sidebar, portrait tab, control-bar button, scroll-freeze/jump-to-now UX, and Immersion Kit dictionary/Anki mining chain without duplicating UI shells.
 4. **Input / Gesture Configuration Integration**:
    * Fushi does not use standalone `input.conf` or `gestures.config` files; it uses `VideoAsbplayerConfig`, `FushiShortcutRegistry`, `VideoMpvConfig` (`rawConf`), `VideoLuaScriptManager`, and `ControllerLookupMode`.
    * Decision: integrate Twitch player capabilities directly with these existing systems rather than inventing parallel config parsers.
@@ -75,10 +75,32 @@
   * **`libmpv` / FFmpeg**: direct HLS media segment downloads and hardware/software decoding (no intermediate Rust full-stream HTTP relay or extra frame copies). Note explicitly: Rust request filters do not intercept `libmpv`'s internal segment HTTP requests.
   * **Flutter / Dart (`createAppHttpClient` / `ImageProvider`)**: catalog thumbnails with DPR-capped `cacheWidth`/`cacheHeight` and bounded `ImageCache` (and optional `WebAdblockService` bridge).
 
+### Milestone 2 playback and learning
+
+Enable the native library in the target build and pass `--dart-define=FUSHI_TWITCH=true`. The central online-video capability excludes iOS. The Dart application always requests the custom live resolver. No direct provider is installed, including in a build with a direct-playback define.
+
+| State | Available behavior |
+| --- | --- |
+| No application Client ID | Setup in Settings → Services → Twitch. No worker, credential read, or Helix request. A public `FUSHI_TWITCH_CLIENT_ID` build default is optional. An explicitly cleared ID stays cleared. |
+| Client ID, signed out | Device-code login and manual channel entry. Browser PKCE on Android requires registration of `fushi://auth/twitch` and a matching pending flow. |
+| Signed in | Helix discovery, followed streams with the appropriate scope, channel profiles, VOD and clip lists. Read and write chat require their respective scopes. |
+| Live channel with an authorized custom HTTPS profile | Resolve HLS in the existing Rust core, then open the selected variant in Fushi's libmpv player. Quality, audio-only tracks and DVR depend on the response. DVR seeking is limited to known mpv seekable ranges. Live windows have no resume position. |
+| No enabled profile | Offer setup or a user-initiated external Twitch link. |
+| VOD or clip | Open a valid Twitch HTTPS link externally on request. M2 has no embedded playback or replay chat for these entries. |
+| Controlled fixtures | Test-only inputs. The production player rejects non-custom sources. |
+
+The feed alone uses Twitch-style live cards. An empty language selection allows all streams. Top and category queries pass the selected codes to Helix. Following applies the same selection locally and retains pagination even when a page has no matches. The selection affects neither the UI locale nor learning and dictionary preferences.
+
+A tap runs the shared `subtitleTranscriptLookupSpan` and `latin_word_lookup.dart` on the original text. Latin, Cyrillic and Greek taps rewind to the word start. Probes for connected words and preceding phrase components must cover the tap. They use the installed dictionaries and the existing Yomitan transformations. Automatic phrase probes are limited to 64 graphemes and three preceding spaces. Hold and drag within a message to bound a longer expression manually. Japanese keeps the tapped grapheme as its starting point. The query and full mining sentence remain separate, including UTF-8, UTF-16 and grapheme offsets. No parsing runs on message receipt. Subtitle and ASR acquisition are outside this milestone.
+
+The displayed window and frozen backlog are each bounded to 300 entries and 64,000 UTF-16 code units. Deletions and clears affect both immediately. Overflow and transport resync show a gap without clearing readable context. M2 uses styled text for static emotes. Animated assets and third-party emote sources remain in M3.
+
+CI exercises the native dictionary, Flutter widgets, worker recovery and existing YouTube regressions. These checks cannot establish availability of any user's endpoint, OAuth registration, real-world playback quality or physical Android behavior.
+
 ## 6. Phased Implementation Sequence
 
 1. **Milestone 1 — Core Native Foundation (`native/fushi_twitch` + `packages/fushi_twitch` + CI)**:
-   * `native/fushi_twitch`: C ABI (`ftw_open`, `ftw_call`, `ftw_poll_events`, `ftw_cancel`, `ftw_free`, `ftw_close`), Tokio runtime + shared `reqwest` pool, OAuth DCF/PKCE + Helix client, RFC 8216 HLS parser/validator, modular `StreamResolver` (`ControlledFixtureResolver`, `CustomEndpointResolver` with circuit breaker/health monitor, gated `AuthorizedDirectResolver`), lightweight request filter, Rust Chat Core (EventSub WebSocket + generation isolation + dedup ring + bounded backpressure + 33 ms batching + normalized `ChatMessage` including native `gif` fragments `{id, asset}` + deterministic stress generator for 10/50/100/250/500 msg/s), Rust unit tests.
+   * `native/fushi_twitch` originally exposed ABI v1 (`ftw_open`, `ftw_call`, `ftw_poll_events`, `ftw_cancel`, `ftw_free`, `ftw_close`), Tokio runtime + shared `reqwest` pool, OAuth DCF/PKCE + Helix client, RFC 8216 HLS parser/validator, modular `StreamResolver` (`ControlledFixtureResolver`, `CustomEndpointResolver` with circuit breaker/health monitor, gated `AuthorizedDirectResolver`), lightweight request filter, Rust Chat Core (EventSub WebSocket + generation isolation + dedup ring + bounded backpressure + 33 ms batching + normalized `ChatMessage` including native `gif` fragments `{id, asset}` + deterministic stress generator for 10/50/100/250/500 msg/s), Rust unit tests.
    * `packages/fushi_twitch`: pure-Dart FFI package (`TwitchClient`, `TwitchVault`, immutable typed models, worker isolate + batched event stream) and localhost HTTP/WS/HLS integration tests (`test/client_test.dart`).
    * CI & Packaging: `.github/workflows/native-twitch.yml` plus optional `FUSHI_TWITCH` packaging hooks across Android, Linux, macOS, and Windows.
 2. **Milestone 1.5 — Native FFI Safety, Lifecycle, Concurrency, Benchmarks & Validation**:

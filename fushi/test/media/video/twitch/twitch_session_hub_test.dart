@@ -186,8 +186,9 @@ void main() {
           expect(client.negotiatedAbi, 2);
           final crashed = Completer<void>();
           hub.addListener(() {
-            if (hub.status == TwitchHubStatus.crashed && !crashed.isCompleted)
+            if (hub.status == TwitchHubStatus.crashed && !crashed.isCompleted) {
               crashed.complete();
+            }
           });
           await client.debugTerminateWorkerForTest();
           await crashed.future.timeout(const Duration(seconds: 10));

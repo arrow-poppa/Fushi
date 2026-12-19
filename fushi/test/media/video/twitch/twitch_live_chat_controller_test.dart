@@ -1,6 +1,9 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:fushi/src/media/video/live_chat_lookup.dart';
+import 'package:fushi/src/media/video/video_live_chat_panel.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
@@ -74,6 +77,99 @@ final class _Transport implements TwitchChatTransport {
 }
 
 void main() {
+  testWidgets(
+    'tap and drag use the original chat after an emoji and native emote',
+    (tester) async {
+      final transport = _Transport();
+      final position = ValueNotifier<int?>(0);
+      final chat = TwitchLiveChatController(
+        transport: transport,
+        channel: 'language',
+        position: position,
+      );
+      final hits = VideoLiveChatHitTester();
+      LiveChatLookup? result;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => VideoLiveChatPanel(
+                chat: chat,
+                width: 480,
+                colorScheme: Theme.of(context).colorScheme,
+                hitTester: hits,
+                onLookup: (message, index, _) =>
+                    result = LiveChatLookup.at(message.text, index),
+                onSelection: (message, start, end, _) =>
+                    result = LiveChatLookup.at(message.text, start, end: end),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      const prefix = '👩🏽‍💻 Kappa ';
+      const text = '${prefix}give up привет';
+      transport.messages.add(
+        ChatBatchEvent.fromJson({
+          'sessionId': 's',
+          'generation': 1,
+          'items': [
+            {
+              'kind': 'message',
+              'id': 'm',
+              'text': text,
+              'fragments': [
+                {'type': 'text', 'text': '👩🏽‍💻 '},
+                {'type': 'emote', 'name': 'Kappa'},
+                {'type': 'text', 'text': ' give up привет'},
+              ],
+            },
+          ],
+        }),
+      );
+      await tester.pumpAndSettle();
+      final paragraph = tester.renderObject<RenderParagraph>(
+        find.byWidgetPredicate(
+          (widget) => widget is RichText && widget.text.toPlainText() == text,
+        ),
+      );
+      Offset center(int i) {
+        final box = paragraph
+            .getBoxesForSelection(
+              TextSelection(baseOffset: i, extentOffset: i + 1),
+            )
+            .first;
+        return paragraph.localToGlobal(box.toRect().center);
+      }
+
+      final point = center(text.indexOf('в'));
+      expect(
+        hits.hitTest(point, exactOnly: true)?.graphemeIndex,
+        '${prefix}give up при'.characters.length,
+      );
+      await tester.tapAt(point);
+      await tester.pumpAndSettle();
+      expect(result?.term, 'привет');
+      final gesture = await tester.startGesture(center(prefix.length));
+      await tester.pump(const Duration(milliseconds: 650));
+      transport.emit('later');
+      expect(chat.messages.length, 1);
+      await gesture.moveTo(center(prefix.length + 6));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(result?.term, 'give up');
+      expect(result?.sentence, text);
+      expect(result?.utf16Start, prefix.length);
+      expect(chat.messages.length, 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+      chat.dispose();
+      position.dispose();
+      await transport.close();
+    },
+  );
+
   test(
     'shared viewers, concurrent holds, moderation and a non-blocking resync',
     () async {

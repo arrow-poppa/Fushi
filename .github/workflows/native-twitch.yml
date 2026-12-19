@@ -141,6 +141,14 @@ jobs:
           flutter pub get --enforce-lockfile
           dart analyze lib test
           dart test -r expanded
+      - name: Exercise Flutter session recovery with release B2 and JSON transports
+        if: matrix.platform == 'linux'
+        working-directory: fushi
+        env:
+          FUSHI_TWITCH_LIBRARY: ${{ github.workspace }}/native/fushi_twitch/target/release/libfushi_twitch.so
+        run: >
+          flutter test --no-pub --reporter expanded --dart-define=FUSHI_TWITCH=true
+          test/media/video/twitch/twitch_session_hub_test.dart
 
   # Twitch-scoped guard check: preserves strict isolation from `native/fushi_stremio/src/lib.rs`
   # on the base branch while enforcing Fushi's worktree-fingerprint, workspace, and import rules

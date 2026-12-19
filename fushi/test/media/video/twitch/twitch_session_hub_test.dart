@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_device_login.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
@@ -9,7 +12,7 @@ import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart'
     show TwitchClient, TwitchEventTransport, TwitchException, TwitchVault;
 
-// These tests never start the native client: the hub's whole point is that the
+// The isolated tests never start the native client: the hub's whole point is that the
 // paths below (gate closed, no Client ID, switched off, a failing start) create
 // nothing. A client factory that is reached unexpectedly is counted and fails
 // the start, so the assertions on `clientsCreated` catch it.
@@ -146,6 +149,66 @@ Matcher _storeError(String code) => throwsA(
 );
 
 void main() {
+  // Also run this file in the Linux release job, where the production .so is
+  // available. A stored profile with no health URL requires no live network.
+  final library = Platform.environment['FUSHI_TWITCH_LIBRARY'];
+  if (library != null) {
+    for (final json in [false, true]) {
+      test(
+        'release ABI recovers on player retry and restores endpoints (json=$json)',
+        () async {
+          final vault = _MemoryVault();
+          final rig = _rig(
+            prefs: {
+              ..._withClientId,
+              if (json) kTwitchEventTransportKey: '"json"',
+            },
+            clientFactory: (id, transport) => TwitchClient(
+              vault: vault,
+              clientId: id,
+              eventTransport: transport,
+              libraryPath: library,
+            ),
+          );
+          final hub = rig.hub;
+          await hub.prepare(rig.database);
+          await hub.saveEndpointProfile(
+            const TwitchEndpointProfile(
+              id: 'main',
+              url: 'https://resolver.example',
+            ),
+          );
+          final client = await hub.ensureReady();
+          final lane = json
+              ? TwitchEventTransport.timerJsonFallback
+              : TwitchEventTransport.dartPortBinary;
+          expect(client.activeEventTransport, lane);
+          expect(client.negotiatedAbi, 2);
+          final crashed = Completer<void>();
+          hub.addListener(() {
+            if (hub.status == TwitchHubStatus.crashed && !crashed.isCompleted)
+              crashed.complete();
+          });
+          await client.debugTerminateWorkerForTest();
+          await crashed.future.timeout(const Duration(seconds: 10));
+          expect(hub.client, isNull);
+          expect(rig.clientsCreated, 1);
+          await hub.ensurePlayerSession(client);
+          expect(hub.client, same(client));
+          expect(client.activeEventTransport, lane);
+          expect((await client.checkEndpoints()).endpoints.single.id, 'main');
+          expect(vault.reads, 2);
+          await hub.setActive(false);
+          await expectLater(
+            hub.ensurePlayerSession(client),
+            throwsA(isA<TwitchException>()),
+          );
+          expect(rig.clientsCreated, 1);
+        },
+      );
+    }
+  }
+
   group('closed gate', () {
     test('creates, reads and writes nothing', () async {
       final _Rig rig = _rig(gate: false, prefs: _withClientId);

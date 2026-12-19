@@ -1,10 +1,25 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/media/video/mpv_cache_snapshot.dart';
 import 'package:fushi/src/media/video/video_watch_tracker.dart'
     show shouldPersistStreamPosition;
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 void main() {
+  test(
+    'DVR targets stay within mpv ranges including gaps and expired windows',
+    () {
+      final ranges = parseMpvSeekableRanges(
+        '{"seekable-ranges":[{"start":60.0002,"end":79.99},{"start":90,"end":110}]}',
+      );
+      expect(nearestDvrTargetMs([], 1000), isNull);
+      expect(nearestDvrTargetMs(ranges, 0), 60001);
+      expect(nearestDvrTargetMs(ranges, 81000), 79990);
+      expect(nearestDvrTargetMs(ranges, 88000), 90000);
+      expect(nearestDvrTargetMs(ranges, 99001), 99001);
+      expect(nearestDvrTargetMs(ranges, 120000), 110000);
+    },
+  );
   ResolvedPlaybackSource source({
     String resolver = 'custom',
     bool unsafe = false,

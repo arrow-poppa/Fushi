@@ -221,18 +221,7 @@ class VideoPlayerController extends ChangeNotifier
     if (!media.canSeek) return null;
     if (!media.isLive) return targetMs;
     if (!media.supportsDvr) return null;
-    int? nearest;
-    for (final MpvSeekableRange range in _seekableRangesSnapshot) {
-      final int min = (range.start * 1000).ceil();
-      final int max = (range.end * 1000).floor();
-      if (max < min) continue;
-      final int possible = targetMs.clamp(min, max);
-      if (nearest == null ||
-          (targetMs - possible).abs() < (targetMs - nearest).abs()) {
-        nearest = possible;
-      }
-    }
-    return nearest;
+    return nearestDvrTargetMs(_seekableRangesSnapshot, targetMs);
   }
 
   VideoPlayerController() {
@@ -7013,7 +7002,14 @@ class VideoPlayerController extends ChangeNotifier
     // 连按两次 ±10 秒只剩一次位移——第二次把第一次抹掉。
     final int? pos = resumePositionMs;
     if (pos == null) return;
-    await seekMs(clampSeekTargetMs(pos, deltaMs, durationMs));
+    // A DVR duration may be the window size instead of a media timestamp.
+    await seekMs(
+      clampSeekTargetMs(
+        pos,
+        deltaMs,
+        mediaCapabilities?.isLive == true ? null : durationMs,
+      ),
+    );
   }
 
   /// 纯函数：相对 seek 目标 clamp 到 [0, duration]（duration 未知时只保证 >=0）。
@@ -7095,6 +7091,13 @@ class VideoPlayerController extends ChangeNotifier
   /// 上一句起点」下界兜住，确保再大的余量也不会串到前一句。真机若仍偏，调此常量即可。
   static const int kCueSeekPreRollMs = 180;
 
+  int _cueLandingMs(AudioCue cue) => cueSeekTargetMs(
+    cueStartMs: cue.startMs,
+    delayMs: _delayMs,
+    preRollMs: kCueSeekPreRollMs,
+    prevCueStartMs: _prevCueStartMsBefore(cue.startMs),
+  ).clamp(0, 1 << 30);
+
   /// 跳到指定 cue 的起始位置。
   ///
   /// 用 [kCueSeekPreRollMs] 前导余量吸收 media_kit 关键帧吸附（BUG-259），并把下界
@@ -7112,12 +7115,7 @@ class VideoPlayerController extends ChangeNotifier
     // 自清成 off-by-one 又复发。await 与同步置快照在单线程事件循环里对后续 tick 等价可见
     // （tick 不会插在 await 与置快照之间读到半截状态）。用 [_rawSeekMs] 而非 [seekMs]：后者
     // 会挂普通 seek 在途保护 + 权威同步，与本路径自带的 cue-snap 抑制重复且会引入闪烁。
-    final int landingMs = cueSeekTargetMs(
-      cueStartMs: cue.startMs,
-      delayMs: _delayMs,
-      preRollMs: kCueSeekPreRollMs,
-      prevCueStartMs: _prevCueStartMsBefore(cue.startMs),
-    ).clamp(0, 1 << 30);
+    final int landingMs = _cueLandingMs(cue);
     if (allowedSeekTarget(landingMs) != landingMs) return;
     await _rawSeekMs(landingMs);
     _seekTargetCueIndex = targetIndex;
@@ -7149,6 +7147,10 @@ class VideoPlayerController extends ChangeNotifier
     if (mediaCapabilities?.canSeek == false) return;
     // 先 seek（内部 [_rawSeekMs] 会清掉上一次的一次性 hold），再置本次目标——顺序与
     // [skipToCue] 置 [_seekTargetCueIndex] 同构，故绝不会被自清。
+    if (mediaCapabilities?.isLive == true) {
+      final int target = _cueLandingMs(cue);
+      if (allowedSeekTarget(target) != target) return;
+    }
     await skipToCue(cue);
     final int? targetIndex = _resolveCueIndex(until ?? cue);
     if (targetIndex != null) {

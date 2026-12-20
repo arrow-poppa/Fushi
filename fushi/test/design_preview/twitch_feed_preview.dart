@@ -24,7 +24,7 @@ import 'package:material_ui/material_ui.dart';
 const _data = [
   (
     'nordlicht',
-    'Night walk through the old town',
+    'Night walk through the old town and the Christmas markets',
     'Travel & Outdoors',
     'de',
     'Berlin',
@@ -153,7 +153,11 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
             'title': row.$2,
             'gameName': row.$3,
             'language': row.$4,
-            'tags': [row.$5],
+            'tags': [
+              row.$5,
+              if (i == 0) 'NightWalk',
+              if (i == 1) ...['Studio', 'Q&A'],
+            ],
             'viewerCount': row.$6,
             'thumbnailUrl': _url(i, false),
           });
@@ -165,14 +169,15 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
           }
         });
         const key = ValueKey('capture');
+        final scheme = buildFushiColorScheme(
+          seedColor: kFushiDefaultSeed,
+          brightness: brightness,
+        );
         await tester.pumpWidget(
           MaterialApp(
             debugShowCheckedModeBanner: false,
             theme: buildFushiThemeData(
-              scheme: buildFushiColorScheme(
-                seedColor: kFushiDefaultSeed,
-                brightness: brightness,
-              ),
+              scheme: scheme,
               textTheme: FushiTypeScale.buildTextTheme(
                 const TextStyle(fontFamily: 'FeedPreview'),
               ),
@@ -181,6 +186,8 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
               key: key,
               child: FushiFocusRoot(
                 child: Scaffold(
+                  // The isolated preview has no app shell behind its Scaffold.
+                  backgroundColor: scheme.surface,
                   body: Padding(
                     padding: EdgeInsets.symmetric(horizontal: before ? 12 : 0),
                     child: Column(

@@ -77,11 +77,12 @@ Future<void> _seedImage(
   canvas.drawRect(
     const Rect.fromLTWH(0, 0, 160, 90),
     Paint()
-      ..shader = ui.Gradient.linear(Offset.zero, const Offset(15, 90), [
-        tone(0, 0.26),
-        tone(54, 0.64),
-        tone(145, 0.81),
-      ]),
+      ..shader = ui.Gradient.linear(
+        Offset.zero,
+        const Offset(15, 90),
+        [tone(0, 0.26), tone(54, 0.64), tone(145, 0.81)],
+        const [0, 0.55, 1],
+      ),
   );
   canvas.drawCircle(
     Offset(113.0 - index * 9, 24.0 + index * 3),

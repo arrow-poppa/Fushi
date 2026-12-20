@@ -675,10 +675,12 @@ class _TwitchClipsListState extends State<TwitchClipsList> {
             );
           }
           final games = snapshot.data?.items;
-          if (games == null)
+          if (games == null) {
             return Center(child: adaptiveIndicator(context: context));
-          if (games.isEmpty)
+          }
+          if (games.isEmpty) {
             return const Center(child: Text('No categories available.'));
+          }
           final id = _selected ?? games.first.id;
           return Column(
             children: [

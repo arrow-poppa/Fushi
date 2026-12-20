@@ -113,10 +113,15 @@ void main() {
     expect(find.text('Channel 99'), findsNothing);
     final cards = find.byType(TwitchStreamCard);
     expect(tester.widget<TwitchStreamCard>(cards.first).profile?.id, '0');
-    expect(
-      tester.getTopLeft(cards.at(1)).dy,
-      greaterThan(tester.getBottomLeft(cards.first).dy),
+    // Row hit boxes are contiguous. The padding separates the previews.
+    final previews = find.descendant(
+      of: cards,
+      matching: find.byType(AspectRatio),
     );
+    final first = tester.getRect(previews.first);
+    final second = tester.getRect(previews.at(1));
+    expect(second.left, first.left);
+    expect(second.top - first.bottom, closeTo(16, 0.01));
     expect(find.text('German'), findsNWidgets(cards.evaluate().length));
     await tester.drag(find.byType(ListView), const Offset(0, -500));
     await tester.pumpAndSettle();

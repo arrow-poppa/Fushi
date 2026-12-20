@@ -89,6 +89,18 @@ Enable the native library in the target build and pass `--dart-define=FUSHI_TWIT
 | VOD or clip | Open a valid Twitch HTTPS link externally on request. M2 has no embedded playback or replay chat for these entries. |
 | Controlled fixtures | Test-only inputs. The production player rejects non-custom sources. |
 
+#### Validating a real live stream on Android
+
+1. Install the arm64-v8a APK built with the Android artifact workflow's `twitch=true` input. It packages `libfushi_twitch.so` and enables the Dart gate. The build provides neither a stream service nor access credentials.
+2. In **Settings → Services → Twitch**, enable the provider and enter your Twitch application's public Client ID if the build has no default. Use device-code sign-in for the catalog. To test playback while signed out, enter the login of a currently live channel manually (1–25 ASCII letters, digits or underscores, without a URL).
+3. Add and enable an HTTPS resolver profile you are authorized to use for that channel. A bare base URL without query or fragment expands to `{base}/live/{channel}?allow_source=true&allow_audio_only=true&fast_bread=true`. For a custom path or query, put `{channelName}` or `$channelName` in the template. Apply any pending restart. Login alone does not resolve a stream.
+4. The endpoint must return a UTF-8 HLS playlist beginning with `#EXTM3U`, or JSON pointing to an HTTPS playlist through one of `url`, `playlist`, `source`, `hls`, `m3u8`, `stream` or `uri`. The device must be able to fetch the playlist, variants, segments and any keys. Only `User-Agent`, `Referer`, `Origin` and `Accept-Language` are accepted as profile headers. Never paste OAuth tokens or cookies into the profile or diagnostic reports.
+5. Tap the thumbnail to play or tap the channel details to open the profile. Check moving video and audio on the device. A successful health check only tests reachability. If playback fails, check channel availability, resolver permissions, URL expiry and device connectivity to the media hosts.
+
+The Twitch CI comparison renders the approved M2 card and the current list with the same offline fixtures at 360 × 800 logical pixels in both themes. It requires no Twitch account and exercises no live playback.
+
+#### Feed and learning
+
 The feed alone uses Twitch-style live cards. An empty language selection allows all streams. Top and category queries pass the selected codes to Helix. Following applies the same selection locally and retains pagination even when a page has no matches. The selection affects neither the UI locale nor learning and dictionary preferences.
 
 A tap runs the shared `subtitleTranscriptLookupSpan` and `latin_word_lookup.dart` on the original text. Latin, Cyrillic and Greek taps rewind to the word start. Probes for connected words and preceding phrase components must cover the tap. They use the installed dictionaries and the existing Yomitan transformations. Automatic phrase probes are limited to 64 graphemes and three preceding spaces. Hold and drag within a message to bound a longer expression manually. Japanese keeps the tapped grapheme as its starting point. The query and full mining sentence remain separate, including UTF-8, UTF-16 and grapheme offsets. No parsing runs on message receipt. Subtitle and ASR acquisition are outside this milestone.

@@ -9,6 +9,7 @@ on:
       - 'packages/fushi_twitch/**'
       - 'fushi/lib/src/media/video/twitch/**'
       - 'fushi/test/media/video/twitch/**'
+      - 'fushi/test/design_preview/twitch_feed_preview.dart'
       - 'fushi/lib/src/lookup/latin_word_lookup.dart'
       - 'fushi/lib/src/media/video/*live_chat*.dart'
       - 'fushi/lib/src/pages/implementations/video_fushi/live_chat.part.dart'
@@ -261,7 +262,7 @@ jobs:
           lib/src/pages/implementations/media_library_shell.dart lib/src/pages/implementations/browse_online_sources_view.dart
           lib/src/pages/implementations/game_shared.dart lib/src/pages/implementations/library_layout/apple/apple_library_layout.dart
           lib/src/pages/implementations/music/music_library_page.dart lib/src/media/video/video_library_section.dart
-          lib/src/settings/settings_schema_services.dart lib/main.dart test/media/video/twitch
+          lib/src/settings/settings_schema_services.dart lib/main.dart test/media/video/twitch test/design_preview/twitch_feed_preview.dart
       - name: Test multilingual lookup, moderation, replay and shell
         working-directory: fushi
         run: >
@@ -278,6 +279,32 @@ jobs:
         run: >
           flutter test --no-pub --reporter expanded
           test/build/{ios_store_compliance,design_widgets_import,fushi_icons,list_card_m3e,m3e_raw_component_ratchet,segmented_button_m3e,motion_type_token,ffi_typed_list_view,import_cycle}_guard_test.dart
+      - name: Read the approved M2 card for visual comparison
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 735103c2cb13ef859135898885923901c5355481
+          path: .m2-baseline
+          sparse-checkout: fushi/lib/src/media/video/twitch/twitch_stream_card.dart
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Render the live feed in light and dark themes
+        working-directory: fushi
+        run: |
+          cp ../.m2-baseline/fushi/lib/src/media/video/twitch/twitch_stream_card.dart test/design_preview/m2_card.dart
+          cat > test/design_preview/feed_comparison_test.dart <<'DART'
+          import 'm2_card.dart' as old;
+          import 'twitch_feed_preview.dart';
+          void main() => registerTwitchFeedPreview((stream) => old.TwitchStreamCard(
+            stream: stream, onPlay: () {}, onProfile: () {},
+          ));
+          DART
+          flutter test --no-pub --reporter expanded --dart-define=FUSHI_TWITCH=true test/design_preview/feed_comparison_test.dart
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: twitch-feed-comparison-${{ github.sha }}
+          path: fushi/build/twitch-feed/*.png
+          if-no-files-found: error
+          retention-days: 7
   dictionary:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

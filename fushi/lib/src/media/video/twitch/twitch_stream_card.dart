@@ -1,5 +1,7 @@
 import 'package:fushi/src/utils/components/fushi_hover_lift.dart';
-import 'package:fushi/src/utils/components/fushi_material_components.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
+import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
+import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:fushi/src/utils/components/fushi_press_scale.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_chips.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
@@ -54,7 +56,8 @@ String _elapsed(DateTime? start) {
 }
 
 class TwitchThumbnail extends StatelessWidget {
-  const TwitchThumbnail({super.key, required this.source});
+  const TwitchThumbnail({super.key, required this.source, this.placeholder});
+  final Widget? placeholder;
   final String Function(int width, int height) source;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -64,9 +67,11 @@ class TwitchThumbnail extends StatelessWidget {
       final int height = (bounds.maxHeight * dpr).ceil().clamp(1, 720);
       final String url = source(width, height);
       final Uri? uri = Uri.tryParse(url);
-      final Widget fallback = ColoredBox(
-        color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      );
+      final Widget fallback =
+          placeholder ??
+          ColoredBox(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          );
       if (uri == null ||
           uri.scheme != 'https' ||
           uri.host.isEmpty ||
@@ -79,6 +84,9 @@ class TwitchThumbnail extends StatelessWidget {
         cacheHeight: height,
         fit: BoxFit.cover,
         excludeFromSemantics: true,
+        frameBuilder: placeholder == null
+            ? null
+            : (_, child, frame, _) => frame == null ? fallback : child,
         errorBuilder: (_, _, _) => fallback,
       );
     },
@@ -91,91 +99,219 @@ class TwitchStreamCard extends StatelessWidget {
     required this.stream,
     required this.onPlay,
     required this.onProfile,
+    this.profile,
   });
   final TwitchStream stream;
+  final TwitchUser? profile;
   final VoidCallback onPlay, onProfile;
-  static const Color liveRed = Color(0xffd50922);
+  static const Color liveRed = Color(0xffed101a);
 
-  Widget _caption(String label, {Color color = const Color(0xc0000000)}) =>
-      DecoratedBox(
-        decoration: BoxDecoration(
-          color: color,
-          borderRadius: BorderRadius.circular(5),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.w700,
+  Widget _preview(BuildContext context) {
+    final viewers = NumberFormat.compact(
+      locale: Localizations.localeOf(context).languageCode,
+    ).format(stream.viewerCount);
+    final duration = _elapsed(stream.startedAt);
+    return FushiPressScale(
+      child: FushiHoverLift(
+        builder: (context, hovering) => FushiPlainButton(
+          onPressed: onPlay,
+          borderRadius: BorderRadius.zero,
+          semanticLabel:
+              'Play ${stream.userName}, LIVE, ${stream.viewerCount} viewers${duration.isEmpty ? '' : ', $duration'}',
+          child: ExcludeSemantics(
+            child: AspectRatio(
+              aspectRatio: 16 / 9,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  TwitchThumbnail(source: stream.thumbnail),
+                  const DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Colors.transparent, Color(0xb3000000)],
+                        stops: [0.45, 1],
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.bottomLeft,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const SizedBox.square(
+                            dimension: 9,
+                            child: DecoratedBox(
+                              key: ValueKey('twitch-live-dot'),
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: liveRed,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            viewers,
+                            style: Theme.of(context).textTheme.labelMedium
+                                ?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
+                                  height: 1.1,
+                                ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
-      );
+      ),
+    );
+  }
 
-  @override
-  Widget build(BuildContext context) {
-    final String viewers = NumberFormat.compact(
-      locale: Localizations.localeOf(context).languageCode,
-    ).format(stream.viewerCount);
-    final String duration = _elapsed(stream.startedAt);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        RepaintBoundary(
-          child: AspectRatio(
-            aspectRatio: 16 / 9,
-            child: FushiPressScale(
-              child: FushiHoverLift(
-                builder: (context, hovering) => FushiCard(
-                  padding: EdgeInsets.zero,
-                  pressScale: false,
-                  onTap: onPlay,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      TwitchThumbnail(source: stream.thumbnail),
-                      Positioned(
-                        top: 8,
-                        left: 8,
-                        child: _caption('LIVE', color: liveRed),
-                      ),
-                      if (duration.isNotEmpty)
-                        Positioned(top: 8, right: 8, child: _caption(duration)),
-                      Positioned(
-                        bottom: 8,
-                        left: 8,
-                        child: Semantics(
-                          label: '${stream.viewerCount} viewers',
-                          child: _caption('$viewers viewers'),
-                        ),
-                      ),
-                    ],
+  Widget _avatar(BuildContext context) {
+    final theme = Theme.of(context);
+    return ExcludeSemantics(
+      child: ClipOval(
+        child: SizedBox.square(
+          dimension: 17,
+          child: TwitchThumbnail(
+            source: (_, _) => profile?.profileImageUrl ?? '',
+            placeholder: ColoredBox(
+              color: theme.colorScheme.secondaryContainer,
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    stream.userName.isEmpty
+                        ? '?'
+                        : stream.userName.characters.first.toUpperCase(),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSecondaryContainer,
+                    ),
                   ),
                 ),
               ),
             ),
           ),
         ),
-        FushiListItem(
-          title: Text(stream.userName),
-          onTap: onProfile,
-          subtitle: Text(stream.title),
-          titleMaxLines: 1,
-          subtitleMaxLines: 2,
-          trailing: Text(stream.language.toUpperCase()),
-        ),
-        Text(
-          [
-            if (stream.gameName.isNotEmpty) stream.gameName,
-            ...stream.tags.take(3),
-          ].join(' · '),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodySmall,
+      ),
+    );
+  }
+
+  Widget _pill(ThemeData theme, String tag) => DecoratedBox(
+    decoration: BoxDecoration(
+      color: theme.colorScheme.onSurface.withValues(alpha: 0.1),
+      borderRadius: BorderRadius.circular(20),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      child: Text(
+        tag,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.labelSmall?.copyWith(height: 1.2),
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final language = stream.language.isEmpty
+        ? ''
+        : twitchLanguageName(stream.language);
+    final topics = stream.tags
+        .where((t) => t.isNotEmpty && t.toLowerCase() != language.toLowerCase())
+        .toSet()
+        .take(3);
+    final tags = [
+      ...topics.take(1),
+      if (language.isNotEmpty) language,
+      ...topics.skip(1),
+    ];
+    final line = theme.textTheme.bodyMedium?.copyWith(height: 1.3);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(flex: 34, child: _preview(context)),
+        const SizedBox(width: 14),
+        Expanded(
+          flex: 66,
+          child: FushiPlainButton(
+            borderRadius: BorderRadius.circular(4),
+            onPressed: onProfile,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    _avatar(context),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        stream.userName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          height: 1.25,
+                        ),
+                      ),
+                    ),
+                    if (profile?.broadcasterType == 'partner') ...[
+                      const SizedBox(width: 4),
+                      const FushiIcon(
+                        FushiIcons.verified,
+                        size: 14,
+                        fill: 1,
+                        color: Color(0xffa970ff),
+                        semanticLabel: 'Partner',
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  stream.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: line,
+                ),
+                if (stream.gameName.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    stream.gameName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: line,
+                  ),
+                ],
+                if (tags.isNotEmpty) ...[
+                  const SizedBox(height: 7),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final tag in tags)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: _pill(theme, tag),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       ],
     );

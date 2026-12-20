@@ -47,18 +47,24 @@ void main() {
         ),
       ),
     );
-    final live = find.text('LIVE');
-    expect(live, findsOneWidget);
-    final badge = find
-        .ancestor(of: live, matching: find.byType(DecoratedBox))
-        .first;
+    final live = find.byKey(const ValueKey('twitch-live-dot'));
+    final badge = tester.widget<DecoratedBox>(live).decoration as BoxDecoration;
+    expect(badge.shape, BoxShape.circle);
+    expect(badge.color, const Color(0xffed101a));
+    final preview = tester.getRect(find.byType(AspectRatio).first);
+    expect(preview.width / preview.height, closeTo(16 / 9, 0.001));
+    expect(preview.width / 340, closeTo(0.32, 0.015));
+    final dot = tester.getCenter(live);
+    expect(dot.dx - preview.left, inInclusiveRange(0, 12));
+    expect(preview.bottom - dot.dy, inInclusiveRange(0, 12));
+    expect(find.text('12.5K'), findsOneWidget);
+    expect(find.text('French'), findsOneWidget);
+    expect(find.text('Travel'), findsOneWidget);
+    expect(find.text('Paris'), findsOneWidget);
     expect(
-      (tester.widget<DecoratedBox>(badge).decoration as BoxDecoration).color,
-      const Color(0xffd50922),
+      tester.getTopLeft(find.text('Learner')).dx,
+      greaterThan(preview.right),
     );
-    expect(find.text('12.5K viewers'), findsOneWidget);
-    expect(find.text('FR'), findsOneWidget);
-    expect(find.text('Travel · Paris'), findsOneWidget);
     await tester.tap(live);
     await tester.pumpAndSettle();
     expect(played, 1);
@@ -66,6 +72,55 @@ void main() {
     await tester.tap(find.text('Learner'));
     await tester.pumpAndSettle();
     expect(profile, 1);
+  });
+
+  testWidgets('wide feed stays vertical and loads avatars once per page', (
+    tester,
+  ) async {
+    final requests = <List<String>>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TwitchLiveList(
+            fetch: (_) async => TwitchPage(
+              List.generate(
+                100,
+                (i) => TwitchStream.fromJson({
+                  'userId': '${i % 20}',
+                  'userName': 'Channel $i',
+                  'title': 'Today',
+                  'language': 'de',
+                  'tags': ['German', 'Learning'],
+                }),
+              ),
+              null,
+            ),
+            fetchUsers: (ids) async {
+              requests.add(ids);
+              return [
+                TwitchUser.fromJson({'id': '0', 'broadcasterType': 'partner'}),
+              ];
+            },
+            onPlay: (_) {},
+            onProfile: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(requests.single, List.generate(20, (i) => '$i'));
+    expect(find.text('Live Now'), findsOneWidget);
+    expect(find.text('Channel 99'), findsNothing);
+    final cards = find.byType(TwitchStreamCard);
+    expect(tester.widget<TwitchStreamCard>(cards.first).profile?.id, '0');
+    expect(
+      tester.getTopLeft(cards.at(1)).dy,
+      greaterThan(tester.getBottomLeft(cards.first).dy),
+    );
+    expect(find.text('German'), findsNWidgets(cards.evaluate().length));
+    await tester.drag(find.byType(ListView), const Offset(0, -500));
+    await tester.pumpAndSettle();
+    expect(requests, hasLength(1));
   });
 
   testWidgets('quick language toggles preserve the other selections', (

@@ -321,15 +321,83 @@ class _QueryFieldState extends State<_QueryField> {
   );
 }
 
-enum _Tab {
+enum TwitchFeedTab {
   streams('Top streams'),
   following('Following'),
   games('Categories'),
   channels('Find channels'),
   findGames('Find categories');
 
-  const _Tab(this.title);
+  const TwitchFeedTab(this.title);
   final String title;
+}
+
+class TwitchFeedTabs extends StatelessWidget {
+  const TwitchFeedTabs({
+    super.key,
+    required this.tab,
+    required this.onSelected,
+    required this.onRefresh,
+    required this.onSettings,
+  });
+  final TwitchFeedTab tab;
+  final ValueChanged<TwitchFeedTab> onSelected;
+  final VoidCallback onRefresh, onSettings;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    children: [
+      Expanded(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (final t in TwitchFeedTab.values)
+                Padding(
+                  padding: const EdgeInsets.only(right: 24),
+                  child: Semantics(
+                    selected: t == tab,
+                    child: FushiPlainButton(
+                      onPressed: () => onSelected(t),
+                      borderRadius: BorderRadius.zero,
+                      child: Container(
+                        alignment: Alignment.center,
+                        constraints: const BoxConstraints(minHeight: 46),
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              width: 2,
+                              color: t == tab
+                                  ? Theme.of(context).colorScheme.onSurface
+                                  : Colors.transparent,
+                            ),
+                          ),
+                        ),
+                        child: Text(
+                          t.title,
+                          style: Theme.of(context).textTheme.titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+      FushiIconButtonControl(
+        tooltip: 'Refresh',
+        onPressed: onRefresh,
+        icon: const FushiIcon(FushiIcons.refresh),
+      ),
+      FushiIconButtonControl(
+        tooltip: 'Twitch settings',
+        onPressed: onSettings,
+        icon: const FushiIcon(FushiIcons.settings),
+      ),
+    ],
+  );
 }
 
 typedef _Play = Future<void> Function(BuildContext, String, [TwitchStream?]);
@@ -355,7 +423,7 @@ class _Catalog extends StatefulWidget {
 }
 
 class _CatalogState extends State<_Catalog> {
-  _Tab tab = _Tab.streams;
+  TwitchFeedTab tab = TwitchFeedTab.streams;
   String query = '';
   TwitchCategory? category;
   int revision = 0;
@@ -375,8 +443,10 @@ class _CatalogState extends State<_Catalog> {
 
   @override
   Widget build(BuildContext context) {
-    final bool search = tab == _Tab.channels || tab == _Tab.findGames;
-    final bool live = tab == _Tab.streams || tab == _Tab.following;
+    final bool search =
+        tab == TwitchFeedTab.channels || tab == TwitchFeedTab.findGames;
+    final bool live =
+        tab == TwitchFeedTab.streams || tab == TwitchFeedTab.following;
     final client = widget.client;
     final langs = widget.languages;
     final game = category;
@@ -389,41 +459,15 @@ class _CatalogState extends State<_Catalog> {
     ));
     return Column(
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (final t in _Tab.values)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: FushiFilterChip(
-                          label: Text(t.title),
-                          selected: t == tab,
-                          onSelected: (_) => setState(() {
-                            tab = t;
-                            category = null;
-                            query = '';
-                          }),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-            FushiIconButtonControl(
-              tooltip: 'Refresh',
-              onPressed: () => setState(() => revision++),
-              icon: const FushiIcon(FushiIcons.refresh),
-            ),
-            FushiIconButtonControl(
-              tooltip: 'Twitch settings',
-              onPressed: widget.settings,
-              icon: const FushiIcon(FushiIcons.settings),
-            ),
-          ],
+        TwitchFeedTabs(
+          tab: tab,
+          onSelected: (t) => setState(() {
+            tab = t;
+            category = null;
+            query = '';
+          }),
+          onRefresh: () => setState(() => revision++),
+          onSettings: widget.settings,
         ),
         if (game != null)
           Align(
@@ -451,11 +495,12 @@ class _CatalogState extends State<_Catalog> {
           child: search && query.isEmpty
               ? const SizedBox.shrink()
               : switch (tab) {
-                  _Tab.streams || _Tab.following => _Paged<TwitchStream>(
+                  TwitchFeedTab.streams ||
+                  TwitchFeedTab.following => TwitchLiveList(
                     key: key,
-                    grid: true,
+                    fetchUsers: (ids) => client.users(ids: ids),
                     fetch: (cursor) async {
-                      final page = tab == _Tab.following
+                      final page = tab == TwitchFeedTab.following
                           ? await client.followedStreams(cursor: cursor)
                           : await client.streams(
                               cursor: cursor,
@@ -471,13 +516,11 @@ class _CatalogState extends State<_Catalog> {
                         page.cursor,
                       );
                     },
-                    item: (s) => TwitchStreamCard(
-                      stream: s,
-                      onPlay: () => widget.onPlay(context, s.userLogin, s),
-                      onProfile: () => _profile(s.userLogin),
-                    ),
+                    onPlay: (s) => widget.onPlay(context, s.userLogin, s),
+                    onProfile: (s) => _profile(s.userLogin),
                   ),
-                  _Tab.games || _Tab.findGames => _Paged<TwitchCategory>(
+                  TwitchFeedTab.games ||
+                  TwitchFeedTab.findGames => _Paged<TwitchCategory>(
                     key: key,
                     fetch: (cursor) => search
                         ? client.searchCategories(query, cursor: cursor)
@@ -491,12 +534,12 @@ class _CatalogState extends State<_Catalog> {
                       ),
                       onTap: () => setState(() {
                         category = g;
-                        tab = _Tab.streams;
+                        tab = TwitchFeedTab.streams;
                         query = '';
                       }),
                     ),
                   ),
-                  _Tab.channels => _Paged<TwitchSearchChannel>(
+                  TwitchFeedTab.channels => _Paged<TwitchSearchChannel>(
                     key: key,
                     fetch: (cursor) =>
                         client.searchChannels(query, cursor: cursor),
@@ -514,18 +557,78 @@ class _CatalogState extends State<_Catalog> {
   }
 }
 
+/// The stream listing carries channel IDs but no avatars. Load profiles in
+/// one batch per page without delaying the rows or changing their geometry.
+class TwitchLiveList extends StatefulWidget {
+  const TwitchLiveList({
+    super.key,
+    required this.fetch,
+    required this.fetchUsers,
+    required this.onPlay,
+    required this.onProfile,
+  });
+  final Future<TwitchPage<TwitchStream>> Function(String? cursor) fetch;
+  final Future<List<TwitchUser>> Function(List<String> ids) fetchUsers;
+  final ValueChanged<TwitchStream> onPlay, onProfile;
+
+  @override
+  State<TwitchLiveList> createState() => _TwitchLiveListState();
+}
+
+class _TwitchLiveListState extends State<TwitchLiveList> {
+  final Map<String, TwitchUser> _profiles = {};
+
+  Future<TwitchPage<TwitchStream>> _fetch(String? cursor) async {
+    final page = await widget.fetch(cursor);
+    if (mounted) {
+      final ids = page.items
+          .map((s) => s.userId)
+          .where((id) => id.isNotEmpty && !_profiles.containsKey(id))
+          .toSet();
+      if (ids.isNotEmpty) unawaited(_loadProfiles(ids.toList()));
+    }
+    return page;
+  }
+
+  Future<void> _loadProfiles(List<String> ids) async {
+    try {
+      final users = await widget.fetchUsers(ids);
+      if (!mounted || users.isEmpty) return;
+      setState(() {
+        for (final user in users) {
+          _profiles[user.id] = user;
+        }
+      });
+    } on TwitchException {
+      // Keep initials when the optional profile request fails.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => _Paged<TwitchStream>(
+    live: true,
+    fetch: _fetch,
+    item: (s) => TwitchStreamCard(
+      stream: s,
+      profile: _profiles[s.userId],
+      onPlay: () => widget.onPlay(s),
+      onProfile: () => widget.onProfile(s),
+    ),
+  );
+}
+
 /// A query change replaces this state. Late responses cannot populate another
 /// language, category, account or search. Paging only follows a user request.
 class _Paged<T> extends StatefulWidget {
   const _Paged({
-    required super.key,
+    super.key,
     required this.fetch,
     required this.item,
-    this.grid = false,
+    this.live = false,
   });
   final Future<TwitchPage<T>> Function(String? cursor) fetch;
   final Widget Function(T item) item;
-  final bool grid;
+  final bool live;
   @override
   State<_Paged<T>> createState() => _PagedState<T>();
 }
@@ -561,59 +664,57 @@ class _PagedState<T> extends State<_Paged<T>> {
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, size) {
-      final int columns = widget.grid ? (size.maxWidth ~/ 320).clamp(1, 4) : 1;
-      final int rows = (_items.length + columns - 1) ~/ columns;
-      return FushiEntranceScope(
-        child: ListView.builder(
-          padding: const EdgeInsets.only(top: 8, bottom: 100),
-          itemCount: rows + 1,
-          itemBuilder: (context, index) {
-            if (index == rows) {
-              return Center(
-                child: Column(
-                  children: [
-                    if (_loading)
-                      adaptiveIndicator(context: context)
-                    else ...[
-                      if (_error != null)
-                        Text(_error!)
-                      else if (_items.isEmpty)
-                        const Text('No matches on this page.'),
-                      if (_cursor != null || _error != null)
-                        FushiTextButton(
-                          onPressed: _load,
-                          child: Text(_error != null ? 'Retry' : 'More'),
-                        ),
-                    ],
-                  ],
-                ),
-              );
-            }
-            final offset = index * columns;
-            return FushiStaggeredEntrance(
-              index: index,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
+  Widget build(BuildContext context) {
+    final header = widget.live && _items.isNotEmpty ? 1 : 0;
+    return FushiEntranceScope(
+      child: ListView.builder(
+        padding: const EdgeInsets.only(top: 8, bottom: 100),
+        itemCount: _items.length + header + 1,
+        itemBuilder: (context, index) {
+          if (index < header) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(4, 4, 4, 20),
+              child: Text(
+                'Live Now',
+                style: Theme.of(
+                  context,
+                ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+              ),
+            );
+          }
+          final offset = index - header;
+          if (offset == _items.length) {
+            return Center(
+              child: Column(
                 children: [
-                  for (int col = 0; col < columns; col++)
-                    Expanded(
-                      child: offset + col >= _items.length
-                          ? const SizedBox.shrink()
-                          : Padding(
-                              padding: const EdgeInsets.fromLTRB(4, 0, 4, 14),
-                              child: widget.item(_items[offset + col]),
-                            ),
-                    ),
+                  if (_loading)
+                    adaptiveIndicator(context: context)
+                  else ...[
+                    if (_error != null)
+                      Text(_error!)
+                    else if (_items.isEmpty)
+                      const Text('No matches on this page.'),
+                    if (_cursor != null || _error != null)
+                      FushiTextButton(
+                        onPressed: _load,
+                        child: Text(_error != null ? 'Retry' : 'More'),
+                      ),
+                  ],
                 ],
               ),
             );
-          },
-        ),
-      );
-    },
-  );
+          }
+          return FushiStaggeredEntrance(
+            index: offset,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(4, 0, 4, widget.live ? 24 : 14),
+              child: widget.item(_items[offset]),
+            ),
+          );
+        },
+      ),
+    );
+  }
 }
 
 class _Profile extends StatefulWidget {

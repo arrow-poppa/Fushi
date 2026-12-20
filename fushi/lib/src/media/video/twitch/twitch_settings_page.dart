@@ -382,6 +382,24 @@ class TwitchFeedSettingsSection extends StatelessWidget {
       children: <Widget>[
         const FushiSectionTitle(TwitchText.feedSection),
         TwitchGroup(
+          padded: false,
+          children: [
+            AdaptiveSettingsSegmentedRow<TwitchFeedTab>(
+              title: TwitchText.startTabTitle,
+              subtitle: TwitchText.startTabHint,
+              segments: [
+                for (final tab in TwitchFeedTab.values)
+                  ButtonSegment<TwitchFeedTab>(
+                    value: tab,
+                    label: Text(tab.title),
+                  ),
+              ],
+              selected: prefs.startTab,
+              onChanged: (tab) => unawaited(prefs.setStartTab(tab)),
+            ),
+          ],
+        ),
+        TwitchGroup(
           children: <Widget>[
             Text(
               TwitchText.feedLanguagesTitle,

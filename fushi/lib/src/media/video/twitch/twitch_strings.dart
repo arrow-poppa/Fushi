@@ -127,6 +127,8 @@ abstract final class TwitchText {
   // ── feed ─────────────────────────────────────────────────────────────────
 
   static const String feedSection = 'Feed';
+  static const String startTabTitle = 'Opening tab';
+  static const String startTabHint = 'Choose the first tab when Twitch starts.';
   static const String feedLanguagesTitle = 'Feed languages';
   static const String feedLanguagesHint =
       'Only streams in these languages are listed. None selected shows every '

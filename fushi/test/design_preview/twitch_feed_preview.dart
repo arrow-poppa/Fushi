@@ -10,6 +10,7 @@ import 'package:flutter/services.dart' show FontLoader;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/focus/fushi_focus_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
 import 'package:fushi/src/models/theme_notifier.dart';
 import 'package:fushi/src/utils/components/fushi_design_tokens.dart';
@@ -52,7 +53,7 @@ const _data = [
 ];
 
 String _url(int index, bool avatar) =>
-    'https://preview.invalid/$index/${avatar ? "avatar" : "live"}';
+    'https://preview.invalid/$index/${avatar ? 'avatar' : 'live'}';
 
 // Prime only the fixture URLs, using the actual Image.network resize keys.
 // A missing key fails the preview instead of silently capturing a placeholder.
@@ -158,7 +159,7 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
         });
         await tester.runAsync(() async {
           for (int i = 0; i < streams.length; i++) {
-            await _seedImage(i, before ? 328.0 : (328 - 14) * 0.34);
+            await _seedImage(i, before ? 328.0 : (360 - 30 - 4) * 0.33);
             if (!before) await _seedImage(i, 17, avatar: true);
           }
         });
@@ -180,7 +181,7 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
               child: FushiFocusRoot(
                 child: Scaffold(
                   body: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    padding: EdgeInsets.symmetric(horizontal: before ? 12 : 0),
                     child: Column(
                       children: [
                         if (before)
@@ -191,15 +192,20 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
                                   scrollDirection: Axis.horizontal,
                                   child: Row(
                                     children: [
-                                      for (final tab in TwitchFeedTab.values)
+                                      for (final title in [
+                                        'Top streams',
+                                        'Following',
+                                        'Categories',
+                                        'Find channels',
+                                        'Find categories',
+                                      ])
                                         Padding(
                                           padding: const EdgeInsets.only(
                                             right: 6,
                                           ),
                                           child: FushiFilterChip(
-                                            label: Text(tab.title),
-                                            selected:
-                                                tab == TwitchFeedTab.following,
+                                            label: Text(title),
+                                            selected: title == 'Following',
                                             onSelected: (_) {},
                                           ),
                                         ),
@@ -223,13 +229,13 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
                           TwitchFeedTabs(
                             tab: TwitchFeedTab.following,
                             onSelected: (_) {},
-                            onRefresh: () {},
-                            onSettings: () {},
+                            onTools: () {},
                           ),
-                        TwitchLanguageFilters(
-                          selected: const {},
-                          onChanged: (_) {},
-                        ),
+                        if (before)
+                          TwitchLanguageFilters(
+                            selected: const {},
+                            onChanged: (_) {},
+                          ),
                         Expanded(
                           child: before
                               ? ListView.builder(
@@ -276,6 +282,16 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
           ),
         );
         await tester.pumpAndSettle();
+        if (!before) {
+          final mouse = await tester.createGesture(
+            kind: ui.PointerDeviceKind.mouse,
+          );
+          await mouse.addPointer(
+            location: tester.getCenter(find.byType(TwitchStreamCard).at(1)),
+          );
+          addTearDown(mouse.removePointer);
+          await tester.pumpAndSettle();
+        }
         expect(find.byType(RawImage), findsWidgets);
         for (final raw in tester.widgetList<RawImage>(find.byType(RawImage))) {
           expect(raw.image, isNotNull);

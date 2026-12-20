@@ -115,59 +115,62 @@ class TwitchStreamCard extends StatelessWidget {
       child: FushiHoverLift(
         builder: (context, hovering) => FushiPlainButton(
           onPressed: onPlay,
-          borderRadius: BorderRadius.zero,
+          borderRadius: BorderRadius.circular(4),
           semanticLabel:
               'Play ${stream.userName}, LIVE, ${stream.viewerCount} viewers${duration.isEmpty ? '' : ', $duration'}',
           child: ExcludeSemantics(
-            child: AspectRatio(
-              aspectRatio: 16 / 9,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  TwitchThumbnail(source: stream.thumbnail),
-                  const DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [Colors.transparent, Color(0xb3000000)],
-                        stops: [0.45, 1],
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: AspectRatio(
+                aspectRatio: 16 / 9,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    TwitchThumbnail(source: stream.thumbnail),
+                    const DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Colors.transparent, Color(0xb3000000)],
+                          stops: [0.45, 1],
+                        ),
                       ),
                     ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(4),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.bottomLeft,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const SizedBox.square(
-                            dimension: 9,
-                            child: DecoratedBox(
-                              key: ValueKey('twitch-live-dot'),
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: liveRed,
+                    Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.bottomLeft,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const SizedBox.square(
+                              dimension: 8,
+                              child: DecoratedBox(
+                                key: ValueKey('twitch-live-dot'),
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: liveRed,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            viewers,
-                            style: Theme.of(context).textTheme.labelMedium
-                                ?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.white,
-                                  height: 1.1,
-                                ),
-                          ),
-                        ],
+                            const SizedBox(width: 4),
+                            Text(
+                              viewers,
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                    height: 1.1,
+                                  ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -208,7 +211,7 @@ class TwitchStreamCard extends StatelessWidget {
 
   Widget _pill(ThemeData theme, String tag) => DecoratedBox(
     decoration: BoxDecoration(
-      color: theme.colorScheme.onSurface.withValues(alpha: 0.1),
+      color: theme.colorScheme.onSurface.withValues(alpha: 0.12),
       borderRadius: BorderRadius.circular(20),
     ),
     child: Padding(
@@ -217,7 +220,11 @@ class TwitchStreamCard extends StatelessWidget {
         tag,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.labelSmall?.copyWith(height: 1.2),
+        style: theme.textTheme.labelSmall?.copyWith(
+          height: 1.12,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0,
+        ),
       ),
     ),
   );
@@ -232,88 +239,152 @@ class TwitchStreamCard extends StatelessWidget {
         .where((t) => t.isNotEmpty && t.toLowerCase() != language.toLowerCase())
         .toSet()
         .take(3);
-    final tags = [
-      ...topics.take(1),
-      if (language.isNotEmpty) language,
-      ...topics.skip(1),
-    ];
-    final line = theme.textTheme.bodyMedium?.copyWith(height: 1.3);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(flex: 34, child: _preview(context)),
-        const SizedBox(width: 14),
-        Expanded(
-          flex: 66,
-          child: FushiPlainButton(
-            borderRadius: BorderRadius.circular(4),
-            onPressed: onProfile,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    _avatar(context),
-                    const SizedBox(width: 5),
-                    Flexible(
-                      child: Text(
-                        stream.userName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          height: 1.25,
+    final tags = [if (language.isNotEmpty) language, ...topics];
+    final line = theme.textTheme.bodyMedium?.copyWith(
+      height: 1.25,
+      letterSpacing: 0,
+    );
+    return _StreamHighlight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(flex: 33, child: _preview(context)),
+          const SizedBox(width: 4),
+          Expanded(
+            flex: 67,
+            child: FushiPlainButton(
+              borderRadius: BorderRadius.circular(4),
+              onPressed: onProfile,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      _avatar(context),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          stream.userName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            height: 1.25,
+                          ),
                         ),
                       ),
-                    ),
-                    if (profile?.broadcasterType == 'partner') ...[
-                      const SizedBox(width: 4),
-                      const FushiIcon(
-                        FushiIcons.verified,
-                        size: 14,
-                        fill: 1,
-                        color: Color(0xffa970ff),
-                        semanticLabel: 'Partner',
-                      ),
+                      if (profile?.broadcasterType == 'partner') ...[
+                        const SizedBox(width: 4),
+                        const FushiIcon(
+                          FushiIcons.verified,
+                          size: 14,
+                          fill: 1,
+                          color: Color(0xffa970ff),
+                          semanticLabel: 'Partner',
+                        ),
+                      ],
                     ],
-                  ],
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  stream.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: line,
-                ),
-                if (stream.gameName.isNotEmpty) ...[
-                  const SizedBox(height: 3),
+                  ),
+                  const SizedBox(height: 2),
                   Text(
-                    stream.gameName,
+                    stream.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: line,
                   ),
-                ],
-                if (tags.isNotEmpty) ...[
-                  const SizedBox(height: 7),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (final tag in tags)
-                          Padding(
-                            padding: const EdgeInsets.only(right: 4),
-                            child: _pill(theme, tag),
-                          ),
-                      ],
+                  if (stream.gameName.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      stream.gameName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: line,
                     ),
-                  ),
+                  ],
+                  if (tags.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final tag in tags)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 4),
+                              child: _pill(theme, tag),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Highlight the actual focus or hover target. Shared-stream participants
+/// are not present in the Helix stream listing.
+class _StreamHighlight extends StatefulWidget {
+  const _StreamHighlight({required this.child});
+  final Widget child;
+  @override
+  State<_StreamHighlight> createState() => _StreamHighlightState();
+}
+
+class _StreamHighlightState extends State<_StreamHighlight> {
+  bool _focused = false;
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = _focused || _hovered;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Focus(
+        canRequestFocus: false,
+        onFocusChange: (value) => setState(() => _focused = value),
+        child: ColoredBox(
+          color: active
+              ? Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.10)
+              : Colors.transparent,
+          child: Stack(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 15,
+                  vertical: 8,
+                ),
+                child: widget.child,
+              ),
+              if (active)
+                const Positioned(
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  width: 4,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Color(0xff772ce8),
+                          Color(0xff00b394),
+                          Color(0xff2376ff),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
-      ],
+      ),
     );
   }
 }

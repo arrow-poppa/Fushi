@@ -101,7 +101,9 @@ The Twitch CI comparison renders the approved M2 card and the current list with 
 
 #### Feed and learning
 
-The feed alone uses Twitch-style live cards. An empty language selection allows all streams. Top and category queries pass the selected codes to Helix. Following applies the same selection locally and retains pagination even when a page has no matches. The selection affects neither the UI locale nor learning and dictionary preferences.
+Choose **Settings → Services → Twitch → Feed → Opening tab** to start on Following, Live (default) or Clips. A warm catalog keeps its current selection. The preference applies on the next fresh Twitch session and does not change Fushi's startup module. Clips start with the first top category. Select another category to change the listing. Clips open externally.
+
+The feed alone uses Twitch-style live cards. Tap the sliders next to **Live Now** for language filters, search, categories, refresh and settings. The accent stripe indicates hover or keyboard focus. The current stream response provides no list of co-streamers. An empty language selection allows all streams. Top and category queries pass the selected codes to Helix. Following applies the same selection locally and retains pagination even when a page has no matches. The selection affects neither the UI locale nor learning and dictionary preferences.
 
 A tap runs the shared `subtitleTranscriptLookupSpan` and `latin_word_lookup.dart` on the original text. Latin, Cyrillic and Greek taps rewind to the word start. Probes for connected words and preceding phrase components must cover the tap. They use the installed dictionaries and the existing Yomitan transformations. Automatic phrase probes are limited to 64 graphemes and three preceding spaces. Hold and drag within a message to bound a longer expression manually. Japanese keeps the tapped grapheme as its starting point. The query and full mining sentence remain separate, including UTF-8, UTF-16 and grapheme offsets. No parsing runs on message receipt. Subtitle and ASR acquisition are outside this milestone.
 

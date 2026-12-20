@@ -591,6 +591,20 @@ void main() {
       expect(_chipSelected(tester, TwitchText.feedLanguagesAll), isTrue);
     });
 
+    testWidgets('opening tab changes without starting the client', (
+      tester,
+    ) async {
+      final rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchFeedSettingsSection(hub: rig.hub));
+      expect(rig.hub.prefs!.startTab, TwitchFeedTab.live);
+      for (final tab in TwitchFeedTab.values) {
+        await _tapText(tester, tab.title);
+        expect(rig.hub.prefs!.startTab, tab);
+        expect(rig.hub.client, isNull);
+      }
+    });
+
     testWidgets('the latency profile is chosen from three', (
       WidgetTester tester,
     ) async {

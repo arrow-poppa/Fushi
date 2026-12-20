@@ -197,6 +197,25 @@ void main() {
   });
 
   group('store', () {
+    test(
+      'startup tab survives a reload independently of language filters',
+      () async {
+        final storage = _Storage()..values[kTwitchStartTabKey] = '"unknown"';
+        final store = _store(storage);
+        await store.load();
+        expect(store.startTab, TwitchFeedTab.live);
+        for (final tab in TwitchFeedTab.values) {
+          await store.setStartTab(tab);
+          await store.toggleFeedLanguage('fr');
+          final reopened = _store(storage);
+          await reopened.load();
+          expect(reopened.startTab, tab);
+          expect(reopened.feedLanguages, store.feedLanguages);
+          expect(storage.values[kTwitchStartTabKey], '"${tab.name}"');
+        }
+      },
+    );
+
     test('load reads each key once and shares a concurrent read', () async {
       final _Storage storage = _Storage()
         ..values[kTwitchFeedLanguagesKey] = '["fr","en"]'

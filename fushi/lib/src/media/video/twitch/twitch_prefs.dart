@@ -32,6 +32,18 @@ const String kTwitchActiveKey = 'twitch.active.v1';
 /// `List<String>` of Helix language codes; empty = all languages.
 const String kTwitchFeedLanguagesKey = 'twitch.feed_languages.v1';
 
+/// The landing tab applies to a fresh Twitch catalog, never to the app shell.
+enum TwitchFeedTab {
+  following('Following'),
+  live('Live'),
+  clips('Clips');
+
+  const TwitchFeedTab(this.title);
+  final String title;
+}
+
+const String kTwitchStartTabKey = 'twitch.start_tab.v1';
+
 /// `String`, one of [kTwitchLatencyProfiles].
 const String kTwitchLatencyProfileKey = 'twitch.latency_profile.v1';
 
@@ -72,6 +84,7 @@ const List<String> kTwitchPrefKeys = <String>[
   kTwitchClientIdKey,
   kTwitchActiveKey,
   kTwitchFeedLanguagesKey,
+  kTwitchStartTabKey,
   kTwitchLatencyProfileKey,
   kTwitchEventTransportKey,
   kTwitchPolicyKey,
@@ -98,6 +111,7 @@ final class TwitchPrefsData {
   const TwitchPrefsData({
     this.clientId = '',
     this.active = kTwitchActiveDefault,
+    this.startTab = TwitchFeedTab.live,
     this.feedLanguages = const <String>[],
     this.latencyProfile = kTwitchLatencyStandard,
     this.eventTransport = kTwitchTransportAuto,
@@ -107,6 +121,7 @@ final class TwitchPrefsData {
 
   final String clientId;
   final bool active;
+  final TwitchFeedTab startTab;
   final List<String> feedLanguages;
   final String latencyProfile;
   final String eventTransport;
@@ -184,6 +199,12 @@ TwitchPrefsData decodeTwitchPrefs(
       raw[kTwitchActiveKey],
       fallback: kTwitchActiveDefault,
     ),
+    startTab:
+        TwitchFeedTab.values.asNameMap()[decodeTwitchString(
+          raw[kTwitchStartTabKey],
+          fallback: '',
+        )] ??
+        TwitchFeedTab.live,
     feedLanguages: decodeTwitchLanguages(raw[kTwitchFeedLanguagesKey]),
     latencyProfile: sanitizeTwitchLatencyProfile(
       decodeTwitchString(
@@ -206,6 +227,7 @@ TwitchPrefsData decodeTwitchPrefs(
 Map<String, String> encodeTwitchPrefs(TwitchPrefsData data) => <String, String>{
   kTwitchClientIdKey: encodeTwitchString(data.clientId),
   kTwitchActiveKey: encodeTwitchBool(data.active),
+  kTwitchStartTabKey: encodeTwitchString(data.startTab.name),
   kTwitchFeedLanguagesKey: encodeTwitchLanguages(data.feedLanguages),
   kTwitchLatencyProfileKey: encodeTwitchString(data.latencyProfile),
   kTwitchEventTransportKey: encodeTwitchString(data.eventTransport),
@@ -267,6 +289,8 @@ class TwitchPrefsStore extends ChangeNotifier {
 
   /// The user's master switch (off = Twitch is deactivated, nothing starts).
   bool get active => _data.active;
+
+  TwitchFeedTab get startTab => _data.startTab;
 
   /// The selected feed languages (Helix codes, catalog order). **Empty means
   /// every language.**
@@ -337,6 +361,13 @@ class TwitchPrefsStore extends ChangeNotifier {
     return _changed(kTwitchActiveKey, encodeTwitchBool(value));
   }
 
+  Future<void> setStartTab(TwitchFeedTab value) {
+    if (!_loaded) return load().then((_) => setStartTab(value));
+    if (value == _data.startTab) return Future<void>.value();
+    _data = _copy(startTab: value);
+    return _changed(kTwitchStartTabKey, encodeTwitchString(value.name));
+  }
+
   /// Replaces the selected feed languages (unknown codes are dropped).
   Future<void> setFeedLanguages(Iterable<String> codes) {
     final List<String> next = normalizeTwitchLanguages(codes);
@@ -394,6 +425,7 @@ class TwitchPrefsStore extends ChangeNotifier {
   TwitchPrefsData _copy({
     String? clientId,
     bool? active,
+    TwitchFeedTab? startTab,
     List<String>? feedLanguages,
     String? latencyProfile,
     String? eventTransport,
@@ -402,6 +434,7 @@ class TwitchPrefsStore extends ChangeNotifier {
   }) => TwitchPrefsData(
     clientId: clientId ?? _data.clientId,
     active: active ?? _data.active,
+    startTab: startTab ?? _data.startTab,
     feedLanguages: feedLanguages ?? _data.feedLanguages,
     latencyProfile: latencyProfile ?? _data.latencyProfile,
     eventTransport: eventTransport ?? _data.eventTransport,

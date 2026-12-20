@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
@@ -53,7 +54,7 @@ void main() {
     expect(badge.color, const Color(0xffed101a));
     final preview = tester.getRect(find.byType(AspectRatio).first);
     expect(preview.width / preview.height, closeTo(16 / 9, 0.001));
-    expect(preview.width / 340, closeTo(0.32, 0.015));
+    expect(preview.width / (340 - 30), closeTo(0.32, 0.015));
     final dot = tester.getCenter(live);
     expect(dot.dx - preview.left, inInclusiveRange(0, 12));
     expect(preview.bottom - dot.dy, inInclusiveRange(0, 12));
@@ -109,7 +110,6 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(requests.single, List.generate(20, (i) => '$i'));
-    expect(find.text('Live Now'), findsOneWidget);
     expect(find.text('Channel 99'), findsNothing);
     final cards = find.byType(TwitchStreamCard);
     expect(tester.widget<TwitchStreamCard>(cards.first).profile?.id, '0');
@@ -121,6 +121,71 @@ void main() {
     await tester.drag(find.byType(ListView), const Offset(0, -500));
     await tester.pumpAndSettle();
     expect(requests, hasLength(1));
+  });
+
+  testWidgets('feed header keeps the three entry points and filter action', (
+    tester,
+  ) async {
+    var selected = TwitchFeedTab.following;
+    var opened = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (_, update) => TwitchFeedTabs(
+              tab: selected,
+              onSelected: (value) => update(() => selected = value),
+              onTools: () => opened = true,
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Live Now'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Following')).dx,
+      lessThan(tester.getTopLeft(find.text('Live')).dx),
+    );
+    await tester.tap(find.text('Clips'));
+    await tester.pumpAndSettle();
+    expect(selected, TwitchFeedTab.clips);
+    expect(find.text('Live Now'), findsNothing);
+    await tester.tap(find.byTooltip('Filters and discovery'));
+    expect(opened, isTrue);
+  });
+
+  testWidgets('clips use the selected category and discard the old results', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TwitchClipsList(
+            categories: () async => TwitchPage([
+              TwitchCategory.fromJson({'id': '1', 'name': 'Travel'}),
+              TwitchCategory.fromJson({'id': '2', 'name': 'Music'}),
+            ], null),
+            clips: (gameId, cursor) async {
+              calls.add(gameId);
+              return TwitchPage([
+                TwitchClip.fromJson({
+                  'title': 'Clip $gameId',
+                  'url': 'https://clips.twitch.tv/Sample',
+                }),
+              ], null);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Clip 1'), findsOneWidget);
+    await tester.tap(find.text('Music'));
+    await tester.pumpAndSettle();
+    expect(calls, ['1', '2']);
+    expect(find.text('Clip 1'), findsNothing);
+    expect(find.text('Clip 2'), findsOneWidget);
   });
 
   testWidgets('quick language toggles preserve the other selections', (

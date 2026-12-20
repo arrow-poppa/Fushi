@@ -37,9 +37,10 @@ abstract final class TwitchText {
   static const String accountSection = 'Account';
   static const String clientIdSection = 'Twitch application';
   static const String clientIdHelp =
-      'Fushi ships no Twitch application of its own. Create one in the Twitch '
-      'Developer Console and paste its Client ID here. Nothing starts until '
-      'you do.';
+      'Twitch signs accounts in only through a registered application. A build '
+      'that bundles one fills this in already. Otherwise create one in the '
+      'Twitch Developer Console and paste its public Client ID here. Nothing '
+      'starts until there is one.';
   static const String clientIdLabel = 'Client ID';
   static const String clientIdSave = 'Save';
   static const String clientIdRemove = 'Remove';
@@ -93,6 +94,22 @@ abstract final class TwitchText {
   static const String advancedHide = 'Hide the browser sign-in';
   static const String accountNotChecked = 'Not checked yet';
   static const String accountCheck = 'Check sign-in';
+  // ── Twitch tab, before the catalog ──────────────────────────────────────
+
+  static const String feedSignInIntro =
+      'Sign in with your Twitch account to see the channels you follow, browse '
+      'live streams and use chat.';
+  static const String feedTurnedOff = 'Twitch is turned off.';
+  static const String feedTurnOn = 'Turn on Twitch';
+  static const String feedNoAppTitle = 'Sign-in is not set up in this build';
+  static const String feedNoAppBody =
+      'Twitch lets an app sign in to your account only through a registered '
+      'Twitch application, and this build was made without one. You can still '
+      'watch with your account in the Twitch app or website, or add a Client '
+      'ID in Twitch settings.';
+  static const String feedOpenTwitch = 'Open Twitch';
+  static const String feedSettings = 'Twitch settings';
+
   static const String accountNeedsSetup =
       'Turn Twitch on and add your Client ID to sign in.';
   static const String dismiss = 'Dismiss';

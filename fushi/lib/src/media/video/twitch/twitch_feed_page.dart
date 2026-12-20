@@ -5,6 +5,7 @@ import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_sign_in_panel.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
@@ -221,47 +222,29 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
               error: _error,
             );
           }
-          final String hint = switch (status) {
-            TwitchHubStatus.disabled =>
-              'Enable Twitch in settings to browse live streams.',
-            TwitchHubStatus.needsClientId =>
-              'Enter your Twitch application Client ID in settings, then sign in to browse channels and use chat.',
-            TwitchHubStatus.ready =>
-              'Sign in to browse streams and use chat. With an authorized live endpoint you can also play a channel by name.',
-            TwitchHubStatus.crashed =>
-              'Twitch disconnected. Retry to restore your session.',
-            TwitchHubStatus.failed =>
-              'Twitch could not start. Check your settings and retry.',
-            _ => 'Start Twitch to browse channels.',
-          };
           return ListView(
             padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 12),
             children: [
               Text('Twitch', style: Theme.of(context).textTheme.headlineSmall),
               const SizedBox(height: 12),
-              if (_busy || status == TwitchHubStatus.starting)
+              if (!_prepared && _error == null)
                 Center(child: adaptiveIndicator(context: context))
-              else ...[
-                Text(hint),
-                if (_error != null) Text(_error!),
+              else if (!_prepared)
                 Wrap(
                   spacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    FushiFilledButton(
-                      onPressed: _settings,
-                      child: const Text('Twitch settings'),
+                    if (_error != null) Text(_error!),
+                    FushiTextButton(
+                      onPressed: () => _activate(retry: true),
+                      child: const Text('Retry'),
                     ),
-                    if (!_prepared ||
-                        status == TwitchHubStatus.failed ||
-                        status == TwitchHubStatus.crashed ||
-                        status == TwitchHubStatus.idle)
-                      FushiTextButton(
-                        onPressed: () => _activate(retry: true),
-                        child: const Text('Retry'),
-                      ),
                   ],
-                ),
-                if (client != null)
+                )
+              else ...[
+                if (_error != null) Text(_error!),
+                TwitchSignInPanel(hub: _hub, onOpenSettings: _settings),
+                if (client != null && status == TwitchHubStatus.ready)
                   _QueryField(
                     label: 'Channel name',
                     onSubmit: (login) => _play(context, login),

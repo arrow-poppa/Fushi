@@ -7,6 +7,7 @@ import 'package:fushi/src/media/video/twitch/twitch_settings_account.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_endpoints.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_network.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_sign_in_panel.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart'
     show FushiSelectableChip, FushiTextField;
@@ -616,6 +617,102 @@ void main() {
       expect(rig.hub.prefs!.latencyProfile, kTwitchLatencyLow);
       await _tapText(tester, TwitchText.latencyLowBandwidth);
       expect(rig.hub.prefs!.latencyProfile, kTwitchLatencyLowBandwidth);
+    });
+  });
+
+  group('the Twitch tab before the catalog', () {
+    Future<void> showPanel(
+      WidgetTester tester,
+      _Rig rig, {
+      TwitchExternalOpener? open,
+      VoidCallback? onOpenSettings,
+    }) async {
+      await rig.hub.prepare(rig.database);
+      await _show(
+        tester,
+        ListenableBuilder(
+          listenable: rig.hub,
+          builder: (BuildContext context, Widget? _) => TwitchSignInPanel(
+            hub: rig.hub,
+            onOpenSettings: onOpenSettings ?? () {},
+            openExternal: open ?? (Uri uri) async => true,
+          ),
+        ),
+      );
+    }
+
+    testWidgets('a configured build offers the sign-in in the tab itself', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await showPanel(tester, rig);
+      expect(find.text(TwitchText.feedSignInIntro), findsOneWidget);
+      expect(find.byType(TwitchAccountSection), findsOneWidget);
+      expect(
+        _pressOf<FushiFilledButton>(
+          tester,
+          TwitchText.signIn,
+          (FushiFilledButton b) => b.onPressed,
+        ),
+        isNotNull,
+      );
+      expect(find.text(TwitchText.feedNoAppTitle), findsNothing);
+      // Showing the tab starts nothing; only the sign-in button does.
+      expect(rig.clientsCreated, 0);
+      expect(rig.credentials.reads, 0);
+    });
+
+    testWidgets('a build without an application says so and opens Twitch', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig();
+      final List<Uri> opened = <Uri>[];
+      int settings = 0;
+      await showPanel(
+        tester,
+        rig,
+        open: (Uri uri) async {
+          opened.add(uri);
+          return true;
+        },
+        onOpenSettings: () => settings++,
+      );
+      expect(rig.hub.status, TwitchHubStatus.needsClientId);
+      expect(find.text(TwitchText.feedNoAppTitle), findsOneWidget);
+      expect(find.text(TwitchText.signIn), findsNothing);
+      await _tapText(tester, TwitchText.feedOpenTwitch);
+      expect(opened, <Uri>[kTwitchHomeUri]);
+      expect(find.text(TwitchText.signInOpenFailed), findsNothing);
+      await _tapText(tester, TwitchText.feedSettings);
+      expect(settings, 1);
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('a failed launch is reported without an address', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig();
+      await showPanel(tester, rig, open: (Uri uri) async => false);
+      await _tapText(tester, TwitchText.feedOpenTwitch);
+      expect(find.text(TwitchText.signInOpenFailed), findsOneWidget);
+      expect(find.textContaining('https://'), findsNothing);
+    });
+
+    testWidgets('Twitch turned off is turned on from the tab', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(
+        prefs: <String, String>{
+          ..._withClientId,
+          kTwitchActiveKey: encodeTwitchBool(false),
+        },
+      );
+      await showPanel(tester, rig);
+      expect(rig.hub.status, TwitchHubStatus.disabled);
+      await _tapText(tester, TwitchText.feedTurnOn);
+      expect(rig.hub.prefs!.active, isTrue);
+      expect(find.text(TwitchText.signIn), findsOneWidget);
+      expect(rig.clientsCreated, 0);
     });
   });
 }

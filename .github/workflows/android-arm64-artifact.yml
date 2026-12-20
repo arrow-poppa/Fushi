@@ -244,12 +244,31 @@ jobs:
           bash native/fushi_twitch/build_android_so.sh "$ANDROID_NDK_LATEST_HOME" arm64-v8a
           bash native/fushi_twitch/verify_abi.sh native/fushi_twitch/prebuilt/android/arm64-v8a/libfushi_twitch.so
 
+      # Twitch signs accounts in only through a registered application. Its
+      # Client ID is public by design (no secret is ever involved), so it lives
+      # in the repository variable FUSHI_TWITCH_CLIENT_ID. Without it the app
+      # still builds, and the Twitch tab explains that sign-in is not set up.
+      - name: Check the Twitch application Client ID
+        if: inputs.twitch
+        env:
+          FUSHI_TWITCH_CLIENT_ID: ${{ vars.FUSHI_TWITCH_CLIENT_ID }}
+        run: |
+          if [ -z "$FUSHI_TWITCH_CLIENT_ID" ]; then
+            echo "::warning::Repository variable FUSHI_TWITCH_CLIENT_ID is empty: this APK cannot sign in to Twitch until a Client ID is entered in its settings."
+          elif ! printf '%s' "$FUSHI_TWITCH_CLIENT_ID" | grep -Eqx '[A-Za-z0-9]{8,64}'; then
+            echo "::error::FUSHI_TWITCH_CLIENT_ID does not look like a Twitch Client ID."
+            exit 1
+          fi
+
       - name: Build arm64-v8a release APK
         working-directory: fushi
+        env:
+          FUSHI_TWITCH_CLIENT_ID: ${{ inputs.twitch && vars.FUSHI_TWITCH_CLIENT_ID || '' }}
         run: >-
           flutter build apk --release
           --dart-define=FUSHI_STREMIO=${{ inputs.stremio || false }}
           --dart-define=FUSHI_TWITCH=${{ inputs.twitch || false }}
+          --dart-define=FUSHI_TWITCH_CLIENT_ID="$FUSHI_TWITCH_CLIENT_ID"
           --target-platform android-arm64 --split-per-abi
           --build-number "$RELEASE_SEQUENCE"
 

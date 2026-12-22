@@ -15,7 +15,6 @@ import 'package:fushi_twitch/fushi_twitch.dart'
 import 'package:material_ui/material_ui.dart';
 
 import '../../../helpers/source_guard.dart' show maskComments;
-import 'twitch_fake_client.dart';
 import 'twitch_hub_rig.dart';
 
 // The session is read by the native worker while it starts, so until a worker

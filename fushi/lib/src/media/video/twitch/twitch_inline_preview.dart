@@ -283,10 +283,9 @@ class TwitchInlinePreviewHost extends ChangeNotifier {
     _settling = null;
     if (settling != null && !settling.isCompleted) settling.complete();
     final TwitchPreviewEngine? engine = _engine;
-    final StreamSubscription<Object>? failures = _failures;
     _engine = null;
+    unawaited(_failures?.cancel());
     _failures = null;
-    unawaited(failures?.cancel());
     if (engine != null) unawaited(_disposeEngine(engine));
   }
 

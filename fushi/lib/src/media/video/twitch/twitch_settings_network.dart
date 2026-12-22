@@ -309,6 +309,8 @@ String twitchDiagnosticsText(TwitchDiagnostics d) {
     'wakeups: handled ${d.wakeupsHandled}, '
         'stale ignored ${d.staleWakeupsIgnored}, '
         'stale events dropped ${d.staleEventsDropped}',
+    if (d.lastPlaybackFailure != null)
+      'last playback failure: ${d.lastPlaybackFailure}',
   ].join('\n');
 }
 

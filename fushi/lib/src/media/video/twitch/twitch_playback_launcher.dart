@@ -100,12 +100,23 @@ final class TwitchLibmpvPlaybackPlan extends TwitchPlaybackPlan {
 final class TwitchOfficialEmbedPlaybackPlan extends TwitchPlaybackPlan {
   const TwitchOfficialEmbedPlaybackPlan({
     this.fallbackErrorCode,
+    this.fallbackHttpStatus,
+    this.fallbackDetail,
     this.noEnabledEndpoint = false,
   });
 
-  /// Short value-free error code from the failed proxy/custom attempt, or null
-  /// when the official player was chosen directly.
+  /// Short value-free error code from the failed proxy/custom attempt (resolved
+  /// from underlying per-endpoint failures when `endpoint_failed` wraps them),
+  /// or null when the official player was chosen directly.
   final String? fallbackErrorCode;
+
+  /// Optional HTTP status code reported by the failed proxy/custom attempt
+  /// (for example `403` for a region/WAF block or `502` for a gateway error).
+  final int? fallbackHttpStatus;
+
+  /// Short value-free diagnostic summary (`endpointId:reason[:status]`), never
+  /// carrying URLs, tokens, or response bodies.
+  final String? fallbackDetail;
 
   /// True when custom endpoint mode was selected without any enabled profile.
   final bool noEnabledEndpoint;
@@ -118,6 +129,101 @@ const Set<String> _kNonFallbackErrorCodes = <String>{
   'closed',
   'invalid_channel',
 };
+
+const Set<String> _kKnownFailureReasons = <String>{
+  'forbidden',
+  'timeout',
+  'network',
+  'playlist_invalid',
+  'malformed',
+  'server_error',
+  'http_status',
+  'rate_limited',
+  'blocked_by_filter',
+  'circuit_open',
+  'response_too_large',
+  'redirect_blocked',
+  'not_found',
+  'no_endpoint',
+  'unauthorized',
+  'invalid_source',
+  'configuration_required',
+};
+
+const List<String> _kFailureReasonPriority = <String>[
+  'forbidden',
+  'blocked_by_filter',
+  'playlist_invalid',
+  'malformed',
+  'timeout',
+  'network',
+  'rate_limited',
+  'server_error',
+  'http_status',
+  'response_too_large',
+  'redirect_blocked',
+  'not_found',
+  'circuit_open',
+];
+
+final RegExp _kFailureEntryPattern = RegExp(
+  r'^[A-Za-z0-9_.-]+:([a-z_]+)(?::([0-9]{3}))?$',
+);
+
+/// Extracts the most actionable underlying error code, HTTP status, and
+/// value-free diagnostic summary from a native resolver [TwitchException].
+({String code, int? httpStatus, String? detail}) parseTwitchPlaybackFailure(
+  TwitchException error,
+) {
+  String primaryCode = error.code;
+  int? httpStatus = error.status;
+  final List<String> safeEntries = <String>[];
+  final List<(String, int?)> parsed = <(String, int?)>[];
+  final String? rawMessage = error.message;
+  if (rawMessage != null && rawMessage.isNotEmpty) {
+    for (final String token in rawMessage.split(RegExp(r'\s+'))) {
+      final RegExpMatch? match = _kFailureEntryPattern.firstMatch(token);
+      if (match == null) continue;
+      final String reason = match.group(1)!;
+      if (!_kKnownFailureReasons.contains(reason)) continue;
+      final String? statusText = match.group(2);
+      final int? status = statusText == null ? null : int.tryParse(statusText);
+      safeEntries.add(token);
+      parsed.add((reason, status));
+    }
+  }
+  if (primaryCode == 'endpoint_failed' && parsed.isNotEmpty) {
+    final Set<String> distinct = <String>{
+      for (final (String reason, int? _) in parsed) reason,
+    };
+    if (distinct.length == 1) {
+      primaryCode = parsed.first.$1;
+      httpStatus ??= parsed.first.$2;
+    } else {
+      for (final String candidate in _kFailureReasonPriority) {
+        if (distinct.contains(candidate)) {
+          primaryCode = candidate;
+          for (final (String reason, int? status) in parsed) {
+            if (reason == candidate && status != null) {
+              httpStatus ??= status;
+              break;
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (httpStatus == null && primaryCode == 'forbidden') {
+    httpStatus = 403;
+  }
+  final String detail = safeEntries.isNotEmpty
+      ? safeEntries.take(4).join(' ')
+      : httpStatus != null
+      ? '$primaryCode:$httpStatus'
+      : primaryCode;
+  return (code: primaryCode, httpStatus: httpStatus, detail: detail);
+}
 
 /// Decides how to play a live Twitch channel for the active [source].
 ///
@@ -146,15 +252,23 @@ Future<TwitchPlaybackPlan> planTwitchPlayback({
     if (!isValidTwitchPlaybackSource(resolved)) {
       return const TwitchOfficialEmbedPlaybackPlan(
         fallbackErrorCode: 'invalid_source',
+        fallbackDetail: 'invalid_source',
       );
     }
     return TwitchLibmpvPlaybackPlan(resolved);
   } on TwitchException catch (error) {
     if (_kNonFallbackErrorCodes.contains(error.code)) rethrow;
-    return TwitchOfficialEmbedPlaybackPlan(fallbackErrorCode: error.code);
+    final ({String code, int? httpStatus, String? detail}) failure =
+        parseTwitchPlaybackFailure(error);
+    return TwitchOfficialEmbedPlaybackPlan(
+      fallbackErrorCode: failure.code,
+      fallbackHttpStatus: failure.httpStatus,
+      fallbackDetail: failure.detail,
+    );
   } on Object {
     return const TwitchOfficialEmbedPlaybackPlan(
       fallbackErrorCode: 'endpoint_failed',
+      fallbackDetail: 'endpoint_failed',
     );
   }
 }

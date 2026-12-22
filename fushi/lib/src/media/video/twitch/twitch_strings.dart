@@ -211,13 +211,43 @@ abstract final class TwitchText {
     required bool customEndpoint,
     required bool noEnabledEndpoint,
     String? errorCode,
+    int? httpStatus,
   }) {
     if (noEnabledEndpoint) return fallbackNoCustomEndpoint;
     final String target = customEndpoint ? 'custom endpoint' : 'proxy';
     return switch (errorCode) {
+      'forbidden' =>
+        'The $target blocked this request (HTTP ${httpStatus ?? 403} — may be '
+            'blocked in your region) — using the official Twitch player.',
       'timeout' =>
-        'The $target took too long to answer — using the official Twitch '
+        'The $target timed out — using the official Twitch player.',
+      'network' =>
+        'Network error reaching the $target — using the official Twitch '
             'player.',
+      'playlist_invalid' || 'malformed' =>
+        'The $target returned an invalid playlist — using the official Twitch '
+            'player.',
+      'server_error' =>
+        httpStatus != null
+            ? 'The $target returned a server error (HTTP $httpStatus) — using '
+                  'the official Twitch player.'
+            : 'The $target returned a server error — using the official Twitch '
+                  'player.',
+      'http_status' =>
+        httpStatus != null
+            ? 'The $target returned HTTP $httpStatus — using the official '
+                  'Twitch player.'
+            : 'The $target rejected the request — using the official Twitch '
+                  'player.',
+      'rate_limited' =>
+        'The $target rate-limited this request — using the official Twitch '
+            'player.',
+      'response_too_large' =>
+        'The $target returned an oversized response — using the official '
+            'Twitch player.',
+      'redirect_blocked' || 'insecure_url' =>
+        'The $target redirected to an unsafe address — using the official '
+            'Twitch player.',
       'circuit_open' =>
         'The $target is cooling down after failures — using the official '
             'Twitch player.',
@@ -226,6 +256,11 @@ abstract final class TwitchText {
             'player.',
       'not_found' =>
         'The $target could not find this channel — using the official Twitch '
+            'player.',
+      'no_endpoint' =>
+        'No $target is configured — using the official Twitch player.',
+      'invalid_source' =>
+        'The $target returned an unusable stream — using the official Twitch '
             'player.',
       'configuration_required' =>
         'Restart Twitch in settings to apply changes — using the official '

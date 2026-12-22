@@ -266,9 +266,14 @@ fn parse_master(
             let video_group = attr(&attrs, "VIDEO").map(str::to_string);
             let audio_group = attr(&attrs, "AUDIO").map(str::to_string);
             let frame_rate = attr(&attrs, "FRAME-RATE").and_then(|v| v.parse::<f64>().ok());
+            let ivs_name = attr(&attrs, "IVS-NAME").filter(|v| !v.is_empty());
+            let stable_id = attr(&attrs, "STABLE-VARIANT-ID").filter(|v| !v.is_empty());
+            let ivs_source = attr(&attrs, "IVS-VARIANT-SOURCE");
             let group_says_audio = video_group
                 .as_deref()
-                .is_some_and(|g| g.eq_ignore_ascii_case("audio_only"));
+                .is_some_and(|g| g.eq_ignore_ascii_case("audio_only"))
+                || ivs_name.is_some_and(|n| n.eq_ignore_ascii_case("audio_only"))
+                || stable_id.is_some_and(|id| id.eq_ignore_ascii_case("audio_only"));
             let codecs_say_audio = codecs
                 .as_deref()
                 .is_some_and(|c| !c.is_empty() && !has_video_codec(c));
@@ -284,8 +289,10 @@ fn parse_master(
                 None => (None, None),
             };
             let name = rendition_name
+                .or_else(|| ivs_name.map(str::to_string))
                 .unwrap_or_else(|| variant_label(width, height, frame_rate, bandwidth, audio_only));
-            let is_source = name.to_ascii_lowercase().contains("source");
+            let is_source = name.to_ascii_lowercase().contains("source")
+                || ivs_source.is_some_and(|v| v.eq_ignore_ascii_case("source"));
             if variants.iter().any(|existing| existing.uri == uri) {
                 warnings.push("duplicate variant uri was skipped".to_string());
                 continue;
@@ -841,5 +848,45 @@ audio/index.m3u8\n";
         assert_eq!(resolve(None, "data:text/plain,x", &mut warnings), None);
         assert_eq!(warnings.len(), 2);
         assert_eq!(resolve(None, "  ", &mut warnings), None);
+    }
+
+    #[test]
+    fn ivs_session_data_master_playlist_is_parsed() {
+        // Sanitized synthetic fixture mirroring a real proxy master playlist:
+        // #EXT-X-SESSION-DATA tags, no #EXT-X-MEDIA tags, IVS-* attributes, and
+        // long variant URIs on an edge playlist host.
+        let long_token = "a".repeat(512);
+        let text = format!(
+            "#EXTM3U\n\
+#EXT-X-SESSION-DATA:DATA-ID=\"NODE\",VALUE=\"video-edge-synthetic\"\n\
+#EXT-X-SESSION-DATA:DATA-ID=\"CLUSTER\",VALUE=\"synthetic-cluster\"\n\
+#EXT-X-SESSION-DATA:DATA-ID=\"USER-COUNTRY\",VALUE=\"ZZ\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=7966580,RESOLUTION=1920x1080,CODECS=\"avc1.64002A,mp4a.40.2\",FRAME-RATE=60.000,STABLE-VARIANT-ID=\"1080p60\",IVS-NAME=\"1080p60\",IVS-VARIANT-SOURCE=\"source\"\n\
+https://edge.playlist.example/v1/playlist/{long_token}_1080.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=3422999,RESOLUTION=1280x720,CODECS=\"avc1.4D4020,mp4a.40.2\",FRAME-RATE=60.000,STABLE-VARIANT-ID=\"720p60\",IVS-NAME=\"720p60\",IVS-VARIANT-SOURCE=\"transcode\"\n\
+https://edge.playlist.example/v1/playlist/{long_token}_720.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=1427999,RESOLUTION=852x480,CODECS=\"avc1.4D401F,mp4a.40.2\",FRAME-RATE=30.000,STABLE-VARIANT-ID=\"480p30\",IVS-NAME=\"480p\",IVS-VARIANT-SOURCE=\"transcode\"\n\
+https://edge.playlist.example/v1/playlist/{long_token}_480.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=630000,RESOLUTION=640x360,CODECS=\"avc1.4D401E,mp4a.40.2\",FRAME-RATE=30.000,STABLE-VARIANT-ID=\"360p30\",IVS-NAME=\"360p\",IVS-VARIANT-SOURCE=\"transcode\"\n\
+https://edge.playlist.example/v1/playlist/{long_token}_360.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160,CODECS=\"avc1.4D400C,mp4a.40.2\",FRAME-RATE=30.000,STABLE-VARIANT-ID=\"160p30\",IVS-NAME=\"160p\",IVS-VARIANT-SOURCE=\"transcode\"\n\
+https://edge.playlist.example/v1/playlist/{long_token}_160.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS=\"mp4a.40.2\",STABLE-VARIANT-ID=\"audio_only\",IVS-NAME=\"audio_only\",IVS-VARIANT-SOURCE=\"transcode\"\n\
+https://edge.playlist.example/v1/playlist/{long_token}_audio.m3u8\n"
+        );
+        let base = Url::parse(
+            "https://proxy.example/live/sample_channel?allow_source=true&allow_audio_only=true&fast_bread=true",
+        )
+        .unwrap();
+        let info = parse_playlist(&text, Some(&base)).unwrap();
+        assert_eq!(info.kind, "master");
+        assert_eq!(info.variants.len(), 6);
+        assert!(info.variants[0].is_source);
+        assert_eq!(info.variants[0].name, "1080p60");
+        assert_eq!(info.variants[0].height, Some(1080));
+        assert!(!info.variants[1].is_source);
+        assert_eq!(info.variants[5].name, "audio_only");
+        assert!(info.variants[5].audio_only);
+        assert!(info.warnings.is_empty());
     }
 }

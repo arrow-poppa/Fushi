@@ -1293,6 +1293,7 @@ impl StreamResolver for CustomEndpointResolver {
                 return Err(TwError::new(code::NO_ENDPOINT));
             }
             let mut failed: Vec<String> = Vec::new();
+            let mut last_status: Option<u16> = None;
             let mut attempts: u32 = 0;
             for endpoint in candidates {
                 let now = (self.clock)();
@@ -1318,7 +1319,15 @@ impl StreamResolver for CustomEndpointResolver {
                         return Err(error);
                     }
                     Err(error) => {
-                        failed.push(format!("{}:{}", endpoint.profile.id, error.code));
+                        if let Some(status) = error.status {
+                            last_status = Some(status);
+                            failed.push(format!(
+                                "{}:{}:{}",
+                                endpoint.profile.id, error.code, status
+                            ));
+                        } else {
+                            failed.push(format!("{}:{}", endpoint.profile.id, error.code));
+                        }
                     }
                 }
             }
@@ -1330,7 +1339,11 @@ impl StreamResolver for CustomEndpointResolver {
             } else {
                 code::ENDPOINT_FAILED
             };
-            Err(TwError::with_message(error_code, &failed.join(" ")))
+            let mut err = TwError::with_message(error_code, &failed.join(" "));
+            if let Some(status) = last_status {
+                err = err.status(status);
+            }
+            Err(err)
         })
     }
 }
@@ -2585,5 +2598,107 @@ mod tests {
         assert!(live_dvr.can_seek && live_dvr.supports_dvr);
         let vod = PlaybackCapabilities::vod(false);
         assert!(!vod.is_live && vod.can_seek && vod.can_change_speed && !vod.has_live_edge);
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_resolves_sanitized_ivs_proxy_playlist() {
+        let token = "x".repeat(400);
+        let body = format!(
+            "#EXTM3U\n\
+#EXT-X-SESSION-DATA:DATA-ID=\"NODE\",VALUE=\"synthetic-edge\"\n\
+#EXT-X-SESSION-DATA:DATA-ID=\"PROXY\",VALUE=\"synthetic\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=7966580,RESOLUTION=1920x1080,CODECS=\"avc1.64002A,mp4a.40.2\",FRAME-RATE=60.000,STABLE-VARIANT-ID=\"1080p60\",IVS-NAME=\"1080p60\",IVS-VARIANT-SOURCE=\"source\"\n\
+https://edge.playlist.example/v1/playlist/{token}_1080.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS=\"mp4a.40.2\",STABLE-VARIANT-ID=\"audio_only\",IVS-NAME=\"audio_only\",IVS-VARIANT-SOURCE=\"transcode\"\n\
+https://edge.playlist.example/v1/playlist/{token}_audio.m3u8\n"
+        );
+        let fetcher = FakeFetcher::new(vec![("/live/sample_channel", vec![playlist(&body)])]);
+        let clock = Arc::new(AtomicU64::new(100));
+        let res = resolver(
+            fetcher.clone(),
+            vec![profile("preset.eu", "https://proxy.example", 0)],
+            fast_policy(),
+            clock,
+        );
+        let source = res.resolve(&live("sample_channel")).await.unwrap();
+        assert_eq!(source.recovery_metadata.resolver, "custom");
+        assert_eq!(
+            source.recovery_metadata.endpoint_id.as_deref(),
+            Some("preset.eu")
+        );
+        assert_eq!(
+            source.source_uri,
+            format!("https://proxy.example/live/sample_channel?{BARE_BASE_QUERY}")
+        );
+        assert_eq!(source.quality_variants.len(), 2);
+        assert!(source.quality_variants[0].is_source);
+        assert_eq!(source.quality_variants[0].label, "1080p60");
+        assert!(source.quality_variants[1].audio_only);
+        assert!(source.capabilities.supports_audio_only);
+        let calls = lock(&fetcher.calls);
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0]
+                .1
+                .iter()
+                .all(|(k, _)| !matches!(k.as_str(), "authorization" | "cookie"))
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_preserves_http_status_and_specific_failure_details() {
+        let fetcher = FakeFetcher::new(vec![
+            ("/blocked/", vec![status(403)]),
+            ("/slow/", vec![Err(TwError::new(code::TIMEOUT))]),
+            ("/html/", vec![playlist("<html>forbidden</html>")]),
+        ]);
+        let clock = Arc::new(AtomicU64::new(0));
+        let mut policy = fast_policy();
+        policy.auto_failover = false;
+        policy.max_retries = 0;
+
+        let blocked = resolver(
+            fetcher.clone(),
+            vec![profile(
+                "preset.pp_sa",
+                "https://r.example/blocked/{channelName}",
+                0,
+            )],
+            policy.clone(),
+            clock.clone(),
+        );
+        let err = blocked.resolve(&live("abc")).await.unwrap_err();
+        assert_eq!(err.code, code::ENDPOINT_FAILED);
+        assert_eq!(err.status, Some(403));
+        assert_eq!(err.message.as_deref(), Some("preset.pp_sa:forbidden:403"));
+
+        let slow = resolver(
+            fetcher.clone(),
+            vec![profile(
+                "preset.slow",
+                "https://r.example/slow/{channelName}",
+                0,
+            )],
+            policy.clone(),
+            clock.clone(),
+        );
+        let err = slow.resolve(&live("abc")).await.unwrap_err();
+        assert_eq!(err.code, code::ENDPOINT_FAILED);
+        assert_eq!(err.status, None);
+        assert_eq!(err.message.as_deref(), Some("preset.slow:timeout"));
+
+        let html = resolver(
+            fetcher,
+            vec![profile(
+                "preset.html",
+                "https://r.example/html/{channelName}",
+                0,
+            )],
+            policy,
+            clock,
+        );
+        let err = html.resolve(&live("abc")).await.unwrap_err();
+        assert_eq!(err.code, code::ENDPOINT_FAILED);
+        assert_eq!(err.message.as_deref(), Some("preset.html:playlist_invalid"));
     }
 }

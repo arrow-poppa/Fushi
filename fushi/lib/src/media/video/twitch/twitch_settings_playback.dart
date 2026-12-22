@@ -48,6 +48,32 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
     with TwitchActionRunner<TwitchPlaybackSection> {
   TwitchSessionHub get _hub => widget.hub;
 
+  Future<void> _applySource(TwitchPlaybackSource value) async {
+    if (!mounted) return;
+    setState(() {
+      errorText = null;
+      infoText = null;
+    });
+    try {
+      await _hub.setPlaybackSource(value);
+    } on Object catch (e) {
+      if (mounted) setState(() => errorText = describeTwitchError(e));
+    }
+  }
+
+  Future<void> _applyPreset(String presetId) async {
+    if (!mounted) return;
+    setState(() {
+      errorText = null;
+      infoText = null;
+    });
+    try {
+      await _hub.setProxyPreset(presetId);
+    } on Object catch (e) {
+      if (mounted) setState(() => errorText = describeTwitchError(e));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -85,7 +111,7 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
               ],
               selected: source,
               onChanged: (TwitchPlaybackSource value) =>
-                  unawaited(runAction(() => _hub.setPlaybackSource(value))),
+                  unawaited(_applySource(value)),
             ),
           ],
         ),
@@ -154,11 +180,9 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
                   _ProxyPresetRow(
                     preset: preset,
                     selected: preset.id == selectedPreset.id,
-                    enabled: !busy,
+                    enabled: true,
                     palette: palette,
-                    onTap: () => unawaited(
-                      runAction(() => _hub.setProxyPreset(preset.id)),
-                    ),
+                    onTap: () => unawaited(_applyPreset(preset.id)),
                   ),
               ],
               Padding(

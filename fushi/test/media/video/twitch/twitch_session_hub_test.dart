@@ -1014,5 +1014,28 @@ void main() {
         isNot(contains(TwitchText.errorFor(TwitchText.unexpected))),
       );
     });
+
+    test(
+      'proxy preset selection wires resolver config and clears last playback failure',
+      () async {
+        final _Rig rig = _rig(prefs: _withClientId);
+        await rig.hub.prepare(rig.database);
+        await rig.hub.setProxyPreset('preset.pp_sa');
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.proxyPreset);
+        final config = rig.hub.effectiveResolverConfig();
+        expect(config.profiles, isNotEmpty);
+        expect(config.profiles.first.id, 'preset.pp_sa');
+        expect(config.profiles.first.enabled, isTrue);
+
+        rig.hub.recordPlaybackFailure('preset.pp_sa:forbidden:403');
+        expect(rig.hub.lastPlaybackFailure, 'preset.pp_sa:forbidden:403');
+        await rig.hub.setProxyPreset('preset.luminous_eu');
+        expect(rig.hub.lastPlaybackFailure, isNull);
+        expect(
+          rig.hub.effectiveResolverConfig().profiles.first.id,
+          'preset.luminous_eu',
+        );
+      },
+    );
   });
 }

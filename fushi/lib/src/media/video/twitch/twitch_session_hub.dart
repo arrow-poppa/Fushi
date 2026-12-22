@@ -154,9 +154,13 @@ final class TwitchDiagnostics {
     required this.overflowedRetiredBridges,
     required this.crashReclaimed,
     required this.teardownConfirmed,
+    this.lastPlaybackFailure,
   });
 
-  factory TwitchDiagnostics.of(TwitchClient client) => TwitchDiagnostics(
+  factory TwitchDiagnostics.of(
+    TwitchClient client, {
+    String? lastPlaybackFailure,
+  }) => TwitchDiagnostics(
     bridgeState: client.bridgeState,
     activeTransport: client.activeEventTransport,
     usingFallbackTransport: client.usingFallbackTransport,
@@ -174,6 +178,7 @@ final class TwitchDiagnostics {
     overflowedRetiredBridges: client.overflowedRetiredBridges,
     crashReclaimed: client.crashReclaimed,
     teardownConfirmed: client.teardownConfirmed,
+    lastPlaybackFailure: lastPlaybackFailure,
   );
 
   final BridgeLifecycleState bridgeState;
@@ -193,6 +198,11 @@ final class TwitchDiagnostics {
   final int overflowedRetiredBridges;
   final bool crashReclaimed;
   final bool teardownConfirmed;
+
+  /// Short value-free summary of the last proxy/endpoint playback failure
+  /// (`endpointId:reason[:status]`), or null when playback succeeded or was not
+  /// attempted.
+  final String? lastPlaybackFailure;
 }
 
 /// Native operations after which the sign-in or the configuration may differ.
@@ -269,6 +279,9 @@ class TwitchSessionHub extends ChangeNotifier {
   List<EndpointHealthStatus> _health = const <EndpointHealthStatus>[];
   bool _restartNeeded = false;
   String? _lastRedirectError;
+  String? _lastPlaybackFailure;
+  int _configVersion = 0;
+  int _appliedConfigVersion = -1;
   bool _disposed = false;
 
   // ── state ────────────────────────────────────────────────────────────────
@@ -378,10 +391,27 @@ class TwitchSessionHub extends ChangeNotifier {
   /// Code of why the last redirect sign-in failed, or null.
   String? get lastRedirectErrorCode => _lastRedirectError;
 
+  /// Short value-free summary of the last proxy/endpoint playback failure, or
+  /// null.
+  String? get lastPlaybackFailure => _lastPlaybackFailure;
+
+  /// Records a value-free playback failure summary for diagnostics (or clears
+  /// it with null on success).
+  void recordPlaybackFailure(String? summary) {
+    if (_lastPlaybackFailure == summary) return;
+    _lastPlaybackFailure = summary;
+    _notify();
+  }
+
   /// Counters of the native client, or null while there is none.
   TwitchDiagnostics? get diagnostics {
     final TwitchClient? current = _client;
-    return current == null ? null : TwitchDiagnostics.of(current);
+    return current == null
+        ? null
+        : TwitchDiagnostics.of(
+            current,
+            lastPlaybackFailure: _lastPlaybackFailure,
+          );
   }
 
   // ── setup (no native, no network) ────────────────────────────────────────
@@ -468,6 +498,9 @@ class TwitchSessionHub extends ChangeNotifier {
     } on TwitchHubException {
       throw const TwitchException('worker_crashed');
     }
+    if (_appliedConfigVersion != _configVersion) {
+      await _applyConfig(expected, clearIfEmpty: false);
+    }
     if (_configError != null || _restartNeeded) {
       throw const TwitchException('configuration_required');
     }
@@ -485,6 +518,11 @@ class TwitchSessionHub extends ChangeNotifier {
       client = _client ?? _createClient(clientId, transport);
       await client.initialize();
       await _applyConfig(client, clearIfEmpty: false);
+      while (_appliedConfigVersion != _configVersion &&
+          identical(client, _client) &&
+          _runtime != TwitchHubStatus.crashed) {
+        await _applyConfig(client, clearIfEmpty: false);
+      }
       if (_runtime == TwitchHubStatus.crashed) {
         throw const TwitchHubException(TwitchHubCode.crashed);
       }
@@ -538,6 +576,7 @@ class TwitchSessionHub extends ChangeNotifier {
     _events = null;
     _healthEvents = null;
     _providerActive = false;
+    _appliedConfigVersion = -1;
     return client;
   }
 
@@ -548,6 +587,7 @@ class TwitchSessionHub extends ChangeNotifier {
     TwitchClient client, {
     required bool clearIfEmpty,
   }) async {
+    final int targetVersion = _configVersion;
     _configError = null;
     final TwitchPrefsStore? prefs = _prefs;
     final ({List<TwitchEndpointProfile> profiles, TwitchEndpointPolicy policy})
@@ -593,9 +633,13 @@ class TwitchSessionHub extends ChangeNotifier {
       await client.setProviderActive(wantActive);
       _providerActive = wantActive;
     });
+    if (identical(client, _client) && _configError == null) {
+      _appliedConfigVersion = targetVersion;
+    }
   }
 
   Future<void> _reapplyConfig({bool clearIfEmpty = true}) async {
+    _configVersion++;
     final TwitchClient? current = client;
     if (current == null) return;
     await _applyConfig(current, clearIfEmpty: clearIfEmpty);
@@ -818,6 +862,7 @@ class TwitchSessionHub extends ChangeNotifier {
     await prefs.setPlaybackSource(source);
     if (previous != prefs.playbackSource) {
       _health = const <EndpointHealthStatus>[];
+      _lastPlaybackFailure = null;
       await _reapplyConfig(clearIfEmpty: false);
       _notify();
     }
@@ -838,6 +883,7 @@ class TwitchSessionHub extends ChangeNotifier {
     if (previousPreset != prefs.proxyPresetId ||
         previousSource != prefs.playbackSource) {
       _health = const <EndpointHealthStatus>[];
+      _lastPlaybackFailure = null;
       await _reapplyConfig(clearIfEmpty: false);
       _notify();
     }

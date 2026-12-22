@@ -1,3 +1,4 @@
+import 'dart:async' show TimeoutException;
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -168,13 +169,17 @@ final class TwitchVideoClient
         probe != null &&
         source.headers.isEmpty) {
       try {
-        final HlsPlaylistInfo media = await probe!(uri);
+        final HlsPlaylistInfo media = await probe!(
+          uri,
+        ).timeout(const Duration(milliseconds: 2500));
         dvr = media.kind == 'media' && media.isLive && media.supportsDvr;
       } on TwitchException catch (error) {
         if (error.code == 'blocked_by_filter' || error.code == 'cancelled') {
           rethrow;
         }
         // The playable source is still usable without optional DVR metadata.
+      } on TimeoutException {
+        // Never delay libmpv startup waiting on optional DVR metadata.
       }
     }
     if (generation != _generation) throw const TwitchException('cancelled');

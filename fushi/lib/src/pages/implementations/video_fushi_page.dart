@@ -1089,6 +1089,7 @@ Future<void> playTwitchLive(
 
   switch (plan) {
     case TwitchLibmpvPlaybackPlan(:final initialSource):
+      hub.recordPlaybackFailure(null);
       final TwitchVideoClient video = TwitchVideoClient(
         channel: channel,
         title: title,
@@ -1126,8 +1127,17 @@ Future<void> playTwitchLive(
       );
     case TwitchOfficialEmbedPlaybackPlan(
       :final fallbackErrorCode,
+      :final fallbackHttpStatus,
+      :final fallbackDetail,
       :final noEnabledEndpoint,
     ):
+      if (plan.isFallback) {
+        hub.recordPlaybackFailure(
+          fallbackDetail ??
+              fallbackErrorCode ??
+              (noEnabledEndpoint ? 'no_endpoint' : null),
+        );
+      }
       final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
       final TwitchLiveChatController? chat = canReadChat
           ? TwitchLiveChatController(
@@ -1146,6 +1156,7 @@ Future<void> playTwitchLive(
               customEndpoint: source == TwitchPlaybackSource.customEndpoint,
               noEnabledEndpoint: noEnabledEndpoint,
               errorCode: fallbackErrorCode,
+              httpStatus: fallbackHttpStatus,
             )
           : null;
       try {

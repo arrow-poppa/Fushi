@@ -273,5 +273,98 @@ void main() {
         );
       }
     });
+
+    test(
+      'extracts specific endpoint failure reasons and HTTP status from endpoint_failed',
+      () async {
+        final TwitchPlaybackPlan blocked = await planTwitchPlayback(
+          source: TwitchPlaybackSource.proxyPreset,
+          hasEnabledCustomEndpoint: true,
+          resolve: () async => throw const TwitchException(
+            'endpoint_failed',
+            message: 'preset.pp_sa:forbidden:403',
+            status: 403,
+          ),
+        );
+        final TwitchOfficialEmbedPlaybackPlan blockedEmbed =
+            blocked as TwitchOfficialEmbedPlaybackPlan;
+        expect(blockedEmbed.fallbackErrorCode, 'forbidden');
+        expect(blockedEmbed.fallbackHttpStatus, 403);
+        expect(blockedEmbed.fallbackDetail, 'preset.pp_sa:forbidden:403');
+        expect(
+          TwitchText.fallbackNotice(
+            customEndpoint: false,
+            noEnabledEndpoint: false,
+            errorCode: blockedEmbed.fallbackErrorCode,
+            httpStatus: blockedEmbed.fallbackHttpStatus,
+          ),
+          contains('HTTP 403'),
+        );
+
+        final TwitchPlaybackPlan timedOut = await planTwitchPlayback(
+          source: TwitchPlaybackSource.proxyPreset,
+          hasEnabledCustomEndpoint: true,
+          resolve: () async => throw const TwitchException(
+            'endpoint_failed',
+            message: 'preset.luminous_eu:timeout',
+          ),
+        );
+        final TwitchOfficialEmbedPlaybackPlan timedOutEmbed =
+            timedOut as TwitchOfficialEmbedPlaybackPlan;
+        expect(timedOutEmbed.fallbackErrorCode, 'timeout');
+        expect(timedOutEmbed.fallbackDetail, 'preset.luminous_eu:timeout');
+        expect(
+          TwitchText.fallbackNotice(
+            customEndpoint: false,
+            noEnabledEndpoint: false,
+            errorCode: timedOutEmbed.fallbackErrorCode,
+          ),
+          contains('timed out'),
+        );
+
+        final TwitchPlaybackPlan invalidPlaylist = await planTwitchPlayback(
+          source: TwitchPlaybackSource.proxyPreset,
+          hasEnabledCustomEndpoint: true,
+          resolve: () async => throw const TwitchException(
+            'endpoint_failed',
+            message: 'preset.luminous_eu:playlist_invalid',
+          ),
+        );
+        final TwitchOfficialEmbedPlaybackPlan invalidEmbed =
+            invalidPlaylist as TwitchOfficialEmbedPlaybackPlan;
+        expect(invalidEmbed.fallbackErrorCode, 'playlist_invalid');
+        expect(
+          TwitchText.fallbackNotice(
+            customEndpoint: false,
+            noEnabledEndpoint: false,
+            errorCode: invalidEmbed.fallbackErrorCode,
+          ),
+          contains('invalid playlist'),
+        );
+
+        final TwitchPlaybackPlan serverErr = await planTwitchPlayback(
+          source: TwitchPlaybackSource.proxyPreset,
+          hasEnabledCustomEndpoint: true,
+          resolve: () async => throw const TwitchException(
+            'endpoint_failed',
+            message: 'preset.luminous_eu:server_error:502',
+            status: 502,
+          ),
+        );
+        final TwitchOfficialEmbedPlaybackPlan serverEmbed =
+            serverErr as TwitchOfficialEmbedPlaybackPlan;
+        expect(serverEmbed.fallbackErrorCode, 'server_error');
+        expect(serverEmbed.fallbackHttpStatus, 502);
+        expect(
+          TwitchText.fallbackNotice(
+            customEndpoint: false,
+            noEnabledEndpoint: false,
+            errorCode: serverEmbed.fallbackErrorCode,
+            httpStatus: serverEmbed.fallbackHttpStatus,
+          ),
+          contains('HTTP 502'),
+        );
+      },
+    );
   });
 }

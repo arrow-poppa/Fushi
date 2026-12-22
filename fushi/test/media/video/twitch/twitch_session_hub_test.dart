@@ -1201,6 +1201,42 @@ void main() {
       );
     });
 
+    test('the core is told what may play now, not the stored switch: the '
+        'official player keeps it off', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(
+        prefs: <String, String>{
+          ..._withClientId,
+          kTwitchUseInternalApiKey: 'true',
+          kTwitchPlaybackSourceKey: '"officialPlayer"',
+        },
+        clientFactory: lend(client),
+      );
+      await rig.hub.prepare(rig.database);
+      expect(rig.hub.useInternalApi, isTrue);
+      expect(rig.hub.internalApiInUse, isFalse);
+      await rig.hub.ensureReady();
+      expect(
+        client.directPlayback,
+        isFalse,
+        reason: 'the switch is on, but the official player is chosen',
+      );
+
+      // Leaving the official player turns it on, going back turns it off.
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.automatic);
+      expect(client.directPlayback, isTrue);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
+      expect(client.directPlayback, isFalse);
+
+      // Turning the switch off or on while the official player is chosen
+      // leaves the core off.
+      await rig.hub.setUseInternalApi(false);
+      await rig.hub.setUseInternalApi(true);
+      expect(client.directPlayback, isFalse);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.customEndpoint);
+      expect(client.directPlayback, isTrue);
+    });
+
     test('a change made while the worker is configuring reaches it before it '
         'is ready', () async {
       final FakeHubClient client = FakeHubClient()

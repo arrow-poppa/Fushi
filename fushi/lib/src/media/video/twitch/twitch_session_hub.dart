@@ -706,7 +706,7 @@ class TwitchSessionHub extends ChangeNotifier {
         (prefs?.filter ?? const TwitchFilterSettings()).toConfig(),
       ),
     );
-    await attempt(() => client.setDirectPlayback(useInternalApi));
+    await attempt(() => _pushDirectPlayback(client));
     final bool wantActive = _providerOwners.isNotEmpty;
     await attempt(() async {
       await client.setProviderActive(wantActive);
@@ -717,6 +717,15 @@ class TwitchSessionHub extends ChangeNotifier {
     }
     return targetVersion;
   }
+
+  /// What the core is told about Twitch's internal API: [internalApiInUse], not
+  /// the stored switch. The switch alone is not the answer (with the official
+  /// player chosen nothing but Twitch's own embed may be contacted), and the
+  /// core must refuse by itself, not only because each caller here asks first.
+  /// Every change of either input ends in this call: the switch
+  /// ([setUseInternalApi]) and the playback source (the configuration pass).
+  Future<void> _pushDirectPlayback(TwitchClient client) =>
+      client.setDirectPlayback(internalApiInUse);
 
   Future<void> _reapplyConfig({bool clearIfEmpty = true}) async {
     _configVersion++;
@@ -969,7 +978,7 @@ class TwitchSessionHub extends ChangeNotifier {
       _configVersion++;
     } else {
       try {
-        await running.setDirectPlayback(prefs.useInternalApi);
+        await _pushDirectPlayback(running);
       } on TwitchException catch (e) {
         _configError ??= e.code;
         _configVersion++;

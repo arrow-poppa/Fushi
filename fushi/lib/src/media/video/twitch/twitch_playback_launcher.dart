@@ -11,9 +11,14 @@ import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 final RegExp _kChannelPattern = RegExp(r'^[a-z0-9_]{1,25}$');
+final RegExp _kVodIdPattern = RegExp(r'^[0-9]{1,20}$');
+final RegExp _kClipSlugPattern = RegExp(r'^[A-Za-z0-9_-]{1,128}$');
 
 /// Host of Twitch's official embedded player.
 const String kTwitchOfficialEmbedHost = 'player.twitch.tv';
+
+/// Host of Twitch's official embedded clip player.
+const String kTwitchOfficialClipsEmbedHost = 'clips.twitch.tv';
 
 /// Parent identifier passed to Twitch's embedded player in a top-level WebView.
 ///
@@ -22,8 +27,8 @@ const String kTwitchOfficialEmbedHost = 'player.twitch.tv';
 /// ancestor frame origin.
 const String kTwitchOfficialEmbedParent = 'fushi';
 
-/// Builds the official Twitch embedded player URL for [channel], or null when
-/// [channel] is not a valid Twitch login.
+/// Builds the official Twitch embedded live player URL for [channel], or null
+/// when [channel] is not a valid Twitch login.
 ///
 /// Never includes OAuth tokens, cookies, or user identifiers.
 Uri? twitchOfficialEmbedUri(String channel) {
@@ -36,11 +41,34 @@ Uri? twitchOfficialEmbedUri(String channel) {
   });
 }
 
+/// Builds the official Twitch embedded VOD player URL for [videoId], or null
+/// when [videoId] is not a valid numeric VOD identifier.
+Uri? twitchOfficialVodEmbedUri(String videoId) {
+  final String clean = videoId.trim();
+  if (!_kVodIdPattern.hasMatch(clean)) return null;
+  return Uri.https(kTwitchOfficialEmbedHost, '/', <String, String>{
+    'video': clean,
+    'muted': 'false',
+    'parent': kTwitchOfficialEmbedParent,
+  });
+}
+
+/// Builds the official Twitch embedded clip player URL for [clipId], or null
+/// when [clipId] is not a valid clip slug.
+Uri? twitchOfficialClipEmbedUri(String clipId) {
+  final String clean = clipId.trim();
+  if (!_kClipSlugPattern.hasMatch(clean)) return null;
+  return Uri.https(kTwitchOfficialClipsEmbedHost, '/embed', <String, String>{
+    'clip': clean,
+    'parent': kTwitchOfficialEmbedParent,
+  });
+}
+
 /// Whether the official embed WebView should allow navigating to [uri].
 ///
 /// Subframes are allowed so Twitch's player can load its scripts and media;
 /// top-level main-frame navigation stays confined to `https://player.twitch.tv`
-/// (and `about:blank` during teardown).
+/// and `https://clips.twitch.tv` (plus `about:blank` during teardown).
 bool twitchOfficialEmbedAllowsNavigation(
   Uri? uri, {
   required bool isForMainFrame,
@@ -48,8 +76,10 @@ bool twitchOfficialEmbedAllowsNavigation(
   if (!isForMainFrame) return true;
   if (uri == null) return false;
   if (uri.scheme == 'about' && uri.path == 'blank') return true;
+  final String host = uri.host.toLowerCase();
   return uri.scheme == 'https' &&
-      uri.host.toLowerCase() == kTwitchOfficialEmbedHost &&
+      (host == kTwitchOfficialEmbedHost ||
+          host == kTwitchOfficialClipsEmbedHost) &&
       uri.userInfo.isEmpty;
 }
 

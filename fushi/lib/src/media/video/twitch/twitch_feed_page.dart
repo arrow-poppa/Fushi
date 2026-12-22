@@ -1,7 +1,10 @@
 import 'dart:async';
 
+import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
+import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart'
+    show TwitchPlayerChannelInfo;
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
@@ -32,6 +35,8 @@ typedef TwitchPlay =
       String? broadcasterId,
       String? thumbnail,
       required String latencyProfile,
+      TwitchPlayerChannelInfo? channelInfo,
+      VoidCallback? onOpenChannel,
     });
 
 /// Only an explicit action on a Twitch link may leave the app.
@@ -134,10 +139,32 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
     if (mounted) await _activate();
   }
 
+  Future<void> _openChannelPage(
+    BuildContext from,
+    TwitchClient client,
+    String login,
+  ) async {
+    await Navigator.of(from).push(
+      adaptivePageRoute<void>(
+        context: from,
+        builder: (BuildContext _) => TwitchChannelPage(
+          login: login,
+          dataSource: ClientTwitchChannelDataSource(client),
+          onPlayLive: (BuildContext ctx, String ch, TwitchStream? stream) =>
+              _play(ctx, ch, stream),
+          sessionListenable: _hub,
+          isSessionActive: () => _hub.client == client && _hub.signedIn,
+          onOpenSettings: _settings,
+        ),
+      ),
+    );
+  }
+
   Future<void> _play(
     BuildContext from,
     String login, [
     TwitchStream? stream,
+    TwitchUser? profile,
   ]) async {
     final channel = login.trim().toLowerCase();
     if (!RegExp(r'^[a-z0-9_]{1,25}$').hasMatch(channel)) {
@@ -147,6 +174,16 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
     try {
       final client = await _hub.ensureReady();
       if (!mounted || !from.mounted || client != _hub.client) return;
+      final TwitchPlayerChannelInfo info = TwitchPlayerChannelInfo(
+        login: channel,
+        displayName: (stream?.userName ?? profile?.displayName ?? channel)
+            .trim(),
+        title: stream?.title ?? '',
+        category: stream?.gameName ?? '',
+        viewerCount: stream?.viewerCount,
+        avatarUrl: profile?.profileImageUrl ?? '',
+        isPartner: profile?.broadcasterType == 'partner',
+      );
       await widget.onPlay(
         from,
         client: client,
@@ -155,6 +192,14 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
         broadcasterId: stream?.userId,
         thumbnail: stream?.thumbnail(640, 360),
         latencyProfile: _hub.prefs!.latencyProfile,
+        channelInfo: info,
+        onOpenChannel: _hub.signedIn
+            ? () {
+                if (from.mounted) {
+                  unawaited(_openChannelPage(from, client, channel));
+                }
+              }
+            : null,
       );
     } catch (e) {
       if (mounted) {
@@ -395,7 +440,13 @@ class TwitchFeedTabs extends StatelessWidget {
   }
 }
 
-typedef _Play = Future<void> Function(BuildContext, String, [TwitchStream?]);
+typedef _Play =
+    Future<void> Function(
+      BuildContext,
+      String, [
+      TwitchStream?,
+      TwitchUser?,
+    ]);
 
 class _Catalog extends StatefulWidget {
   const _Catalog({
@@ -432,10 +483,17 @@ class _CatalogState extends State<_Catalog> {
     Navigator.of(context).push(
       adaptivePageRoute<void>(
         context: context,
-        builder: (_) => _Profile(
+        builder: (BuildContext _) => TwitchChannelPage(
           login: login,
-          client: widget.client,
-          onPlay: widget.onPlay,
+          dataSource: ClientTwitchChannelDataSource(widget.client),
+          onPlayLive: (BuildContext ctx, String ch, TwitchStream? stream) =>
+              widget.onPlay(ctx, ch, stream),
+          sessionListenable: TwitchSessionHub.instance,
+          isSessionActive: () {
+            final TwitchSessionHub hub = TwitchSessionHub.instance;
+            return hub.client == widget.client && hub.signedIn;
+          },
+          onOpenSettings: widget.settings,
         ),
       ),
     );
@@ -912,133 +970,6 @@ class _PagedState<T> extends State<_Paged<T>> {
       ),
     );
   }
-}
-
-class _Profile extends StatefulWidget {
-  const _Profile({
-    required this.login,
-    required this.client,
-    required this.onPlay,
-  });
-  final String login;
-  final TwitchClient client;
-  final _Play onPlay;
-  @override
-  State<_Profile> createState() => _ProfileState();
-}
-
-class _ProfileState extends State<_Profile> {
-  late Future<TwitchChannelProfile> profile = widget.client.channelProfile(
-    login: widget.login,
-  );
-  bool clips = false;
-  @override
-  Widget build(BuildContext context) => FushiPageScaffold(
-    title: widget.login,
-    extendBodyBehindHeader: false,
-    body: ListenableBuilder(
-      listenable: TwitchSessionHub.instance,
-      builder: (context, _) {
-        final hub = TwitchSessionHub.instance;
-        if (hub.client != widget.client || !hub.signedIn) {
-          return const Center(
-            child: Text('Session ended. Return to Twitch to sign in.'),
-          );
-        }
-        return FutureBuilder<TwitchChannelProfile>(
-          future: profile,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              return Center(
-                child: FushiTextButton(
-                  onPressed: () => setState(() {
-                    profile = widget.client.channelProfile(login: widget.login);
-                  }),
-                  child: Text('${describeTwitchError(snapshot.error!)} Retry'),
-                ),
-              );
-            }
-            final data = snapshot.data;
-            if (data == null) {
-              return Center(child: adaptiveIndicator(context: context));
-            }
-            final user = data.user;
-            final stream = data.stream;
-            return Column(
-              children: [
-                FushiListItem(
-                  title: Text(user.displayName),
-                  leading: SizedBox.square(
-                    dimension: 48,
-                    child: TwitchThumbnail(
-                      source: (_, _) => user.profileImageUrl,
-                    ),
-                  ),
-                  subtitle: Text(
-                    data.isLive
-                        ? 'Live · ${data.channel.title}'
-                        : 'Offline · ${user.description}',
-                  ),
-                  trailing: stream == null
-                      ? null
-                      : FushiIconButtonControl(
-                          tooltip: 'Play live',
-                          icon: const FushiIcon(FushiIcons.play),
-                          onPressed: () =>
-                              widget.onPlay(context, user.login, stream),
-                        ),
-                ),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    FushiFilterChip(
-                      label: const Text('VODs'),
-                      selected: !clips,
-                      onSelected: (_) => setState(() => clips = false),
-                    ),
-                    const SizedBox(width: 8),
-                    FushiFilterChip(
-                      label: const Text('Clips'),
-                      selected: clips,
-                      onSelected: (_) => setState(() => clips = true),
-                    ),
-                  ],
-                ),
-                Expanded(
-                  child: clips
-                      ? _Paged<TwitchClip>(
-                          key: ValueKey((user.id, true)),
-                          fetch: (cursor) => widget.client.clips(
-                            broadcasterId: user.id,
-                            cursor: cursor,
-                          ),
-                          item: _clipLink,
-                        )
-                      : _Paged<TwitchVod>(
-                          key: ValueKey((user.id, false)),
-                          fetch: (cursor) => widget.client.videos(
-                            userId: user.id,
-                            cursor: cursor,
-                          ),
-                          item: (v) => _ExternalLink(
-                            url: v.url,
-                            title: v.title,
-                            duration: v.duration,
-                            views: v.viewCount,
-                            thumbnail: (w, h) => v
-                                .thumbnail(w, h)
-                                .replaceAll('{%width}', '$w')
-                                .replaceAll('{%height}', '$h'),
-                          ),
-                        ),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    ),
-  );
 }
 
 class _ExternalLink extends StatefulWidget {

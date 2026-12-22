@@ -95,12 +95,34 @@ void main() {
       expect(uri.queryParameters.keys, <String>['channel', 'muted', 'parent']);
       expect(twitchOfficialEmbedUri(''), isNull);
       expect(twitchOfficialEmbedUri('bad/channel'), isNull);
+
+      final Uri? vod = twitchOfficialVodEmbedUri('223456789');
+      expect(vod, isNotNull);
+      expect(vod!.host, 'player.twitch.tv');
+      expect(vod.queryParameters['video'], '223456789');
+      expect(vod.queryParameters['parent'], kTwitchOfficialEmbedParent);
+      expect(twitchOfficialVodEmbedUri('not-a-number'), isNull);
+
+      final Uri? clip = twitchOfficialClipEmbedUri('BestMomentClip-123_ab');
+      expect(clip, isNotNull);
+      expect(clip!.host, 'clips.twitch.tv');
+      expect(clip.path, '/embed');
+      expect(clip.queryParameters['clip'], 'BestMomentClip-123_ab');
+      expect(clip.queryParameters['parent'], kTwitchOfficialEmbedParent);
+      expect(twitchOfficialClipEmbedUri('bad/clip'), isNull);
     });
 
-    test('confines top-level navigation to player.twitch.tv and allows subframes', () {
+    test('confines top-level navigation to player.twitch.tv and clips.twitch.tv and allows subframes', () {
       expect(
         twitchOfficialEmbedAllowsNavigation(
           Uri.parse('https://player.twitch.tv/?channel=demo&parent=fushi'),
+          isForMainFrame: true,
+        ),
+        isTrue,
+      );
+      expect(
+        twitchOfficialEmbedAllowsNavigation(
+          Uri.parse('https://clips.twitch.tv/embed?clip=Slug&parent=fushi'),
           isForMainFrame: true,
         ),
         isTrue,

@@ -452,6 +452,31 @@ void main() {
       },
     );
 
+    test(
+      'channelPage returns coarse-grained channel data and degrades 404 schedule cleanly',
+      () async {
+        final twitch = await _Twitch.start();
+        final client = await _newClient(twitch, _Vault());
+        await _signIn(client);
+
+        final data = await client.channelPage(login: 'somechannel');
+        expect(data.user.login, 'somechannel');
+        expect(data.channel.broadcasterId, '100');
+        expect(data.isLive, isTrue);
+        expect(data.stream?.viewerCount, 1234);
+        expect(data.followerCount, 2500000);
+        expect(data.following?.following, isTrue);
+        expect(data.followScopeMissing, isFalse);
+        expect(data.recentVideos.single.id, 'v1');
+        expect(data.featuredClips.single.isFeatured, isTrue);
+        expect(data.categories.single.name, 'Just Chatting');
+        expect(data.schedule, isEmpty);
+
+        final emptySchedule = await client.schedule('100');
+        expect(emptySchedule.items, isEmpty);
+      },
+    );
+
     test('an error message never contains a token-like value', () async {
       final twitch = await _Twitch.start();
       final client = await _newClient(twitch, _Vault());
@@ -2042,6 +2067,106 @@ final class _Twitch {
           },
         ],
         'pagination': {'cursor': 'next-page'},
+      });
+    };
+    routes['GET /helix/channels'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 200, {
+        'data': [
+          {
+            'broadcaster_id': '100',
+            'broadcaster_login': 'somechannel',
+            'broadcaster_name': 'SomeChannel',
+            'broadcaster_language': 'en',
+            'game_id': '509658',
+            'game_name': 'Just Chatting',
+            'title': 'Hello',
+            'delay': 0,
+            'tags': ['English'],
+          },
+        ],
+      });
+    };
+    routes['GET /helix/channels/followed'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 200, {
+        'data': [
+          {
+            'broadcaster_id': '100',
+            'followed_at': '2024-05-01T00:00:00Z',
+          },
+        ],
+      });
+    };
+    routes['GET /helix/channels/followers'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 200, {'total': 2500000, 'data': []});
+    };
+    routes['GET /helix/videos'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 200, {
+        'data': [
+          {
+            'id': 'v1',
+            'user_id': '100',
+            'user_login': 'somechannel',
+            'user_name': 'SomeChannel',
+            'title': 'Past stream',
+            'duration': '2h10m5s',
+            'view_count': 4200,
+            'url': 'https://www.twitch.tv/videos/v1',
+            'thumbnail_url':
+                'https://static-cdn.jtvnw.net/cf_vods/v1-{width}x{height}.jpg',
+            'type': 'archive',
+          },
+        ],
+        'pagination': {},
+      });
+    };
+    routes['GET /helix/clips'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 200, {
+        'data': [
+          {
+            'id': 'FeaturedClip1',
+            'url': 'https://clips.twitch.tv/FeaturedClip1',
+            'embed_url': 'https://clips.twitch.tv/embed?clip=FeaturedClip1',
+            'broadcaster_id': '100',
+            'broadcaster_name': 'SomeChannel',
+            'creator_id': '77',
+            'creator_name': 'Clipper',
+            'game_id': '509658',
+            'language': 'en',
+            'title': 'Big moment',
+            'view_count': 5500,
+            'thumbnail_url':
+                'https://clips-media-assets2.twitch.tv/clip1.jpg',
+            'duration': 28.0,
+            'is_featured': true,
+          },
+        ],
+        'pagination': {},
+      });
+    };
+    routes['GET /helix/games'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 200, {
+        'data': [
+          {
+            'id': '509658',
+            'name': 'Just Chatting',
+            'box_art_url':
+                'https://static-cdn.jtvnw.net/ttv-boxart/509658-{width}x{height}.jpg',
+          },
+        ],
+      });
+    };
+    routes['GET /helix/schedule'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      return _reply(response, 404, {
+        'error': 'Not Found',
+        'status': 404,
+        'message': 'segments were not found',
       });
     };
     routes['POST /helix/chat/messages'] = (seen, response) {

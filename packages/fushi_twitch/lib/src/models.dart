@@ -6,6 +6,8 @@ _Json _asJson(Object? value) =>
     value is Map ? value.cast<String, dynamic>() : <String, dynamic>{};
 Iterable<_Json> _rows(Object? value) =>
     (value as List? ?? const []).whereType<Map>().map(_asJson);
+List<T> _list<T>(Object? value, T Function(_Json) parse) =>
+    List<T>.unmodifiable(_rows(value).map(parse));
 String _s(Object? value, [String fallback = '']) =>
     value is String ? value : (value == null ? fallback : value.toString());
 String? _so(Object? value) =>
@@ -360,7 +362,8 @@ final class TwitchClip {
       duration = Duration(
         milliseconds: ((_do(data['durationSeconds']) ?? 0) * 1000).round(),
       ),
-      vodOffset = _io(data['vodOffset']);
+      vodOffset = _io(data['vodOffset']),
+      isFeatured = _b(data['isFeatured']);
   final String id, url, embedUrl, broadcasterId, broadcasterName, creatorId;
   final String creatorName, gameId, language, title, thumbnailUrl;
   final String? videoId;
@@ -368,6 +371,53 @@ final class TwitchClip {
   final DateTime? createdAt;
   final Duration duration;
   final int? vodOffset;
+  final bool isFeatured;
+}
+
+final class TwitchScheduleSegment {
+  TwitchScheduleSegment.fromJson(Map<String, dynamic> data)
+    : id = _s(data['id']),
+      startTime = _date(data['startTime']),
+      endTime = _date(data['endTime']),
+      title = _s(data['title']),
+      canceledUntil = _date(data['canceledUntil']),
+      categoryId = _s(data['categoryId']),
+      categoryName = _s(data['categoryName']),
+      isRecurring = _b(data['isRecurring']);
+  final String id, title, categoryId, categoryName;
+  final DateTime? startTime, endTime, canceledUntil;
+  final bool isRecurring;
+}
+
+final class TwitchChannelPageData {
+  TwitchChannelPageData.fromJson(Map<String, dynamic> data)
+    : user = TwitchUser.fromJson(_asJson(data['user'])),
+      channel = TwitchChannel.fromJson(_asJson(data['channel'])),
+      stream = data['stream'] is Map
+          ? TwitchStream.fromJson(_asJson(data['stream']))
+          : null,
+      isLive = _b(data['isLive']),
+      following = data['following'] is Map
+          ? FollowRelation.fromJson(_asJson(data['following']))
+          : null,
+      followScopeMissing = _b(data['followScopeMissing']),
+      followerCount = _io(data['followerCount']),
+      recentVideos = _list(data['recentVideos'], TwitchVod.fromJson),
+      featuredClips = _list(data['featuredClips'], TwitchClip.fromJson),
+      categories = _list(data['categories'], TwitchCategory.fromJson),
+      schedule = _list(data['schedule'], TwitchScheduleSegment.fromJson);
+
+  final TwitchUser user;
+  final TwitchChannel channel;
+  final TwitchStream? stream;
+  final bool isLive;
+  final FollowRelation? following;
+  final bool followScopeMissing;
+  final int? followerCount;
+  final List<TwitchVod> recentVideos;
+  final List<TwitchClip> featuredClips;
+  final List<TwitchCategory> categories;
+  final List<TwitchScheduleSegment> schedule;
 }
 
 final class SendChatResult {

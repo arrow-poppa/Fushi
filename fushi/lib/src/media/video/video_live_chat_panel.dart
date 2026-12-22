@@ -89,6 +89,7 @@ class VideoLiveChatPanel extends StatefulWidget {
     this.hitTester,
     this.lookupHighlightOf,
     this.onSelection,
+    this.headerBanner,
     this.fontSize = 14,
     this.fontFamily,
     super.key,
@@ -96,6 +97,10 @@ class VideoLiveChatPanel extends StatefulWidget {
 
   final VideoLiveChatController chat;
   final void Function(LiveChatEntry, int, int, Rect)? onSelection;
+
+  /// Optional compact header widget placed above the chat stream (used by
+  /// Twitch to display the tappable channel bar without altering YouTube chat).
+  final Widget? headerBanner;
 
   /// 点消息第 [graphemeIndex] 个字位查词；[charRect] 是被点字符的全局矩形。
   final void Function(LiveChatEntry message, int graphemeIndex, Rect charRect)
@@ -406,6 +411,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             _buildHeader(context, cs),
+            if (widget.headerBanner != null) widget.headerBanner!,
             if (widget.chat.gap)
               const Text(
                 '… Some chat messages may be missing …',

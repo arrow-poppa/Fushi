@@ -365,6 +365,7 @@ import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart' show TwitchClient;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
@@ -1054,6 +1055,8 @@ Future<void> playTwitchLive(
   String? broadcasterId,
   String? thumbnail,
   required String latencyProfile,
+  TwitchPlayerChannelInfo? channelInfo,
+  VoidCallback? onOpenChannel,
 }) async {
   if (!isTwitchSourcesAvailable) return;
   final NavigatorState navigator = Navigator.of(context);
@@ -1066,6 +1069,13 @@ Future<void> playTwitchLive(
   Future<void> ensureSession() => hub.ensurePlayerSession(client);
   final bool canReadChat =
       client.authenticated && client.auth.scopes.contains('user:read:chat');
+  final TwitchPlayerChannelInfo resolvedInfo =
+      channelInfo ??
+      TwitchPlayerChannelInfo(
+        login: channel,
+        displayName: channel,
+        title: title,
+      );
 
   final TwitchPlaybackPlan plan = await planTwitchPlayback(
     source: source,
@@ -1098,6 +1108,8 @@ Future<void> playTwitchLive(
                 ),
                 channel: channel,
                 position: position,
+                channelInfo: resolvedInfo,
+                onOpenChannel: onOpenChannel,
               )
             : null,
       );
@@ -1125,6 +1137,8 @@ Future<void> playTwitchLive(
               ),
               channel: channel,
               position: livePosition,
+              channelInfo: resolvedInfo,
+              onOpenChannel: onOpenChannel,
             )
           : null;
       final String? notice = plan.isFallback
@@ -1144,6 +1158,8 @@ Future<void> playTwitchLive(
               chat: chat,
               ownsChat: true,
               fallbackNotice: notice,
+              channelInfo: resolvedInfo,
+              onOpenChannel: onOpenChannel,
               onChatLookup: (LiveChatLookup lookup, Rect charRect) {
                 FloatingLyricLookupNotifier.instance.requestLookup(
                   lookup.term,

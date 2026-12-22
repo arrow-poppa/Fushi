@@ -177,14 +177,39 @@ final class ClientChatTransport implements TwitchChatTransport {
   }
 }
 
+/// Compact channel metadata attached to Twitch chat/player surfaces.
+final class TwitchPlayerChannelInfo {
+  const TwitchPlayerChannelInfo({
+    required this.login,
+    required this.displayName,
+    this.title = '',
+    this.category = '',
+    this.viewerCount,
+    this.avatarUrl = '',
+    this.isPartner = false,
+  });
+
+  final String login;
+  final String displayName;
+  final String title;
+  final String category;
+  final int? viewerCount;
+  final String avatarUrl;
+  final bool isPartner;
+}
+
 final class TwitchLiveChatController extends VideoLiveChatController {
   TwitchLiveChatController({
     required this.transport,
     required this.channel,
     required this.position,
+    this.channelInfo,
+    this.onOpenChannel,
   });
   final TwitchChatTransport transport;
   final String channel;
+  final TwitchPlayerChannelInfo? channelInfo;
+  final VoidCallback? onOpenChannel;
   int? _refreshing;
   @override
   String? contextTitle;

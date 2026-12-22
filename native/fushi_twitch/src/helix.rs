@@ -215,10 +215,12 @@ impl Helix {
             "search_channels" => self.search_channels(ctx, req).await,
             "search_categories" => self.search_categories(ctx, req).await,
             "channel_profile" => self.channel_profile(ctx, req).await,
+            "channel_page" => self.channel_page(ctx, req).await,
             "follow_status" => self.follow_status(ctx, req).await,
             "follow" | "unfollow" => Err(unsupported_follow()),
             "videos" => self.videos(ctx, req).await,
             "clips" => self.clips(ctx, req).await,
+            "schedule" => self.schedule(ctx, req).await,
             "send_chat_message" => self.send_chat_message(ctx, req).await,
             _ => return None,
         };
@@ -358,6 +360,184 @@ impl Helix {
         }))
     }
 
+    /// Coarse-grained channel page query returning user, channel metadata, live
+    /// stream, follower total, follow relationship, recent videos, featured
+    /// clips, streamed categories with box art, and upcoming schedule in one
+    /// FFI round-trip. Optional sections degrade cleanly instead of failing the
+    /// whole page.
+    async fn channel_page(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let mut query = Query::new();
+        match (optional_channel(req, "login")?, get_str(req, "id")) {
+            (Some(login), _) => {
+                query.add("login", login);
+            }
+            (None, Some(id)) if valid_id(&id) => {
+                query.add("id", id);
+            }
+            _ => return Err(invalid("a valid login or id is required")),
+        }
+        let users = self.get(ctx, "/users", &query.0).await?;
+        let user = users["data"]
+            .get(0)
+            .cloned()
+            .ok_or_else(|| TwError::new(code::NOT_FOUND))?;
+        let broadcaster_id = user["id"].as_str().unwrap_or("").to_string();
+        if !valid_id(&broadcaster_id) {
+            return Err(TwError::new(code::NOT_FOUND));
+        }
+
+        let mut channel_query = Query::new();
+        channel_query.add("broadcaster_id", broadcaster_id.clone());
+        let channel_resp = self.get(ctx, "/channels", &channel_query.0).await?;
+        let channel_row = channel_resp["data"].get(0).unwrap_or(&Value::Null);
+
+        let mut stream_query = Query::new();
+        stream_query.add("user_id", broadcaster_id.clone());
+        let stream_resp = self.get(ctx, "/streams", &stream_query.0).await?;
+        let live = stream_resp["data"].get(0).map(norm_stream);
+
+        let (following, follow_scope_missing) =
+            if get_bool(req, "includeFollow") == Some(true) && self.auth.user_id().is_some() {
+                match self.follow_relation(ctx, &broadcaster_id).await {
+                    Ok(relation) => (Some(relation), false),
+                    Err(err) if matches!(err.code, code::UNAUTHORIZED | code::FORBIDDEN) => {
+                        (None, true)
+                    }
+                    Err(_) => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+
+        let mut followers_query = Query::new();
+        followers_query
+            .add("broadcaster_id", broadcaster_id.clone())
+            .add("first", "1");
+        let follower_count = match self.get(ctx, "/channels/followers", &followers_query.0).await {
+            Ok(resp) => resp.get("total").and_then(Value::as_i64),
+            Err(_) => None,
+        };
+
+        let mut videos_query = Query::new();
+        videos_query
+            .add("user_id", broadcaster_id.clone())
+            .add("first", "10")
+            .add("type", "archive");
+        let recent_videos = match self.get(ctx, "/videos", &videos_query.0).await {
+            Ok(resp) => rows(&resp, norm_video),
+            Err(_) => Vec::new(),
+        };
+
+        let mut featured_query = Query::new();
+        featured_query
+            .add("broadcaster_id", broadcaster_id.clone())
+            .add("first", "10")
+            .add("is_featured", "true");
+        let mut featured_clips = match self.get(ctx, "/clips", &featured_query.0).await {
+            Ok(resp) => rows(&resp, norm_clip),
+            Err(_) => Vec::new(),
+        };
+        if featured_clips.is_empty() {
+            let mut clips_query = Query::new();
+            clips_query
+                .add("broadcaster_id", broadcaster_id.clone())
+                .add("first", "10");
+            if let Ok(resp) = self.get(ctx, "/clips", &clips_query.0).await {
+                featured_clips = rows(&resp, norm_clip);
+            }
+        }
+
+        let mut game_ids: Vec<String> = Vec::new();
+        let mut push_game = |candidate: &str| {
+            if !candidate.is_empty()
+                && valid_id(candidate)
+                && !game_ids.iter().any(|existing| existing == candidate)
+                && game_ids.len() < 10
+            {
+                game_ids.push(candidate.to_string());
+            }
+        };
+        if let Some(gid) = live
+            .as_ref()
+            .and_then(|s| s.get("gameId"))
+            .and_then(Value::as_str)
+        {
+            push_game(gid);
+        }
+        if let Some(gid) = channel_row.get("game_id").and_then(Value::as_str) {
+            push_game(gid);
+        }
+        for clip in &featured_clips {
+            if let Some(gid) = clip.get("gameId").and_then(Value::as_str) {
+                push_game(gid);
+            }
+        }
+        let categories = if game_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut games_query = Query::new();
+            games_query.multi("id", &game_ids);
+            match self.get(ctx, "/games", &games_query.0).await {
+                Ok(resp) => rows(&resp, norm_category),
+                Err(_) => Vec::new(),
+            }
+        };
+
+        let mut schedule_query = Query::new();
+        schedule_query
+            .add("broadcaster_id", broadcaster_id)
+            .add("first", "10");
+        let schedule = match self.get(ctx, "/schedule", &schedule_query.0).await {
+            Ok(resp) => resp["data"]["segments"]
+                .as_array()
+                .map(|list| list.iter().map(norm_schedule_segment).collect())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        Ok(json!({
+            "user": norm_user(&user),
+            "channel": norm_channel(channel_row),
+            "stream": live,
+            "isLive": live.is_some(),
+            "following": following,
+            "followScopeMissing": follow_scope_missing,
+            "followerCount": follower_count,
+            "recentVideos": recent_videos,
+            "featuredClips": featured_clips,
+            "categories": categories,
+            "schedule": schedule,
+        }))
+    }
+
+    async fn schedule(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let broadcaster = get_str(req, "broadcasterId")
+            .filter(|id| valid_id(id))
+            .ok_or_else(|| invalid("broadcasterId is required"))?;
+        let mut query = Query::new();
+        query
+            .add("broadcaster_id", broadcaster)
+            .add("first", first(req))
+            .opt("after", cursor(req)?);
+        match self.get(ctx, "/schedule", &query.0).await {
+            Ok(response) => {
+                let items: Vec<Value> = response["data"]["segments"]
+                    .as_array()
+                    .map(|list| list.iter().map(norm_schedule_segment).collect())
+                    .unwrap_or_default();
+                Ok(json!({
+                    "items": items,
+                    "cursor": response["pagination"].get("cursor").and_then(Value::as_str),
+                }))
+            }
+            Err(error) if error.code == code::NOT_FOUND => Ok(json!({
+                "items": [],
+                "cursor": null,
+            })),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn follow_relation(&self, ctx: &Ctx, broadcaster_id: &str) -> TwResult<Value> {
         let user_id = self.self_id()?;
         let mut query = Query::new();
@@ -435,6 +615,9 @@ impl Helix {
             .opt("after", cursor(req)?)
             .opt("started_at", timestamp(req, "startedAt")?)
             .opt("ended_at", timestamp(req, "endedAt")?);
+        if let Some(featured) = get_bool(req, "isFeatured") {
+            query.add("is_featured", if featured { "true" } else { "false" });
+        }
         let response = self.get(ctx, "/clips", &query.0).await?;
         Ok(page(&response, norm_clip))
     }
@@ -748,6 +931,21 @@ pub fn norm_clip(v: &Value) -> Value {
         "thumbnailUrl": thumbnail_template(&vs(v, "thumbnail_url")),
         "durationSeconds": v.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
         "vodOffset": v.get("vod_offset").and_then(Value::as_i64),
+        "isFeatured": vb(v, "is_featured"),
+    })
+}
+
+pub fn norm_schedule_segment(v: &Value) -> Value {
+    let cat = v.get("category").filter(|c| !c.is_null());
+    json!({
+        "id": vs(v, "id"),
+        "startTime": vo(v, "start_time"),
+        "endTime": vo(v, "end_time"),
+        "title": vs(v, "title"),
+        "canceledUntil": vo(v, "canceled_until"),
+        "categoryId": cat.map(|c| vs(c, "id")).unwrap_or_default(),
+        "categoryName": cat.map(|c| vs(c, "name")).unwrap_or_default(),
+        "isRecurring": vb(v, "is_recurring"),
     })
 }
 
@@ -974,10 +1172,52 @@ mod tests {
             .unwrap();
         assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
         let result = helix
+            .dispatch(&ctx, "channel_page", &json!({"login": "a/b"}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_CHANNEL);
+        let result = helix
+            .dispatch(&ctx, "channel_page", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+        let result = helix
+            .dispatch(&ctx, "schedule", &json!({"broadcasterId": "../x"}))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+        let result = helix
             .dispatch(&ctx, "search_channels", &json!({}))
             .await
             .unwrap();
         assert_eq!(result.unwrap_err().code, code::INVALID_REQUEST);
+    }
+
+    #[test]
+    fn schedule_segment_and_featured_clip_normalize_cleanly() {
+        let segment = norm_schedule_segment(&json!({
+            "id": "seg1",
+            "start_time": "2026-12-23T18:00:00Z",
+            "end_time": "2026-12-23T21:00:00Z",
+            "title": "Evening stream",
+            "canceled_until": null,
+            "category": {"id": "509658", "name": "Just Chatting"},
+            "is_recurring": true,
+        }));
+        assert_eq!(segment["id"], "seg1");
+        assert_eq!(segment["title"], "Evening stream");
+        assert_eq!(segment["categoryId"], "509658");
+        assert_eq!(segment["categoryName"], "Just Chatting");
+        assert_eq!(segment["isRecurring"], true);
+
+        let clip = norm_clip(&json!({
+            "id": "ClipSlug",
+            "title": "Highlight",
+            "is_featured": true,
+            "view_count": 5500,
+        }));
+        assert_eq!(clip["isFeatured"], true);
+        assert_eq!(clip["viewCount"], 5500);
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show FontLoader;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/focus/fushi_focus_controller.dart';
+import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
@@ -318,4 +319,170 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
       });
     }
   }
+
+  for (final brightness in Brightness.values) {
+    testWidgets('Twitch channel ${brightness.name}', (tester) async {
+      tester.view.devicePixelRatio = 2;
+      tester.view.physicalSize = const Size(720, 1600);
+      addTearDown(tester.view.reset);
+
+      final TwitchChannelPageData channelData = TwitchChannelPageData.fromJson({
+        'user': {
+          'id': '0',
+          'login': 'nordlicht',
+          'displayName': 'nordlicht',
+          'broadcasterType': 'partner',
+          'description': 'Evening walks, photography & language chats.',
+          'profileImageUrl': '',
+          'offlineImageUrl': '',
+          'createdAt': '2020-05-01T00:00:00Z',
+        },
+        'channel': {
+          'broadcasterId': '0',
+          'broadcasterLogin': 'nordlicht',
+          'broadcasterName': 'nordlicht',
+          'language': 'de',
+          'gameId': '509658',
+          'gameName': 'Travel & Outdoors',
+          'title': 'Night walk through the old town and the Christmas markets',
+          'tags': ['German', 'Berlin', 'NightWalk'],
+        },
+        'stream': {
+          'id': 's0',
+          'userId': '0',
+          'userLogin': 'nordlicht',
+          'userName': 'nordlicht',
+          'gameId': '509658',
+          'gameName': 'Travel & Outdoors',
+          'title': 'Night walk through the old town and the Christmas markets',
+          'viewerCount': 26600,
+          'language': 'de',
+          'thumbnailUrl': '',
+        },
+        'isLive': true,
+        'following': {'following': true},
+        'followerCount': 1420000,
+        'recentVideos': [
+          {
+            'id': '1001',
+            'userId': '0',
+            'userLogin': 'nordlicht',
+            'userName': 'nordlicht',
+            'title': 'Winter evening stroll · Full VOD',
+            'durationSeconds': 9800,
+            'viewCount': 48200,
+            'url': 'https://www.twitch.tv/videos/1001',
+            'thumbnailUrl': '',
+          },
+          {
+            'id': '1002',
+            'userId': '0',
+            'userLogin': 'nordlicht',
+            'userName': 'nordlicht',
+            'title': 'Cafe Q&A & street lenses',
+            'durationSeconds': 3200,
+            'viewCount': 19400,
+            'url': 'https://www.twitch.tv/videos/1002',
+            'thumbnailUrl': '',
+          },
+        ],
+        'featuredClips': [
+          {
+            'id': 'ClipA',
+            'title': 'Snowfall over the square',
+            'creatorName': 'MiraLive',
+            'viewCount': 15200,
+            'durationSeconds': 28.0,
+            'url': 'https://clips.twitch.tv/ClipA',
+            'thumbnailUrl': '',
+            'isFeatured': true,
+          },
+          {
+            'id': 'ClipB',
+            'title': 'Street musician duet',
+            'creatorName': 'MarcoStudio',
+            'viewCount': 8900,
+            'durationSeconds': 19.0,
+            'url': 'https://clips.twitch.tv/ClipB',
+            'thumbnailUrl': '',
+            'isFeatured': true,
+          },
+        ],
+        'categories': [
+          {'id': '1', 'name': 'Travel & Outdoors', 'boxArtUrl': ''},
+          {'id': '2', 'name': 'Just Chatting', 'boxArtUrl': ''},
+          {'id': '3', 'name': 'Photography', 'boxArtUrl': ''},
+        ],
+        'schedule': [],
+      });
+
+      const key = ValueKey('channel-capture');
+      final scheme = buildFushiColorScheme(
+        seedColor: kFushiDefaultSeed,
+        brightness: brightness,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: buildFushiThemeData(
+            scheme: scheme,
+            textTheme: FushiTypeScale.buildTextTheme(
+              const TextStyle(fontFamily: 'FeedPreview'),
+            ),
+          ).copyWith(platform: TargetPlatform.android),
+          home: RepaintBoundary(
+            key: key,
+            child: FushiFocusRoot(
+              child: TwitchChannelPage(
+                gate: () => true,
+                login: 'nordlicht',
+                dataSource: _PreviewChannelDataSource(channelData),
+                onPlayLive: (_, _, _) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(key),
+      );
+      await tester.runAsync(() async {
+        final image = await boundary.toImage(pixelRatio: 2);
+        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+        image.dispose();
+        final file = File('build/twitch-feed/channel-${brightness.name}.png');
+        file.parent.createSync(recursive: true);
+        file.writeAsBytesSync(bytes!.buffer.asUint8List());
+      });
+    });
+  }
+}
+
+final class _PreviewChannelDataSource implements TwitchChannelDataSource {
+  const _PreviewChannelDataSource(this._data);
+  final TwitchChannelPageData _data;
+
+  @override
+  bool get hasFollowScope => true;
+  @override
+  Future<TwitchChannelPageData> loadChannelPage(String login) async => _data;
+  @override
+  Future<TwitchPage<TwitchVod>> videos(String userId, {String? cursor}) async =>
+      TwitchPage(_data.recentVideos, null);
+  @override
+  Future<TwitchPage<TwitchClip>> clips(
+    String broadcasterId, {
+    String? cursor,
+  }) async => TwitchPage(_data.featuredClips, null);
+  @override
+  Future<TwitchPage<TwitchScheduleSegment>> schedule(
+    String broadcasterId, {
+    String? cursor,
+  }) async => TwitchPage(_data.schedule, null);
+  @override
+  Future<void> follow(String broadcasterId) async {}
+  @override
+  Future<void> unfollow(String broadcasterId) async {}
 }

@@ -273,9 +273,19 @@ extension _VideoLiveChat on _VideoFushiPageState {
     VoidCallback? onClose,
     Key? key,
   }) {
+    final Widget? channelHeader =
+        chat is TwitchLiveChatController && chat.channelInfo != null
+        ? TwitchThemeScope(
+            child: TwitchPlayerChannelHeader(
+              info: chat.channelInfo!,
+              onTap: chat.onOpenChannel,
+            ),
+          )
+        : null;
     return VideoLiveChatPanel(
       key: key,
       chat: chat,
+      headerBanner: channelHeader,
       onLookup: _handleLiveChatLookup,
       onSelection: (message, start, end, rect) =>
           _handleLiveChatLookup(message, start, rect, end: end),

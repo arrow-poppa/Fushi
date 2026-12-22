@@ -18,7 +18,10 @@ import 'dart:async';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart'
+    show TwitchPlayerChannelInfo;
 import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
+import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
@@ -50,6 +53,125 @@ typedef TwitchEmbedWebViewBuilder =
 typedef TwitchEmbedChatLookup =
     void Function(LiveChatLookup lookup, Rect charRect);
 
+/// Compact Twitch-style channel bar that opens the channel page on tap.
+class TwitchPlayerChannelHeader extends StatelessWidget {
+  const TwitchPlayerChannelHeader({
+    super.key,
+    required this.info,
+    this.onTap,
+  });
+
+  final TwitchPlayerChannelInfo info;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final TwitchPalette palette = TwitchPalette.of(context);
+    final int? viewers = info.viewerCount;
+    final String meta = <String>[
+      if (info.category.isNotEmpty) info.category,
+      if (viewers != null)
+        '${twitchFormatCompactCount(context, viewers)} viewers',
+    ].join(' · ');
+    return DecoratedBox(
+      key: const ValueKey<String>('twitch-player-channel-header'),
+      decoration: BoxDecoration(
+        color: palette.surface,
+        border: Border(bottom: BorderSide(color: palette.border, width: 0.5)),
+      ),
+      child: FushiPlainButton(
+        onPressed: onTap,
+        borderRadius: BorderRadius.zero,
+        semanticLabel: 'Open ${info.displayName} channel',
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: <Widget>[
+              ClipOval(
+                child: SizedBox.square(
+                  dimension: 36,
+                  child: TwitchThumbnail(
+                    source: (_, _) => info.avatarUrl,
+                    placeholder: ColoredBox(
+                      color: palette.surfaceButton,
+                      child: Center(
+                        child: Text(
+                          info.displayName.isEmpty
+                              ? '?'
+                              : info.displayName.characters.first.toUpperCase(),
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            color: palette.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Flexible(
+                          child: Text(
+                            info.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: palette.textPrimary,
+                            ),
+                          ),
+                        ),
+                        if (info.isPartner) ...<Widget>[
+                          const SizedBox(width: 4),
+                          const TwitchVerifiedBadge(size: 14),
+                        ],
+                      ],
+                    ),
+                    if (info.title.isNotEmpty)
+                      Text(
+                        info.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                    if (meta.isNotEmpty)
+                      Text(
+                        meta,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (onTap != null) ...<Widget>[
+                const SizedBox(width: 6),
+                FushiIcon(
+                  FushiIcons.chevronRight,
+                  size: 18,
+                  color: palette.textSecondary,
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class TwitchEmbedPlayerPage extends StatefulWidget {
   const TwitchEmbedPlayerPage({
     super.key,
@@ -58,6 +180,10 @@ class TwitchEmbedPlayerPage extends StatefulWidget {
     this.chat,
     this.ownsChat = true,
     this.fallbackNotice,
+    this.channelInfo,
+    this.onOpenChannel,
+    this.embedUriOverride,
+    this.externalUriOverride,
     this.onChatLookup,
     this.lookupClosed,
     this.webViewBuilder,
@@ -73,6 +199,17 @@ class TwitchEmbedPlayerPage extends StatefulWidget {
   /// Optional plain-language notice shown when playback fell back from a proxy
   /// preset or custom endpoint to the official Twitch player.
   final String? fallbackNotice;
+
+  /// Optional compact channel bar shown with the player/chat; tapping calls
+  /// [onOpenChannel].
+  final TwitchPlayerChannelInfo? channelInfo;
+  final VoidCallback? onOpenChannel;
+
+  /// Optional override embed URI (used for VODs and Clips).
+  final Uri? embedUriOverride;
+
+  /// Optional override external Twitch URI (used for VODs and Clips).
+  final Uri? externalUriOverride;
 
   /// Optional lookup handler wiring live chat taps/selections into Fushi's
   /// shared dictionary lookup & Anki mining popup.
@@ -160,9 +297,11 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
   }
 
   Future<void> _openExternal() async {
-    final Uri? uri = Uri.tryParse(
-      'https://www.twitch.tv/${widget.channel.trim().toLowerCase()}',
-    );
+    final Uri? uri =
+        widget.externalUriOverride ??
+        Uri.tryParse(
+          'https://www.twitch.tv/${widget.channel.trim().toLowerCase()}',
+        );
     if (uri == null || uri.scheme != 'https') return;
     final Future<bool> Function(Uri)? override = widget.onOpenExternal;
     if (override != null) {
@@ -328,10 +467,15 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
   }
 
   Widget _buildThemed(BuildContext context) {
-    final Uri? embedUri = twitchOfficialEmbedUri(widget.channel);
+    final Uri? embedUri =
+        widget.embedUriOverride ?? twitchOfficialEmbedUri(widget.channel);
     final VideoLiveChatController? chat = widget.chat;
     final ThemeData theme = Theme.of(context);
     final Widget? banner = _buildFallbackBanner();
+    final TwitchPlayerChannelInfo? info = widget.channelInfo;
+    final Widget? channelBar = info == null
+        ? null
+        : TwitchPlayerChannelHeader(info: info, onTap: widget.onOpenChannel);
 
     return FushiPageScaffold(
       title: widget.title.isNotEmpty ? widget.title : widget.channel,
@@ -378,6 +522,8 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                     children: <Widget>[
                       if (banner != null) banner,
                       Expanded(child: _buildPlayerSurface(context, embedUri)),
+                      if (channelBar != null && (chat == null || !_chatVisible))
+                        channelBar,
                     ],
                   );
                   if (chat == null) return playerColumn;
@@ -388,15 +534,23 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                     curve: FushiMotion.standard,
                     gapColor: theme.colorScheme.surfaceContainerLow,
                     content: playerColumn,
-                    builder: (BuildContext _) => _buildChatPanel(
-                      context,
-                      chat: chat,
-                      width: chatWidth,
-                      safeInsets: EdgeInsets.only(
-                        right: padding.right,
-                        bottom: padding.bottom,
-                      ),
-                      onClose: () => setState(() => _chatVisible = false),
+                    builder: (BuildContext _) => Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        if (channelBar != null) channelBar,
+                        Expanded(
+                          child: _buildChatPanel(
+                            context,
+                            chat: chat,
+                            width: chatWidth,
+                            safeInsets: EdgeInsets.only(
+                              right: padding.right,
+                              bottom: padding.bottom,
+                            ),
+                            onClose: () => setState(() => _chatVisible = false),
+                          ),
+                        ),
+                      ],
                     ),
                   );
                 }
@@ -408,6 +562,7 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                       aspectRatio: 16 / 9,
                       child: _buildPlayerSurface(context, embedUri),
                     ),
+                    if (channelBar != null) channelBar,
                     if (chat != null && _chatVisible)
                       Expanded(
                         child: _buildChatPanel(
@@ -417,7 +572,7 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                           safeInsets: EdgeInsets.only(bottom: padding.bottom),
                         ),
                       )
-                    else if (chat == null)
+                    else if (chat == null && widget.embedUriOverride == null)
                       Expanded(child: _buildSignedOutChatHint(context)),
                   ],
                 );

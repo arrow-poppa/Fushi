@@ -870,6 +870,29 @@ final class TwitchClient {
     'includeFollow': includeFollow,
   }, TwitchChannelProfile.fromJson);
 
+  /// Coarse-grained channel page query returning profile, follower total,
+  /// follow status, recent videos, featured clips, categories, and schedule in
+  /// a single native call.
+  Future<TwitchChannelPageData> channelPage({
+    String? login,
+    String? id,
+    bool includeFollow = true,
+  }) => _read('channel_page', {
+    if (login != null) 'login': login,
+    if (id != null) 'id': id,
+    'includeFollow': includeFollow,
+  }, TwitchChannelPageData.fromJson);
+
+  Future<TwitchPage<TwitchScheduleSegment>> schedule(
+    String broadcasterId, {
+    int first = 10,
+    String? cursor,
+  }) => _read('schedule', {
+    'broadcasterId': broadcasterId,
+    'first': first,
+    if (cursor != null) 'cursor': cursor,
+  }, (d) => _page(d, TwitchScheduleSegment.fromJson));
+
   Future<FollowRelation> followStatus(String broadcasterId) => _read(
     'follow_status',
     {'broadcasterId': broadcasterId},
@@ -917,6 +940,7 @@ final class TwitchClient {
     String? cursor,
     DateTime? startedAt,
     DateTime? endedAt,
+    bool? isFeatured,
   }) => _read('clips', {
     'ids': ids,
     if (broadcasterId != null) 'broadcasterId': broadcasterId,
@@ -925,6 +949,7 @@ final class TwitchClient {
     if (cursor != null) 'cursor': cursor,
     if (startedAt != null) 'startedAt': startedAt.toUtc().toIso8601String(),
     if (endedAt != null) 'endedAt': endedAt.toUtc().toIso8601String(),
+    if (isFeatured != null) 'isFeatured': isFeatured,
   }, (d) => _page(d, TwitchClip.fromJson));
 
   Future<SendChatResult> sendChatMessage({

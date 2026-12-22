@@ -2403,6 +2403,9 @@ mod tests {
         let clock = Arc::new(AtomicU64::new(0));
         let mut policy = fast_policy();
         policy.max_retries = 0;
+        // "bad" is the manual selection, so it is asked every time. Without a selection the
+        // resolver remembers that "good" worked and stops asking "bad" at all.
+        policy.selected = Some("bad".to_string());
         let resolver = resolver(
             fetcher.clone(),
             vec![

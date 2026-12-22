@@ -92,6 +92,24 @@ void main() {
     );
   });
 
+  test('a video asked for as the session closes opens nothing', () async {
+    Future<TwitchPlaybackPlan?> plan(String code) => planTwitchRecording(
+      source: TwitchPlaybackSource.twitch,
+      mediaTypes: const <String>{'hls'},
+      resolve: () async => throw TwitchException(code),
+    );
+    expect(await plan('closed'), isNull);
+    expect(await plan('cancelled'), isNull);
+    expect(
+      await plan('timeout'),
+      isA<TwitchOfficialEmbedPlaybackPlan>().having(
+        (p) => p.fallbackErrorCode,
+        'code',
+        'timeout',
+      ),
+    );
+  });
+
   test('the reason over a video or clip does not speak of a channel', () {
     String notice(String code) => TwitchText.fallbackNotice(
       customEndpoint: false,

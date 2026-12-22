@@ -203,6 +203,19 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
 
   TwitchLaunchGate get _launchGate => widget.launchGate ?? twitchLaunchGate;
 
+  /// The route this page is, read where the framework reports it.
+  ModalRoute<Object?>? _route;
+
+  /// Whether the page is still there to open something over. A popped route
+  /// stays mounted while it animates away.
+  bool get _onScreen => mounted && (_route?.isActive ?? true);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -429,7 +442,7 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
   }) async {
     if (_asking) return;
     bool retry = true;
-    while (retry && mounted) {
+    while (retry && _onScreen) {
       retry = false;
       TwitchOfficialEmbedPlaybackPlan plan =
           const TwitchOfficialEmbedPlaybackPlan();
@@ -440,12 +453,12 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
           outcome = await _launchGate.run(
             launchKey,
             direct,
-            wanted: () => mounted,
+            wanted: () => _onScreen,
           );
         } finally {
           _asking = false;
         }
-        if (!mounted || outcome is! TwitchRecordingEmbed) return;
+        if (!mounted || !_onScreen || outcome is! TwitchRecordingEmbed) return;
         plan = outcome.plan;
       }
       if (embedUri == null) {
@@ -2275,17 +2288,16 @@ class _TileBusy extends StatelessWidget {
   Widget build(BuildContext context) {
     return ValueListenableBuilder<String?>(
       valueListenable: gate,
-      builder: (BuildContext context, String? opening, Widget? _) =>
-          AnimatedSwitcher(
-            duration: fushiMotionDuration(context, FushiMotion.short),
-            child: opening == target
-                ? ColoredBox(
-                    key: ValueKey<String>('twitch-tile-busy-$target'),
-                    color: const Color(0x99000000),
-                    child: Center(child: adaptiveIndicator(context: context)),
-                  )
-                : const SizedBox.shrink(),
-          ),
+      builder: (BuildContext context, String? _, Widget? _) => AnimatedSwitcher(
+        duration: fushiMotionDuration(context, FushiMotion.short),
+        child: gate.asking(target)
+            ? ColoredBox(
+                key: ValueKey<String>('twitch-tile-busy-$target'),
+                color: const Color(0x99000000),
+                child: Center(child: adaptiveIndicator(context: context)),
+              )
+            : const SizedBox.shrink(),
+      ),
     );
   }
 }

@@ -369,7 +369,7 @@ import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart'
-    show ResolvedPlaybackSource, TwitchClient, TwitchException;
+    show ResolvedPlaybackSource, TwitchClient;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
@@ -1062,6 +1062,9 @@ Future<void> playTwitchLive(
 }) async {
   if (!isTwitchSourcesAvailable) return;
   final NavigatorState navigator = Navigator.of(context);
+  // The asking page's route, read before anything waits: a popped route stays
+  // mounted while it animates away, and nothing may open over what is below it.
+  final ModalRoute<Object?>? route = ModalRoute.of(context);
   final AppModel app = ProviderScope.containerOf(
     context,
     listen: false,
@@ -1121,9 +1124,9 @@ Future<void> playTwitchLive(
         asksProxiesFirst: hub.hasActiveResolverEndpoints,
         resolve: () => hub.resolveLive(client, channel),
       ),
-      wanted: () => context.mounted,
+      wanted: () => context.mounted && (route?.isActive ?? true),
     );
-    if (plan == null || !context.mounted) return;
+    if (plan == null || !context.mounted || !(route?.isActive ?? true)) return;
 
     switch (plan) {
       case TwitchLibmpvPlaybackPlan(:final initialSource):
@@ -1220,10 +1223,12 @@ Future<void> playTwitchLive(
   }
 }
 
-/// Plays a Twitch video or clip in Fushi's player, straight from Twitch. When
-/// that is not possible (the official player is the video source, or Twitch gave
-/// no playable file) nothing is opened and the caller is told what to say in the
-/// official embed. Returns once the player is pushed, not when it closes.
+/// Plays a Twitch video or clip in Fushi's player, straight from Twitch, and
+/// returns once the player is pushed, not when it closes. When that is not
+/// possible (the official player is the video source, or Twitch gave no playable
+/// file) nothing is opened and the caller is told what to say in the official
+/// embed. When the page that asked has been popped, or the session closed under
+/// the call, the result is [TwitchRecordingAbandoned]: the caller opens nothing.
 Future<TwitchRecordingOutcome> playTwitchRecording(
   BuildContext context, {
   required TwitchClient client,
@@ -1237,6 +1242,7 @@ Future<TwitchRecordingOutcome> playTwitchRecording(
   }
   final TwitchSessionHub hub = TwitchSessionHub.instance;
   final NavigatorState navigator = Navigator.of(context);
+  final ModalRoute<Object?>? route = ModalRoute.of(context);
   final AppModel app = ProviderScope.containerOf(
     context,
     listen: false,
@@ -1250,19 +1256,14 @@ Future<TwitchRecordingOutcome> playTwitchRecording(
     clipId: kind == TwitchVideoKind.clip ? id : null,
   );
 
-  final TwitchPlaybackPlan plan;
-  try {
-    plan = await planTwitchPlayback(
-      source: hub.playbackSource,
-      asksProxiesFirst: false,
-      resolve: resolve,
-      mediaTypes: mediaTypes,
-    );
-  } on TwitchException {
-    // Only a closed or cancelled call gets this far.
+  final TwitchPlaybackPlan? plan = await planTwitchRecording(
+    source: hub.playbackSource,
+    mediaTypes: mediaTypes,
+    resolve: resolve,
+  );
+  if (plan == null || !context.mounted || !(route?.isActive ?? true)) {
     return const TwitchRecordingAbandoned();
   }
-  if (!context.mounted) return const TwitchRecordingAbandoned();
   switch (plan) {
     case TwitchOfficialEmbedPlaybackPlan():
       if (plan.isFallback) {

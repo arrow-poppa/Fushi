@@ -184,7 +184,26 @@ const ValueKey<String> _fallbackNotice = ValueKey<String>(
 const ValueKey<String> _retry = ValueKey<String>('twitch-embed-retry');
 
 /// The channel page in a window tall enough to show every Home tile.
-Future<void> _showChannel(
+Route<void> _channelRoute({
+  required TwitchLaunchGate launches,
+  Future<TwitchRecordingOutcome> Function(BuildContext, TwitchVod)? tryPlayVod,
+  Future<TwitchRecordingOutcome> Function(BuildContext, TwitchClip)?
+  tryPlayClip,
+  TwitchChannelPlayLive? onPlayLive,
+}) => MaterialPageRoute<void>(
+  builder: (_) => TwitchChannelPage(
+    gate: () => true,
+    login: 'creator',
+    dataSource: _FakeChannelDataSource(pageData: _liveData()),
+    launchGate: launches,
+    tryPlayVod: tryPlayVod,
+    tryPlayClip: tryPlayClip,
+    onPlayLive: onPlayLive ?? (_, _, _) async {},
+  ),
+);
+
+/// Pushes the channel page over an empty one, so that it can be popped.
+Future<NavigatorState> _showChannel(
   WidgetTester tester, {
   required TwitchLaunchGate launches,
   Future<TwitchRecordingOutcome> Function(BuildContext, TwitchVod)? tryPlayVod,
@@ -195,20 +214,22 @@ Future<void> _showChannel(
   tester.view.physicalSize = const Size(390, 2400);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
-  await tester.pumpWidget(
-    MaterialApp(
-      home: TwitchChannelPage(
-        gate: () => true,
-        login: 'creator',
-        dataSource: _FakeChannelDataSource(pageData: _liveData()),
-        launchGate: launches,
+  await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+  final NavigatorState navigator = tester.state<NavigatorState>(
+    find.byType(Navigator),
+  );
+  unawaited(
+    navigator.push(
+      _channelRoute(
+        launches: launches,
         tryPlayVod: tryPlayVod,
         tryPlayClip: tryPlayClip,
-        onPlayLive: onPlayLive ?? (_, _, _) async {},
+        onPlayLive: onPlayLive,
       ),
     ),
   );
   await tester.pumpAndSettle();
+  return navigator;
 }
 
 /// Lets a pushed or popped route finish. The embed's spinner never settles.
@@ -348,6 +369,104 @@ void main() {
     answer.complete(true);
     await tester.pumpAndSettle();
     expect(find.byKey(_liveBusy), findsNothing);
+  });
+
+  testWidgets('a page popped while Twitch is asked opens nothing', (
+    WidgetTester tester,
+  ) async {
+    installFakeInAppWebViewPlatform();
+    final TwitchLaunchGate launches = TwitchLaunchGate();
+    final Completer<TwitchRecordingOutcome> answer =
+        Completer<TwitchRecordingOutcome>();
+    final NavigatorState navigator = await _showChannel(
+      tester,
+      launches: launches,
+      tryPlayVod: (_, _) => answer.future,
+    );
+    await tester.tap(find.text('Day 3 archive'));
+    await tester.pump();
+
+    navigator.pop();
+    // Still mounted: the route is animating away.
+    await tester.pump(const Duration(milliseconds: 100));
+    answer.complete(
+      const TwitchRecordingEmbed(
+        TwitchOfficialEmbedPlaybackPlan(
+          fallbackErrorCode: 'timeout',
+          fallbackFromTwitch: true,
+        ),
+      ),
+    );
+    await _pumpRoute(tester);
+    expect(find.byType(TwitchEmbedPlayerPage), findsNothing);
+    expect(launches.value, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a page that left does not hold up the next one', (
+    WidgetTester tester,
+  ) async {
+    final TwitchLaunchGate launches = TwitchLaunchGate();
+    final Completer<TwitchRecordingOutcome> first =
+        Completer<TwitchRecordingOutcome>();
+    final Completer<TwitchRecordingOutcome> second =
+        Completer<TwitchRecordingOutcome>();
+    int asked = 0;
+    Future<TwitchRecordingOutcome> ask() =>
+        ++asked == 1 ? first.future : second.future;
+
+    final NavigatorState navigator = await _showChannel(
+      tester,
+      launches: launches,
+      tryPlayVod: (_, _) => ask(),
+    );
+    await tester.tap(find.text('Day 3 archive'));
+    await tester.pump();
+    navigator.pop();
+    await _pumpRoute(tester);
+
+    // Opened again while the first answer is still out: nothing shows busy, and
+    // the same video can be asked for.
+    unawaited(
+      navigator.push(
+        _channelRoute(launches: launches, tryPlayVod: (_, _) => ask()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(_vodBusy), findsNothing);
+    await tester.tap(find.text('Day 3 archive'));
+    await tester.pump();
+    await tester.pump(FushiMotion.short);
+    expect(asked, 2);
+    expect(find.byKey(_vodBusy), findsOneWidget);
+
+    first.complete(const TwitchRecordingPlayed());
+    second.complete(const TwitchRecordingPlayed());
+    await tester.pumpAndSettle();
+    expect(find.byKey(_vodBusy), findsNothing);
+    expect(launches.value, isNull);
+  });
+
+  testWidgets('an abandoned launch opens nothing and leaves the page ready', (
+    WidgetTester tester,
+  ) async {
+    final TwitchLaunchGate launches = TwitchLaunchGate();
+    int asked = 0;
+    await _showChannel(
+      tester,
+      launches: launches,
+      tryPlayVod: (_, _) async {
+        asked++;
+        return const TwitchRecordingAbandoned();
+      },
+    );
+    await tester.tap(find.text('Day 3 archive'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TwitchEmbedPlayerPage), findsNothing);
+    expect(launches.value, isNull);
+    await tester.tap(find.text('Day 3 archive'));
+    await tester.pumpAndSettle();
+    expect(asked, 2);
   });
 
   testWidgets(

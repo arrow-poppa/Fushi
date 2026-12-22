@@ -313,6 +313,28 @@ Future<TwitchPlaybackPlan> planTwitchPlayback({
   }
 }
 
+/// [planTwitchPlayback] for a video or clip, which only Twitch holds. Null when
+/// the session or the call closed under the request: there is nothing to open,
+/// and the page that asked shows the ended session by itself.
+Future<TwitchPlaybackPlan?> planTwitchRecording({
+  required TwitchPlaybackSource source,
+  required Set<String> mediaTypes,
+  required Future<ResolvedPlaybackSource> Function() resolve,
+}) async {
+  try {
+    return await planTwitchPlayback(
+      source: source,
+      asksProxiesFirst: false,
+      resolve: resolve,
+      mediaTypes: mediaTypes,
+    );
+  } on TwitchException {
+    // Only `closed`, `cancelled` and a bad channel name are let through, and a
+    // video or clip is not asked for by channel name.
+    return null;
+  }
+}
+
 /// Tells when a live stream's proxy or endpoints stopped answering and Twitch
 /// itself took over, so that the player can say so once per takeover and not
 /// again for every re-resolve that stays on Twitch.
@@ -351,8 +373,8 @@ final class TwitchRecordingEmbed extends TwitchRecordingOutcome {
   final TwitchOfficialEmbedPlaybackPlan plan;
 }
 
-/// Nothing is to be opened: the page left, or the session closed under the call,
-/// which the page shows by itself.
+/// Nothing is to be opened: the page that asked has gone, or the session closed
+/// under the call, which the page shows by itself.
 final class TwitchRecordingAbandoned extends TwitchRecordingOutcome {
   const TwitchRecordingAbandoned();
 }
@@ -369,6 +391,9 @@ final class TwitchLaunchGate extends ValueNotifier<String?> {
   int _latest = 0;
   bool Function()? _wanted;
 
+  /// Whether [target] is being asked for someone who still waits for it.
+  bool asking(String target) => value == target && (_wanted?.call() ?? true);
+
   /// Runs [ask] as the launch of [target] and returns what it gave. Null means
   /// the caller is to open nothing: [target] is being asked already, in which
   /// case [ask] is not run, or a later launch has taken over. [wanted] says
@@ -378,10 +403,15 @@ final class TwitchLaunchGate extends ValueNotifier<String?> {
     Future<T> Function() ask, {
     bool Function()? wanted,
   }) async {
-    if (value == target && (_wanted?.call() ?? true)) return null;
+    if (asking(target)) return null;
     final int launch = ++_latest;
     _wanted = wanted;
-    value = target;
+    if (value == target) {
+      // Taken over from a caller that left: the new one's tile has to show it.
+      notifyListeners();
+    } else {
+      value = target;
+    }
     try {
       final T answer = await ask();
       return launch == _latest ? answer : null;

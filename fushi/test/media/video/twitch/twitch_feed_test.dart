@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
+import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -123,7 +124,7 @@ void main() {
     expect(second.left, first.left);
     expect(second.top - first.bottom, closeTo(16, 0.01));
     expect(find.text('German'), findsNWidgets(cards.evaluate().length));
-    await tester.drag(find.byType(ListView), const Offset(0, -500));
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
     await tester.pumpAndSettle();
     expect(requests, hasLength(1));
   });
@@ -222,4 +223,101 @@ void main() {
     await choose('All languages');
     expect(selected, isEmpty);
   });
+
+  testWidgets(
+    'feed scrolls under hidden floating chrome with no empty top band',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final FushiFloatingChromeController chrome =
+          FushiFloatingChromeController();
+      addTearDown(chrome.dispose);
+      const double chromeInset = 96;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FushiFloatingChromeScope(
+              controller: chrome,
+              child: FushiFloatingChromeInset(
+                top: chromeInset,
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: chrome.handleScrollNotification,
+                  child: Builder(
+                    builder: (BuildContext context) => TwitchLiveList(
+                      headerSlivers: <Widget>[
+                        SliverToBoxAdapter(
+                          child: SizedBox(
+                            height: FushiFloatingChromeInset.of(context),
+                          ),
+                        ),
+                        SliverToBoxAdapter(
+                          child: TwitchFeedTabs(
+                            tab: TwitchFeedTab.live,
+                            onSelected: (TwitchFeedTab _) {},
+                            onTools: () {},
+                          ),
+                        ),
+                      ],
+                      fetch: (_) async => TwitchPage<TwitchStream>(
+                        List<TwitchStream>.generate(
+                          25,
+                          (int i) => TwitchStream.fromJson(<String, Object?>{
+                            'userId': '$i',
+                            'userLogin': 'channel$i',
+                            'userName': 'Channel $i',
+                            'title': 'Stream title $i',
+                            'gameName': 'Just Chatting',
+                            'language': 'en',
+                            'viewerCount': 1000 - i,
+                          }),
+                        ),
+                        null,
+                      ),
+                      fetchUsers: (_) async => const <TwitchUser>[],
+                      onPlay: (_) {},
+                      onProfile: (_) {},
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // At scroll offset 0, the tab strip sits below the floating chrome inset.
+      final double tabsTopAtZero = tester
+          .getTopLeft(find.byType(TwitchFeedTabs))
+          .dy;
+      expect(tabsTopAtZero, closeTo(chromeInset, 1));
+      expect(chrome.visible, isTrue);
+
+      // Scroll down far enough to hide the floating chrome and push headers offscreen.
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -350));
+      await tester.pumpAndSettle();
+
+      expect(chrome.contentUnderTop, isTrue);
+      expect(chrome.visible, isFalse);
+
+      // The first visible stream card reaches into the top region where the
+      // chrome used to sit — no empty band remains at the top of the viewport.
+      final List<double> cardTops = <double>[
+        for (final Element e in find.byType(TwitchStreamCard).evaluate())
+          (e.renderObject! as RenderBox).localToGlobal(Offset.zero).dy,
+      ]..sort();
+      final double firstOnScreenTop = cardTops.firstWhere(
+        (double top) => top >= -80,
+      );
+      expect(
+        firstOnScreenTop,
+        lessThan(chromeInset),
+        reason: 'visible feed items must occupy the top region after scroll',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

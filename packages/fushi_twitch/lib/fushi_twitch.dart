@@ -38,7 +38,10 @@ enum TwitchEventTransport {
   timerJsonFallback,
 }
 
-final class TwitchClient {
+/// The native Twitch client. It is an `interface class`: the app's tests stand
+/// in for it (a held-open start, a refused step) without a native library, but
+/// nothing outside this library can subclass it.
+interface class TwitchClient {
   TwitchClient({
     required TwitchVault vault,
     required this.clientId,
@@ -66,9 +69,11 @@ final class TwitchClient {
   final bool allowLocalOverrides;
   final String? oauthBaseUrl, helixBaseUrl, eventsubUrl;
 
-  /// Off by default. Direct Twitch playback needs written authorization from
-  /// Twitch; without it `resolve(resolver: 'direct')` reports
-  /// `authorization_required`.
+  /// The start-up value of the user's "Use Twitch's internal API" switch (off
+  /// by default). While it is off, `resolve(resolver: 'direct')` and the direct
+  /// step of `resolve(resolver: 'auto')` report `authorization_required`
+  /// without making any request. A running client follows the switch through
+  /// [setDirectPlayback].
   final bool directPlaybackEnabled;
 
   /// Extra native settings (`connectTimeoutMs`, `maxRetries`, `queueCapacity`,
@@ -1051,6 +1056,18 @@ final class TwitchClient {
     if (quality != null) 'quality': quality,
     'audioOnly': audioOnly,
   }, ResolvedPlaybackSource.fromJson);
+
+  /// Switches the opt-in use of Twitch's internal API on or off in the running
+  /// core and returns the switch as the core now holds it. Off, the core makes
+  /// no request of that kind at all.
+  Future<bool> setDirectPlayback(bool enabled) => _schedule(
+    'configure',
+    () async => _b(
+      _asJson(
+        await _call('configure', {'directPlaybackEnabled': enabled}),
+      )['directPlaybackEnabled'],
+    ),
+  );
 
   /// Tells the core whether the Twitch provider is in use. While inactive the
   /// core performs no endpoint health checks at all.

@@ -13,6 +13,8 @@ import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart'
     show TwitchClient, TwitchEventTransport, TwitchException, TwitchVault;
 
+import 'twitch_fake_client.dart';
+
 // The isolated tests never start the native client: the hub's whole point is that the
 // paths below (gate closed, no Client ID, switched off, a failing start) create
 // nothing. A client factory that is reached unexpectedly is counted and fails
@@ -1071,5 +1073,168 @@ void main() {
         );
       },
     );
+  });
+
+  group("Twitch's internal API switch", () {
+    TwitchClient Function(String, TwitchEventTransport) lend(
+      FakeHubClient client,
+    ) =>
+        (String id, TwitchEventTransport transport) => client;
+
+    test(
+      'is off until the user turns it on, and the choice is stored',
+      () async {
+        final _Rig rig = _rig(prefs: _withClientId);
+        await rig.hub.prepare(rig.database);
+        expect(rig.hub.useInternalApi, isFalse);
+        expect(rig.hub.internalApiInUse, isFalse);
+
+        await rig.hub.setUseInternalApi(true);
+        expect(rig.hub.useInternalApi, isTrue);
+        expect(rig.hub.internalApiInUse, isTrue);
+        expect(rig.storage.values[kTwitchUseInternalApiKey], 'true');
+        expect(rig.clientsCreated, 0, reason: 'saving it starts no worker');
+
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
+        expect(rig.hub.useInternalApi, isTrue, reason: 'the choice is kept');
+        expect(
+          rig.hub.internalApiInUse,
+          isFalse,
+          reason: 'the official player never uses it',
+        );
+      },
+    );
+
+    test('needs the hub to be attached', () async {
+      final _Rig rig = _rig();
+      await expectLater(
+        rig.hub.setUseInternalApi(true),
+        _hubError(TwitchHubCode.notAttached),
+      );
+    });
+
+    test(
+      'a fresh worker is told the switch, off included, once configured',
+      () async {
+        final FakeHubClient client = FakeHubClient();
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
+        expect(client.calls, <String>[
+          'initialize',
+          'resolvers:${kTwitchProxyPresets.length}',
+          'filter',
+          'direct:off',
+          'provider:off',
+        ]);
+        expect(client.directPlayback, isFalse);
+      },
+    );
+
+    test('a stored "on" reaches the worker before it is ready, and a restarted '
+        'worker gets it again', () async {
+      final List<FakeHubClient> clients = <FakeHubClient>[];
+      final _Rig rig = _rig(
+        prefs: <String, String>{
+          ..._withClientId,
+          kTwitchUseInternalApiKey: 'true',
+        },
+        clientFactory: (String id, TwitchEventTransport transport) {
+          final FakeHubClient client = FakeHubClient();
+          clients.add(client);
+          return client;
+        },
+      );
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      expect(clients.single.directPlayback, isTrue);
+
+      await rig.hub.restart();
+      expect(clients, hasLength(2));
+      expect(
+        clients.last.directPlayback,
+        isTrue,
+        reason: 'the new worker starts off: the hub turns it on again',
+      );
+    });
+
+    test('a running worker learns a change on its own: nothing else in its '
+        'configuration is pushed again', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      client.calls.clear();
+
+      await rig.hub.setUseInternalApi(true);
+      expect(client.calls, <String>['direct:on']);
+      expect(client.directPlayback, isTrue);
+      await rig.hub.setUseInternalApi(true);
+      expect(client.calls, <String>['direct:on'], reason: 'no change, no call');
+      await rig.hub.setUseInternalApi(false);
+      expect(client.calls, <String>['direct:on', 'direct:off']);
+      expect(client.directPlayback, isFalse);
+      expect(
+        client.countPrefix('resolvers:'),
+        1,
+        reason:
+            'only the start configured the resolvers, so they keep their health',
+      );
+    });
+
+    test('a change made while the worker is configuring reaches it before it '
+        'is ready', () async {
+      final FakeHubClient client = FakeHubClient()
+        ..providerGate = Completer<void>();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      final Future<TwitchClient> starting = rig.hub.ensureReady();
+      for (int i = 0; i < 100 && client.count('provider:off') == 0; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(client.count('provider:off'), 1, reason: 'held on the last step');
+      expect(client.directPlayback, isFalse);
+
+      await rig.hub.setUseInternalApi(true);
+      client.providerGate!.complete();
+      await starting;
+      expect(rig.hub.status, TwitchHubStatus.ready);
+      expect(client.directPlayback, isTrue);
+    });
+
+    test(
+      'a refusal is reported and the next player session applies it again',
+      () async {
+        final FakeHubClient client = FakeHubClient();
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
+
+        client.failDirect = 'invalid_request';
+        await rig.hub.setUseInternalApi(true);
+        expect(rig.hub.configErrorCode, 'invalid_request');
+        expect(client.directPlayback, isFalse);
+
+        client.failDirect = null;
+        await rig.hub.ensurePlayerSession(client);
+        expect(rig.hub.configErrorCode, isNull);
+        expect(client.directPlayback, isTrue);
+      },
+    );
+
+    test('changing it clears the last playback failure', () async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      rig.hub.recordPlaybackFailure('direct:integrity_required');
+      expect(rig.hub.lastPlaybackFailure, isNotNull);
+      await rig.hub.setUseInternalApi(true);
+      expect(rig.hub.lastPlaybackFailure, isNull);
+    });
   });
 }

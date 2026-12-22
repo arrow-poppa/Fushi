@@ -1214,24 +1214,95 @@ void main() {
       },
     );
 
-    test('direct playback needs authorization and a provider', () async {
-      final twitch = await _Twitch.start();
-      final off = await _newClient(twitch, _Vault());
-      expect(
-        (await _fails(
-          off.resolve(channel: 'somechannel', resolver: 'direct'),
-        )).code,
-        'authorization_required',
-      );
-      final on = await _newClient(twitch, _Vault(), direct: true);
-      expect(
-        (await _fails(
-          on.resolve(channel: 'somechannel', resolver: 'direct'),
-        )).code,
-        'direct_unavailable',
-      );
-      expect(twitch.mock.seen, isEmpty);
-    });
+    test(
+      "Twitch's internal API is contacted only while the switch is on",
+      () async {
+        final twitch = await _Twitch.start();
+        const playlist =
+            '#EXTM3U\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,'
+            'CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000\n'
+            'https://cdn.example/1080.m3u8\n';
+        twitch.mock.routes['POST /gql'] = (seen, response) =>
+            _reply(response, 200, {
+              'data': {
+                'streamPlaybackAccessToken': {
+                  'value': '{"expires":4102444800}',
+                  'signature': 'sig',
+                },
+              },
+            });
+        twitch.mock.routes['GET /usher/api/v2/channel/hls/somechannel.m3u8'] =
+            _playlist(playlist);
+        final options = {
+          'gqlUrl': '${twitch.base}/gql',
+          'usherBaseUrl': '${twitch.base}/usher',
+        };
+        final client = await _newClient(twitch, _Vault(), options: options);
+        await _signIn(client);
+        int requests() =>
+            twitch.mock.count('POST /gql') +
+            twitch.mock.count('GET /usher/api/v2/channel/hls/somechannel.m3u8');
+
+        for (final resolver in ['direct', 'auto']) {
+          expect(
+            (await _fails(
+              client.resolve(channel: 'somechannel', resolver: resolver),
+            )).code,
+            'authorization_required',
+            reason: resolver,
+          );
+        }
+        expect(requests(), 0, reason: 'off by default: nothing is requested');
+
+        expect(await client.setDirectPlayback(true), isTrue);
+        final source = await client.resolve(channel: 'somechannel');
+        expect(source.recovery.resolver, 'direct');
+        expect(source.mediaType, 'hls');
+        expect(source.isLive, isTrue);
+        expect(
+          requests(),
+          2,
+          reason: 'one token request, one playlist request',
+        );
+        for (final seen in [
+          ...twitch.mock.where('POST /gql'),
+          ...twitch.mock.where(
+            'GET /usher/api/v2/channel/hls/somechannel.m3u8',
+          ),
+        ]) {
+          expect(
+            seen.headers.containsKey('authorization'),
+            isFalse,
+            reason: 'the sign-in never goes to the internal API',
+          );
+          expect(seen.headers.containsKey('cookie'), isFalse);
+        }
+
+        expect(await client.setDirectPlayback(false), isFalse);
+        expect(
+          (await _fails(
+            client.resolve(channel: 'somechannel', resolver: 'direct'),
+          )).code,
+          'authorization_required',
+        );
+        expect(requests(), 2, reason: 'switching it off stops the requests');
+
+        // The start-up value of the switch is honoured as well.
+        final eager = await _newClient(
+          twitch,
+          _Vault(),
+          direct: true,
+          options: options,
+        );
+        final first = await eager.resolve(
+          channel: 'somechannel',
+          resolver: 'direct',
+        );
+        expect(first.recovery.resolver, 'direct');
+        expect(requests(), 4);
+      },
+    );
 
     test(
       'the virtual-clock load scenarios deliver every message in order',

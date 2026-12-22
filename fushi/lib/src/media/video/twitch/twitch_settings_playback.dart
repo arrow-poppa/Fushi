@@ -1,7 +1,9 @@
 /// Playback source settings for Twitch, styled after Twitch / PurpleTV:
 /// choose between Automatic (default — Fushi's libmpv player via built-in
 /// proxy failover, trying the chosen or last working server first), user-
-/// configured Custom HTTPS endpoints, or Twitch's Official embedded player.
+/// configured Custom HTTPS endpoints, or Twitch's Official embedded player,
+/// and opt in (off by default) to Twitch's own internal API as the step after
+/// the proxies.
 ///
 /// Design-system widgets only. Imports Twitch leaves and `src/utils` only.
 library;
@@ -15,11 +17,12 @@ import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_common.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/utils/components/fushi_inline_notice.dart';
 import 'package:fushi/src/utils/components/fushi_section_title.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/components/settings_shared.dart'
-    show AdaptiveSettingsSegmentedRow;
+    show AdaptiveSettingsSegmentedRow, AdaptiveSettingsSwitchRow;
 import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -132,6 +135,33 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
             ),
           ],
         ),
+        if (segment != TwitchPlaybackSource.officialPlayer)
+          TwitchGroup(
+            key: const ValueKey<String>('twitch-internal-api'),
+            padded: false,
+            children: <Widget>[
+              AdaptiveSettingsSwitchRow(
+                key: const ValueKey<String>('twitch-internal-api-switch'),
+                title: TwitchText.internalApiTitle,
+                subtitle: TwitchText.internalApiHint,
+                value: prefs.useInternalApi,
+                onChanged: busy
+                    ? null
+                    : (bool value) => unawaited(
+                        runAction(() => _hub.setUseInternalApi(value)),
+                      ),
+              ),
+              if (prefs.useInternalApi)
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 0, 16, 14),
+                  child: FushiInlineNotice(
+                    key: ValueKey<String>('twitch-internal-api-notice'),
+                    severity: FushiNoticeSeverity.warning,
+                    message: TwitchText.internalApiOnNotice,
+                  ),
+                ),
+            ],
+          ),
         if (segment == TwitchPlaybackSource.officialPlayer)
           TwitchGroup(
             key: const ValueKey<String>('twitch-playback-official-card'),

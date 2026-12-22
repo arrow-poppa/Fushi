@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart' show ProviderScope;
 import 'package:fushi/src/models/app_model.dart' show appProvider;
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
 import 'package:fushi/src/pages/implementations/video_fushi_page.dart'
-    show playTwitchLive;
+    show playTwitchLive, playTwitchRecording;
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 
 import 'package:material_ui/material_ui.dart';
@@ -614,6 +614,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
                     _VideoShellPage.twitch,
                     TwitchFeedPage(
                       onPlay: playTwitchLive,
+                      onPlayRecording: playTwitchRecording,
                       database: ProviderScope.containerOf(
                         context,
                         listen: false,

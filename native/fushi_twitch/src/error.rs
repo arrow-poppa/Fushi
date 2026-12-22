@@ -35,6 +35,8 @@ pub mod code {
     pub const UNSUPPORTED_BY_HELIX: &str = "unsupported_by_helix_api";
     pub const AUTHORIZATION_REQUIRED: &str = "authorization_required";
     pub const DIRECT_UNAVAILABLE: &str = "direct_unavailable";
+    /// Twitch's internal API asked for a client-integrity proof, which this client cannot give.
+    pub const INTEGRITY_REQUIRED: &str = "integrity_required";
     pub const INVALID_CHANNEL: &str = "invalid_channel";
     pub const INVALID_PROFILE: &str = "invalid_profile";
     pub const NO_ENDPOINT: &str = "no_endpoint";

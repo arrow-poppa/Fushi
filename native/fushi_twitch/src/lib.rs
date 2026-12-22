@@ -79,12 +79,15 @@ pub mod dart_port;
 pub mod error;
 pub mod eventsub;
 pub mod filter;
+pub mod gql;
 pub mod helix;
 pub mod hls;
 pub mod lifecycle;
 pub mod net;
 pub mod notifier;
 pub mod resolver;
+#[cfg(test)]
+pub(crate) mod test_server;
 pub mod util;
 
 use auth::AuthManager;
@@ -519,6 +522,12 @@ impl Core {
             filter.clone(),
             hub.clone(),
         ));
+        // The provider exists from the start; it is called only while the user's switch is on
+        // (`directPlaybackEnabled`, default off).
+        resolvers.set_direct_provider(Arc::new(gql::DirectPlayback::new(
+            shared.clone(),
+            filter.clone(),
+        )));
         let chat = ChatController::new(shared.clone(), helix.clone(), hub.clone());
         Ok(Self {
             shared,
@@ -1783,6 +1792,54 @@ mod tests {
             "{outcome}"
         );
         assert_eq!(worker.worker().lifecycle.in_flight(), 0);
+    }
+
+    #[test]
+    fn the_internal_api_switch_gates_every_request_end_to_end() {
+        use crate::gql::fake_service::{CLAIMS, twitch};
+        let mock = twitch(CLAIMS);
+        let worker = Handle::open();
+        let configured = worker.call(json!({
+            "op": "configure",
+            "clientId": "abc123",
+            "allowLocalOverrides": true,
+            "gqlUrl": format!("{}/gql", mock.base()),
+            "usherBaseUrl": format!("{}/usher", mock.base()),
+        }));
+        assert_eq!(
+            configured["data"]["directPlaybackEnabled"], false,
+            "{configured}"
+        );
+        for resolver in ["direct", "auto"] {
+            let reply = worker.call(json!({"op": "resolve", "resolver": resolver, "channel": "somechannel", "generation": 0}));
+            assert_eq!(reply["error"], "authorization_required", "{reply}");
+        }
+        assert_eq!(
+            mock.count(),
+            0,
+            "with the switch off nothing leaves the process"
+        );
+
+        let on = worker.call(json!({"op": "configure", "directPlaybackEnabled": true}));
+        assert_eq!(on["data"]["directPlaybackEnabled"], true, "{on}");
+        let reply =
+            worker.call(json!({"op": "resolve", "channel": "somechannel", "generation": 0}));
+        assert_eq!(
+            reply["data"]["recoveryMetadata"]["resolver"], "direct",
+            "{reply}"
+        );
+        assert_eq!(mock.count(), 2, "one token request, one playlist request");
+
+        let off = worker.call(json!({"op": "configure", "directPlaybackEnabled": false}));
+        assert_eq!(off["data"]["directPlaybackEnabled"], false, "{off}");
+        let reply =
+            worker.call(json!({"op": "resolve", "channel": "somechannel", "generation": 0}));
+        assert_eq!(reply["error"], "authorization_required", "{reply}");
+        assert_eq!(
+            mock.count(),
+            2,
+            "switching it off again stops the requests at once"
+        );
     }
 
     #[test]

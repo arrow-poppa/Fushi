@@ -7,12 +7,15 @@ import 'package:fushi/src/media/video/twitch/twitch_settings_account.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_endpoints.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_network.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_playback.dart';
 import 'package:fushi/src/media/video/twitch/twitch_sign_in_panel.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart'
     show FushiTextField;
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart'
     show FushiFilledButton, FushiOutlinedButton;
+import 'package:fushi/src/utils/components/settings_shared.dart'
+    show AdaptiveSettingsSwitchRow;
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart'
     show TwitchEventTransport, TwitchVault;
@@ -531,6 +534,135 @@ void main() {
       expect(find.text(TwitchText.policySaved), findsOneWidget);
       expect(find.text(TwitchText.policyDirty), findsNothing);
       expect(rig.clientsCreated, 0);
+    });
+  });
+
+  group("Twitch's internal API switch", () {
+    const ValueKey<String> rowGroup = ValueKey<String>('twitch-internal-api');
+    const ValueKey<String> switchRow = ValueKey<String>(
+      'twitch-internal-api-switch',
+    );
+    const ValueKey<String> warning = ValueKey<String>(
+      'twitch-internal-api-notice',
+    );
+
+    bool isOn(WidgetTester tester) =>
+        tester.widget<AdaptiveSettingsSwitchRow>(find.byKey(switchRow)).value;
+
+    testWidgets('it is off by default, explained, and starts nothing', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchPlaybackSection(hub: rig.hub));
+      expect(find.byKey(rowGroup), findsOneWidget);
+      expect(find.text(TwitchText.internalApiTitle), findsOneWidget);
+      expect(find.text(TwitchText.internalApiHint), findsOneWidget);
+      expect(isOn(tester), isFalse);
+      expect(find.byKey(warning), findsNothing);
+      expect(find.text(TwitchText.internalApiOnNotice), findsNothing);
+      expect(rig.hub.useInternalApi, isFalse);
+      expect(rig.storage.writes, isEmpty);
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('turning it on warns about ads and is stored, nothing starts', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchPlaybackSection(hub: rig.hub));
+      await _tapText(tester, TwitchText.internalApiTitle);
+      expect(rig.hub.useInternalApi, isTrue);
+      expect(rig.hub.prefs!.useInternalApi, isTrue);
+      expect(rig.storage.values[kTwitchUseInternalApiKey], 'true');
+      expect(isOn(tester), isTrue);
+      // The warning appears with the switch, and says what it costs.
+      expect(find.byKey(warning), findsOneWidget);
+      expect(find.text(TwitchText.internalApiOnNotice), findsOneWidget);
+      expect(TwitchText.internalApiOnNotice, contains(' ads'));
+      // Turning the switch on must not start a worker by itself.
+      expect(rig.clientsCreated, 0);
+      expect(rig.hub.client, isNull);
+
+      // And off again: the warning goes with it and the choice is stored.
+      await _tapText(tester, TwitchText.internalApiTitle);
+      expect(rig.hub.useInternalApi, isFalse);
+      expect(rig.storage.values[kTwitchUseInternalApiKey], 'false');
+      expect(isOn(tester), isFalse);
+      expect(find.byKey(warning), findsNothing);
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('a stored choice is shown again with its warning', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(
+        prefs: <String, String>{
+          ..._withClientId,
+          kTwitchUseInternalApiKey: 'true',
+        },
+      );
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchPlaybackSection(hub: rig.hub));
+      expect(rig.hub.useInternalApi, isTrue);
+      expect(isOn(tester), isTrue);
+      expect(find.byKey(warning), findsOneWidget);
+      expect(rig.storage.writes, isEmpty, reason: 'reading changes nothing');
+    });
+
+    testWidgets('the official player never uses it, so its row is hidden', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(
+        prefs: <String, String>{
+          ..._withClientId,
+          kTwitchUseInternalApiKey: 'true',
+        },
+      );
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchPlaybackSection(hub: rig.hub));
+      expect(find.byKey(rowGroup), findsOneWidget);
+
+      await _tapText(tester, TwitchText.playbackSourceOfficial);
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
+      expect(find.byKey(rowGroup), findsNothing);
+      expect(find.byKey(warning), findsNothing);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-playback-official-card')),
+        findsOneWidget,
+      );
+      // Hiding the row does not change the choice, it is only not in use.
+      expect(rig.hub.useInternalApi, isTrue);
+      expect(rig.hub.internalApiInUse, isFalse);
+
+      await _tapText(tester, TwitchText.playbackSourceCustom);
+      expect(find.byKey(rowGroup), findsOneWidget);
+      expect(isOn(tester), isTrue);
+      expect(rig.hub.internalApiInUse, isTrue);
+      await _tapText(tester, TwitchText.playbackSourceAutomatic);
+      expect(find.byKey(rowGroup), findsOneWidget);
+      expect(rig.clientsCreated, 0);
+    });
+
+    testWidgets('with its warning it fits a narrow phone', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(
+        prefs: <String, String>{
+          ..._withClientId,
+          kTwitchUseInternalApiKey: 'true',
+        },
+      );
+      await rig.hub.prepare(rig.database);
+      await _show(
+        tester,
+        TwitchPlaybackSection(hub: rig.hub),
+        size: const Size(360, 4000),
+      );
+      expect(find.byKey(warning), findsOneWidget);
+      // A RenderFlex that overflowed is reported as an exception.
+      expect(tester.takeException(), isNull);
     });
   });
 

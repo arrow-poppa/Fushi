@@ -115,6 +115,8 @@ class TwitchChannelPage extends StatefulWidget {
     this.onOpenSettings,
     this.onPlayVod,
     this.onPlayClip,
+    this.tryPlayVod,
+    this.tryPlayClip,
     this.onOpenExternal,
     this.gate,
   });
@@ -138,6 +140,14 @@ class TwitchChannelPage extends StatefulWidget {
   /// Optional override for Clip playback (default: official Clip embed player).
   final Future<void> Function(BuildContext context, TwitchClip clip)?
   onPlayClip;
+
+  /// Plays a video straight from Twitch in Fushi's player when the user opted
+  /// into it. True when it did; false makes the page open the official embed.
+  final Future<bool> Function(BuildContext context, TwitchVod vod)? tryPlayVod;
+
+  /// The same for a clip.
+  final Future<bool> Function(BuildContext context, TwitchClip clip)?
+  tryPlayClip;
 
   /// Optional override for external Twitch HTTPS links (used in tests).
   final Future<bool> Function(Uri uri)? onOpenExternal;
@@ -344,6 +354,10 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
       await override(context, vod);
       return;
     }
+    final Future<bool> Function(BuildContext, TwitchVod)? direct =
+        widget.tryPlayVod;
+    if (direct != null && await direct(context, vod)) return;
+    if (!mounted) return;
     final Uri? embedUri = twitchOfficialVodEmbedUri(vod.id);
     final Uri? externalUri = Uri.tryParse(vod.url);
     if (embedUri == null) {
@@ -372,6 +386,10 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
       await override(context, clip);
       return;
     }
+    final Future<bool> Function(BuildContext, TwitchClip)? direct =
+        widget.tryPlayClip;
+    if (direct != null && await direct(context, clip)) return;
+    if (!mounted) return;
     final Uri? embedUri = twitchOfficialClipEmbedUri(clip.id);
     final Uri? externalUri = Uri.tryParse(clip.url);
     if (embedUri == null) {

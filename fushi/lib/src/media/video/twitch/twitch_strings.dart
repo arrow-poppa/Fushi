@@ -256,6 +256,19 @@ abstract final class TwitchText {
   static String proxyAutoLastWorkingSummary(String label) =>
       'Automatic order · last working: $label';
 
+  // ── Twitch's internal API (opt-in) ───────────────────────────────────────
+
+  static const String internalApiTitle = 'Use Twitch’s internal API';
+  static const String internalApiHint =
+      'Plays streams, videos and clips straight from Twitch, without a proxy. '
+      'This interface is not offered to third-party apps: Twitch can change or '
+      'block it at any time, and it may go against Twitch’s terms. Off by '
+      'default.';
+  static const String internalApiOnNotice =
+      'Streams played this way include Twitch’s own ads, which Fushi does not '
+      'remove. If Twitch asks for an integrity check, Fushi opens the official '
+      'player instead.';
+
   // ── official embedded player & fallback ──────────────────────────────────
 
   static const String embedToggleChat = 'Toggle live chat';
@@ -277,6 +290,15 @@ abstract final class TwitchText {
     if (noEnabledEndpoint) return fallbackNoCustomEndpoint;
     final String target = customEndpoint ? 'custom endpoint' : 'proxy';
     return switch (errorCode) {
+      'integrity_required' =>
+        'Twitch asked for an integrity check on its internal API — using the '
+            'official Twitch player.',
+      'direct_unavailable' =>
+        'Twitch’s internal API did not answer as expected — using the '
+            'official Twitch player.',
+      'authorization_required' =>
+        'Twitch’s internal API is switched off — using the official Twitch '
+            'player.',
       'forbidden' =>
         'The $target blocked this request (HTTP ${httpStatus ?? 403} — may be '
             'blocked in your region) — using the official Twitch player.',
@@ -552,9 +574,14 @@ abstract final class TwitchText {
     'device_code_expired' => 'The sign-in code expired. Start again.',
     'unsupported_by_helix_api' => 'Twitch does not offer this action to apps.',
     // Playback.
-    'authorization_required' || 'direct_unavailable' =>
-      'Direct stream playback is unavailable. Use the official Twitch player '
-          'or a proxy in Twitch settings.',
+    'authorization_required' =>
+      'Twitch’s internal API is switched off in the Twitch settings.',
+    'direct_unavailable' =>
+      'Twitch’s internal API did not answer as expected. Use a proxy or the '
+          'official Twitch player.',
+    'integrity_required' =>
+      'Twitch asked for an integrity check, which Fushi cannot pass. Use a '
+          'proxy or the official Twitch player.',
     'invalid_channel' => 'That is not a valid Twitch channel name.',
     'invalid_profile' =>
       'An endpoint profile is not valid. Check it in the Twitch settings.',

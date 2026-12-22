@@ -4,14 +4,16 @@ import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_proxy_presets.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 ResolvedPlaybackSource _validSource({
   String resolver = 'custom',
+  String mediaType = 'hls',
   Map<String, String> headers = const <String, String>{},
 }) => ResolvedPlaybackSource.fromJson(<String, Object?>{
   'sourceUri': 'https://example.org/master.m3u8',
-  'mediaType': 'hls',
+  'mediaType': mediaType,
   'recoveryMetadata': <String, Object?>{'resolver': resolver},
   'headers': headers,
   'isLive': true,
@@ -425,5 +427,179 @@ void main() {
         );
       },
     );
+  });
+
+  group("playback with Twitch's internal API", () {
+    test('Twitch\'s own streams are playable; the test fixtures are not', () {
+      expect(isValidTwitchPlaybackSource(_validSource()), isTrue);
+      expect(
+        isValidTwitchPlaybackSource(_validSource(resolver: 'direct')),
+        isTrue,
+      );
+      expect(
+        isValidTwitchPlaybackSource(_validSource(resolver: 'fixture')),
+        isFalse,
+        reason: 'only the user\'s endpoints and Twitch itself may answer',
+      );
+      expect(
+        isValidTwitchPlaybackSource(
+          _validSource(resolver: 'direct', mediaType: 'mp4'),
+        ),
+        isFalse,
+        reason: 'a stream is HLS',
+      );
+      expect(
+        isValidTwitchPlaybackSource(
+          _validSource(resolver: 'direct', mediaType: 'mp4'),
+          mediaTypes: const <String>{'mp4'},
+        ),
+        isTrue,
+        reason: 'a clip is a file',
+      );
+      expect(
+        isValidTwitchPlaybackSource(
+          _validSource(
+            resolver: 'direct',
+            headers: const <String, String>{'authorization': 'Bearer x'},
+          ),
+        ),
+        isFalse,
+        reason: 'no credential header ever reaches the player',
+      );
+    });
+
+    test('official mode contacts nothing, even with the switch on', () async {
+      int resolveCalls = 0;
+      final TwitchPlaybackPlan plan = await planTwitchPlayback(
+        source: TwitchPlaybackSource.officialPlayer,
+        hasEnabledCustomEndpoint: false,
+        useInternalApi: true,
+        resolve: () async {
+          resolveCalls++;
+          return _validSource(resolver: 'direct');
+        },
+      );
+      expect(resolveCalls, 0);
+      expect(plan, isA<TwitchOfficialEmbedPlaybackPlan>());
+      expect((plan as TwitchOfficialEmbedPlaybackPlan).isFallback, isFalse);
+    });
+
+    test(
+      'custom mode without a profile resolves only when the switch is on',
+      () async {
+        int resolveCalls = 0;
+        Future<ResolvedPlaybackSource> resolve() async {
+          resolveCalls++;
+          return _validSource(resolver: 'direct');
+        }
+
+        final TwitchPlaybackPlan off = await planTwitchPlayback(
+          source: TwitchPlaybackSource.customEndpoint,
+          hasEnabledCustomEndpoint: false,
+          resolve: resolve,
+        );
+        expect(
+          (off as TwitchOfficialEmbedPlaybackPlan).noEnabledEndpoint,
+          isTrue,
+        );
+        expect(resolveCalls, 0);
+
+        final TwitchPlaybackPlan on = await planTwitchPlayback(
+          source: TwitchPlaybackSource.customEndpoint,
+          hasEnabledCustomEndpoint: false,
+          useInternalApi: true,
+          resolve: resolve,
+        );
+        expect(resolveCalls, 1);
+        expect(on, isA<TwitchLibmpvPlaybackPlan>());
+        expect(
+          (on as TwitchLibmpvPlaybackPlan).initialSource.recovery.resolver,
+          'direct',
+        );
+      },
+    );
+
+    test(
+      'automatic mode plays what the core resolved, from either source',
+      () async {
+        for (final String resolver in <String>['custom', 'direct']) {
+          final TwitchPlaybackPlan plan = await planTwitchPlayback(
+            source: TwitchPlaybackSource.automatic,
+            hasEnabledCustomEndpoint: true,
+            useInternalApi: true,
+            resolve: () async => _validSource(resolver: resolver),
+          );
+          expect(plan, isA<TwitchLibmpvPlaybackPlan>(), reason: resolver);
+        }
+      },
+    );
+
+    test(
+      'a failed internal-API step is what the fallback notice names',
+      () async {
+        // Both sources failed: the proxies, then Twitch's own streams.
+        final TwitchPlaybackPlan both = await planTwitchPlayback(
+          source: TwitchPlaybackSource.automatic,
+          hasEnabledCustomEndpoint: true,
+          useInternalApi: true,
+          resolve: () async => throw const TwitchException(
+            'endpoint_failed',
+            message: 'custom:endpoint_failed direct:integrity_required',
+          ),
+        );
+        final TwitchOfficialEmbedPlaybackPlan bothEmbed =
+            both as TwitchOfficialEmbedPlaybackPlan;
+        expect(bothEmbed.fallbackErrorCode, 'integrity_required');
+        expect(
+          bothEmbed.fallbackDetail,
+          'direct:integrity_required',
+          reason: 'value-free: a source name and a code',
+        );
+
+        // Only Twitch's own streams were tried.
+        for (final String code in <String>[
+          'integrity_required',
+          'direct_unavailable',
+        ]) {
+          final TwitchPlaybackPlan alone = await planTwitchPlayback(
+            source: TwitchPlaybackSource.customEndpoint,
+            hasEnabledCustomEndpoint: false,
+            useInternalApi: true,
+            resolve: () async => throw TwitchException(code),
+          );
+          final TwitchOfficialEmbedPlaybackPlan embed =
+              alone as TwitchOfficialEmbedPlaybackPlan;
+          expect(embed.fallbackErrorCode, code);
+          expect(
+            TwitchText.fallbackNotice(
+              customEndpoint: true,
+              noEnabledEndpoint: false,
+              errorCode: code,
+            ),
+            allOf(contains('internal API'), contains('official Twitch player')),
+          );
+        }
+      },
+    );
+
+    test('every failure the core can report has a sentence of its own', () {
+      for (final String code in <String>[
+        'authorization_required',
+        'direct_unavailable',
+        'integrity_required',
+      ]) {
+        final String sentence = TwitchText.errorFor(code);
+        expect(
+          sentence,
+          isNot(TwitchText.errorFor(TwitchText.unexpected)),
+          reason: code,
+        );
+        expect(
+          sentence,
+          anyOf(contains('internal API'), contains('integrity')),
+          reason: code,
+        );
+      }
+    });
   });
 }

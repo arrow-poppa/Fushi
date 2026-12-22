@@ -350,6 +350,17 @@ class TwitchSessionHub extends ChangeNotifier {
   TwitchPlaybackSource get playbackSource =>
       _prefs?.playbackSource ?? TwitchPlaybackSource.automatic;
 
+  /// The user's opt-in to Twitch's internal API for direct playback (default
+  /// off). Off, the native core makes no request of that kind at all.
+  bool get useInternalApi =>
+      _prefs?.useInternalApi ?? kTwitchUseInternalApiDefault;
+
+  /// Whether the direct internal-API path may play something now: the user
+  /// switched it on and did not choose the official player, which contacts
+  /// nothing but Twitch's own embed.
+  bool get internalApiInUse =>
+      useInternalApi && playbackSource != TwitchPlaybackSource.officialPlayer;
+
   /// Whether the active playback source has at least one enabled resolver
   /// profile for the native Rust core.
   bool get hasActiveResolverEndpoints => switch (playbackSource) {
@@ -639,6 +650,7 @@ class TwitchSessionHub extends ChangeNotifier {
         (prefs?.filter ?? const TwitchFilterSettings()).toConfig(),
       ),
     );
+    await attempt(() => client.setDirectPlayback(useInternalApi));
     final bool wantActive = _providerOwners.isNotEmpty;
     await attempt(() async {
       await client.setProviderActive(wantActive);
@@ -877,6 +889,36 @@ class TwitchSessionHub extends ChangeNotifier {
       await _reapplyConfig(clearIfEmpty: false);
       _notify();
     }
+  }
+
+  /// The opt-in to Twitch's internal API for direct playback (default off).
+  /// Saved, then handed to the running worker on its own: nothing else in the
+  /// worker's configuration is rebuilt, so the resolvers keep their health. A
+  /// worker that is not ready yet picks the saved value up when it configures.
+  Future<void> setUseInternalApi(bool value) async {
+    final TwitchPrefsStore? prefs = _prefs;
+    if (prefs == null) {
+      throw const TwitchHubException(TwitchHubCode.notAttached);
+    }
+    await loadSettings();
+    final bool previous = prefs.useInternalApi;
+    await prefs.setUseInternalApi(value);
+    if (previous == prefs.useInternalApi) return;
+    _lastPlaybackFailure = null;
+    final TwitchClient? running = client;
+    if (running == null) {
+      // A worker that is still starting re-applies its configuration when the
+      // version moved; a later one starts with the saved value.
+      _configVersion++;
+    } else {
+      try {
+        await running.setDirectPlayback(prefs.useInternalApi);
+      } on TwitchException catch (e) {
+        _configError ??= e.code;
+        _configVersion++;
+      }
+    }
+    _notify();
   }
 
   /// Selects a preferred built-in third-party proxy preset (or empty string

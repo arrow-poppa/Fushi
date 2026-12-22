@@ -1,7 +1,7 @@
-/// Pure playback routing between Twitch's official embedded player (default)
-/// and Fushi's libmpv player backed by the native Rust `CustomEndpointResolver`
-/// (opt-in proxy preset or custom HTTPS endpoint), with automatic fallback to
-/// the official player when resolution fails.
+/// Pure playback routing between Twitch's official embedded player and Fushi's
+/// libmpv player. The native resolver tries the user's proxies first and, only
+/// when the user switched Twitch's internal API on, Twitch's own streams next;
+/// the official player is the last resort when resolution fails.
 ///
 /// No Flutter UI, no HTTP client, no credentials.
 library;
@@ -134,6 +134,8 @@ const Set<String> _kNonFallbackErrorCodes = <String>{
 };
 
 const Set<String> _kKnownFailureReasons = <String>{
+  'integrity_required',
+  'direct_unavailable',
   'forbidden',
   'timeout',
   'network',
@@ -154,6 +156,8 @@ const Set<String> _kKnownFailureReasons = <String>{
 };
 
 const List<String> _kFailureReasonPriority = <String>[
+  'integrity_required',
+  'direct_unavailable',
   'forbidden',
   'blocked_by_filter',
   'playlist_invalid',
@@ -231,23 +235,28 @@ final RegExp _kFailureEntryPattern = RegExp(
 /// Decides how to play a live Twitch channel for the active [source].
 ///
 /// * [TwitchPlaybackSource.officialPlayer]: opens the official Twitch embedded
-///   player immediately without invoking [resolve].
-/// * [TwitchPlaybackSource.customEndpoint] with no enabled profile: falls back
-///   directly to the official player with [TwitchOfficialEmbedPlaybackPlan.noEnabledEndpoint].
-/// * [TwitchPlaybackSource.proxyPreset] or enabled custom endpoint: invokes
-///   [resolve] (Rust `CustomEndpointResolver`), validates the returned HLS
-///   source via [isValidTwitchPlaybackSource], and falls back to the official
-///   player on failure (re-throwing only cancellation/closed/invalid-channel).
+///   player immediately without invoking [resolve]. Neither a proxy nor the
+///   internal API is contacted.
+/// * [TwitchPlaybackSource.customEndpoint] with no enabled profile and the
+///   internal API [useInternalApi] switched off: falls back directly to the
+///   official player with [TwitchOfficialEmbedPlaybackPlan.noEnabledEndpoint].
+/// * Everything else invokes [resolve] (the native resolver: the user's
+///   endpoints, then Twitch's internal API when it is switched on), validates
+///   the returned HLS source via [isValidTwitchPlaybackSource], and falls back
+///   to the official player on failure (re-throwing only
+///   cancellation/closed/invalid-channel).
 Future<TwitchPlaybackPlan> planTwitchPlayback({
   required TwitchPlaybackSource source,
   required bool hasEnabledCustomEndpoint,
   required Future<ResolvedPlaybackSource> Function() resolve,
+  bool useInternalApi = false,
 }) async {
   if (source == TwitchPlaybackSource.officialPlayer) {
     return const TwitchOfficialEmbedPlaybackPlan();
   }
   if (source == TwitchPlaybackSource.customEndpoint &&
-      !hasEnabledCustomEndpoint) {
+      !hasEnabledCustomEndpoint &&
+      !useInternalApi) {
     return const TwitchOfficialEmbedPlaybackPlan(noEnabledEndpoint: true);
   }
   try {

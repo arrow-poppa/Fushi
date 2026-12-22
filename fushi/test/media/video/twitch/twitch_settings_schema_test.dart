@@ -351,14 +351,17 @@ void main() {
       }
     });
 
-    test('never read the direct-playback switch', () {
+    test('read no build flag for the internal API (a runtime switch only)', () {
+      // The switch is the user's: `twitch_prefs.dart` stores it and the hub
+      // hands it to the core. The compile-time flag it replaced must not come
+      // back; `twitch_private_api_confinement_guard_test.dart` pins the rest.
       for (final File file in _ownedFiles()) {
         expect(
           _code(file).toLowerCase().contains('direct_playback'),
           isFalse,
           reason:
-              '${_name(file)} reads FUSHI_TWITCH_DIRECT_PLAYBACK. Twitch is '
-              'played through your own resolver only.',
+              '${_name(file)} mentions a direct-playback build flag. '
+              "Twitch's internal API is switched on in the settings only.",
         );
       }
     });

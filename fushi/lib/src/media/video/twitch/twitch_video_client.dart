@@ -23,17 +23,39 @@ bool _isAllowedStreamUrl(String url) {
       uri.userInfo.isEmpty;
 }
 
-/// Validates a resolved HLS source returned by the native Rust resolver before
-/// handing it to libmpv.
-bool isValidTwitchPlaybackSource(ResolvedPlaybackSource source) =>
-    source.recovery.resolver == 'custom' &&
-    source.mediaType == 'hls' &&
+/// The native resolvers whose answer may be played: the user's endpoints and
+/// Twitch's own streams (opt-in, the hub's `useInternalApi`). Anything else
+/// (the test fixture resolver) is refused.
+const Set<String> _kPlayableResolvers = <String>{'custom', 'direct'};
+
+/// Validates a resolved source returned by the native Rust resolver before
+/// handing it to libmpv. [mediaTypes] is what the caller can play: HLS for a
+/// stream or a video, `mp4` for a clip.
+bool isValidTwitchPlaybackSource(
+  ResolvedPlaybackSource source, {
+  Set<String> mediaTypes = const <String>{'hls'},
+}) =>
+    _kPlayableResolvers.contains(source.recovery.resolver) &&
+    mediaTypes.contains(source.mediaType) &&
     _isAllowedStreamUrl(source.sourceUri) &&
     !source.headers.keys.any(
       (String key) => !_kAllowedPlaybackHeaders.contains(key.toLowerCase()),
     );
 
-/// One channel per player. The session hub retains ownership of the worker.
+/// What a [TwitchVideoClient] plays.
+enum TwitchVideoKind {
+  /// A live channel (HLS with a live edge).
+  live,
+
+  /// A past broadcast: seekable, no live edge.
+  vod,
+
+  /// A clip: one MP4 file per quality.
+  clip,
+}
+
+/// One channel, video or clip per player. The session hub retains ownership of
+/// the worker.
 final class TwitchVideoClient
     implements
         RemoteVideoClient,
@@ -46,19 +68,66 @@ final class TwitchVideoClient
     required String channel,
     required String title,
     String? thumbnail,
+    required String latencyProfile,
+    required Future<ResolvedPlaybackSource> Function() resolve,
+    Future<HlsPlaylistInfo> Function(String)? probe,
+    VideoLiveChatController Function(ValueListenable<int?>)? chat,
+    ResolvedPlaybackSource? initialSource,
+  }) : this._(
+         kind: TwitchVideoKind.live,
+         id: 'twitch:live:${channel.toLowerCase()}',
+         title: title,
+         thumbnail: thumbnail,
+         latencyProfile: latencyProfile,
+         resolve: resolve,
+         probe: probe,
+         chat: chat,
+         initialSource: initialSource,
+       );
+
+  /// A past broadcast ([TwitchVideoKind.vod], [mediaId] is the video id) or a
+  /// clip ([TwitchVideoKind.clip], [mediaId] is the clip slug). Neither has a
+  /// live chat or a live edge to probe, so [kind] is never
+  /// [TwitchVideoKind.live] here.
+  TwitchVideoClient.recording({
+    required TwitchVideoKind kind,
+    required String mediaId,
+    required String title,
+    String? thumbnail,
+    required String latencyProfile,
+    required Future<ResolvedPlaybackSource> Function() resolve,
+    ResolvedPlaybackSource? initialSource,
+  }) : this._(
+         kind: kind,
+         id: 'twitch:${kind.name}:$mediaId',
+         title: title,
+         thumbnail: thumbnail,
+         latencyProfile: latencyProfile,
+         resolve: resolve,
+         probe: null,
+         chat: null,
+         initialSource: initialSource,
+       );
+
+  TwitchVideoClient._({
+    required this.kind,
+    required String id,
+    required String title,
+    String? thumbnail,
     required this.latencyProfile,
     required this.resolve,
-    this.probe,
-    this.chat,
+    required this.probe,
+    required this.chat,
     ResolvedPlaybackSource? initialSource,
   }) : _pendingInitialSource = initialSource,
        info = RemoteVideoInfo(
-         id: 'twitch:live:${channel.toLowerCase()}',
+         id: id,
          title: title,
          hasCover: thumbnail != null,
          coverUrl: thumbnail,
        );
 
+  final TwitchVideoKind kind;
   final RemoteVideoInfo info;
   final Future<ResolvedPlaybackSource> Function() resolve;
   final Future<HlsPlaylistInfo> Function(String)? probe;
@@ -82,7 +151,8 @@ final class TwitchVideoClient
   @override
   Future<List<RemoteVideoInfo>> listRemoteVideos() async => [info];
   @override
-  bool get isLive => _source?.capabilities.isLive ?? true;
+  bool get isLive =>
+      _source?.capabilities.isLive ?? kind == TwitchVideoKind.live;
   @override
   bool get canSeek => _source?.capabilities.canSeek == true || supportsDvr;
   @override
@@ -129,7 +199,12 @@ final class TwitchVideoClient
     final ResolvedPlaybackSource? initial = _pendingInitialSource;
     _pendingInitialSource = null;
     final ResolvedPlaybackSource source = initial ?? await resolve();
-    if (!isValidTwitchPlaybackSource(source)) {
+    if (!isValidTwitchPlaybackSource(
+      source,
+      mediaTypes: kind == TwitchVideoKind.clip
+          ? const <String>{'mp4'}
+          : const <String>{'hls'},
+    )) {
       throw const TwitchException('invalid_source');
     }
     final List<QualityVariant> variants = source.qualityVariants

@@ -19,7 +19,7 @@ import 'package:fushi/src/models/app_model.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
 import 'package:fushi/src/pages/implementations/video_fushi_page.dart'
-    show playTwitchLive;
+    show playTwitchLive, playTwitchRecording;
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:fushi/src/models/module_id.dart';
@@ -295,6 +295,7 @@ class _BrowseOnlineSourcesViewState
                 extendBodyBehindHeader: false,
                 body: TwitchFeedPage(
                   onPlay: playTwitchLive,
+                  onPlayRecording: playTwitchRecording,
                   database: _appModel.database,
                   active: true,
                 ),

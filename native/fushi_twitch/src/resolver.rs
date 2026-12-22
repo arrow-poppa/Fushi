@@ -7,12 +7,17 @@
 //!   manual selection, priority order, optional failover, bounded retries with exponential
 //!   backoff, a circuit breaker and an on-demand health check that is suspended while the
 //!   Twitch provider is inactive.
-//! * [`AuthorizedDirectResolver`]: gated behind `directPlaybackEnabled` (default off); it
-//!   contains no Twitch private API code and returns `authorization_required` when disabled.
+//! * [`AuthorizedDirectResolver`]: gated behind `directPlaybackEnabled` (default off, the
+//!   user's "Use Twitch's internal API" switch). It holds no Twitch address itself: the provider
+//!   it calls once enabled is `crate::gql::DirectPlayback`, the only module that knows them, and
+//!   it answers `authorization_required` without calling anything while the switch is off.
 //!
 //! Hard invariants for custom endpoints: no third-party URL is compiled in; the resolver has
 //! no access to Twitch OAuth tokens, cookies or user identity and sends none of them; only an
 //! allowlist of non-credential headers is ever forwarded.
+//!
+//! The source order of `auto` is the user's endpoints first, then (switch on) the direct
+//! provider. The official embedded player is the Dart side's last resort, not a resolver.
 
 use crate::chat::EventHub;
 use crate::config::MAX_PLAYLIST_BYTES;
@@ -253,7 +258,7 @@ pub fn validate_headers(input: Option<&Value>) -> TwResult<BTreeMap<String, Stri
 /// Builds the normalized source from a parsed playlist. A master playlist does not say whether
 /// it is live, so the resolver's own knowledge (`live_hint`) decides.
 #[allow(clippy::too_many_arguments)]
-fn build_source(
+pub(crate) fn build_source(
     source_uri: String,
     info: &HlsPlaylistInfo,
     live_hint: bool,
@@ -358,7 +363,7 @@ fn pointer_only_source(
     }
 }
 
-fn fresh_metadata(resolver: &str, endpoint_id: Option<&str>) -> RecoveryMetadata {
+pub(crate) fn fresh_metadata(resolver: &str, endpoint_id: Option<&str>) -> RecoveryMetadata {
     RecoveryMetadata {
         resolver: resolver.to_string(),
         endpoint_id: endpoint_id.map(str::to_string),
@@ -1380,7 +1385,8 @@ impl StreamResolver for CustomEndpointResolver {
 
 // ----------------------------------------------------------------- direct resolver
 
-/// Extension point for a future, separately authorized direct playback implementation.
+/// Where direct playback comes from once the user has switched it on. The production
+/// implementation is `crate::gql::DirectPlayback`; tests install their own.
 pub trait DirectPlaybackProvider: Send + Sync {
     fn resolve<'a>(
         &'a self,
@@ -1388,8 +1394,8 @@ pub trait DirectPlaybackProvider: Send + Sync {
     ) -> BoxFuture<'a, TwResult<ResolvedPlaybackSource>>;
 }
 
-/// Gated direct Twitch playback. Disabled by default; there is no WebView fallback and no
-/// private Twitch API code in this crate.
+/// Gated direct Twitch playback. Disabled by default, and while it is disabled the provider is
+/// not called: no request is made, not even a probe. There is no WebView fallback here.
 pub struct AuthorizedDirectResolver {
     enabled: AtomicBool,
     provider: RwLock<Option<Arc<dyn DirectPlaybackProvider>>>,
@@ -1407,6 +1413,10 @@ impl AuthorizedDirectResolver {
         self.enabled.store(enabled, Ordering::SeqCst);
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
     pub fn set_provider(&self, provider: Option<Arc<dyn DirectPlaybackProvider>>) {
         *self.provider.write().unwrap_or_else(|e| e.into_inner()) = provider;
     }
@@ -1422,10 +1432,10 @@ impl StreamResolver for AuthorizedDirectResolver {
         request: &'a ResolveRequest,
     ) -> BoxFuture<'a, TwResult<ResolvedPlaybackSource>> {
         Box::pin(async move {
-            if !self.enabled.load(Ordering::SeqCst) {
+            if !self.is_enabled() {
                 return Err(TwError::with_message(
                     code::AUTHORIZATION_REQUIRED,
-                    "direct Twitch playback requires written authorization from Twitch and is disabled",
+                    "direct playback through Twitch's internal API is switched off",
                 ));
             }
             let provider = self
@@ -1437,7 +1447,7 @@ impl StreamResolver for AuthorizedDirectResolver {
                 Some(provider) => provider.resolve(request).await,
                 None => Err(TwError::with_message(
                     code::DIRECT_UNAVAILABLE,
-                    "no authorized direct playback provider is installed in this build",
+                    "no direct playback provider is installed",
                 )),
             }
         })
@@ -1445,6 +1455,42 @@ impl StreamResolver for AuthorizedDirectResolver {
 }
 
 // ----------------------------------------------------------------------------- hub
+
+/// Whether the user's endpoints having failed with `error` leaves room for the next source: the
+/// endpoints are exhausted or unusable for this target, as opposed to a request that is wrong.
+fn falls_through(error: &TwError) -> bool {
+    matches!(
+        error.code,
+        code::ENDPOINT_FAILED
+            | code::CIRCUIT_OPEN
+            | code::NO_ENDPOINT
+            | code::UNSUPPORTED_KIND
+            | code::NOT_FOUND
+    )
+}
+
+/// The error of an `auto` resolve in which the endpoints and then the direct provider failed.
+/// Dart picks the actionable reason out of the `source:code[:status]` entries (the same shape the
+/// endpoint failures use), so each failed source is one entry, the direct one last. A definitive
+/// answer about the channel itself stands on its own.
+fn merge_failures(proxies: &TwError, direct: TwError) -> TwError {
+    if matches!(
+        direct.code,
+        code::NOT_FOUND | code::INVALID_CHANNEL | code::CANCELLED
+    ) {
+        return direct;
+    }
+    let summary = format!(
+        "{} {}",
+        EndpointFailure::new("custom", proxies),
+        EndpointFailure::new("direct", &direct)
+    );
+    let merged = TwError::with_message(code::ENDPOINT_FAILED, &summary);
+    match direct.status.or(proxies.status) {
+        Some(status) => merged.status(status),
+        None => merged,
+    }
+}
 
 /// Owns the three resolvers and the optional periodic health task.
 pub struct ResolverHub {
@@ -1478,6 +1524,10 @@ impl ResolverHub {
 
     pub fn set_direct_enabled(&self, enabled: bool) {
         self.direct.set_enabled(enabled);
+    }
+
+    pub fn set_direct_provider(&self, provider: Arc<dyn DirectPlaybackProvider>) {
+        self.direct.set_provider(Some(provider));
     }
 
     fn custom(&self) -> Option<Arc<CustomEndpointResolver>> {
@@ -1560,12 +1610,34 @@ impl ResolverHub {
                         return fixture.resolve(request).await;
                     }
                 }
+                let mut proxies: Option<TwError> = None;
                 if let Some(custom) = self.custom() {
                     if custom.has_enabled_endpoint() {
-                        return custom.resolve(request).await;
+                        match custom.resolve(request).await {
+                            Ok(source) => return Ok(source),
+                            // The next source is tried only when the user switched the internal
+                            // API on. Otherwise the endpoints' failure is the answer, unchanged,
+                            // and nothing else is contacted.
+                            Err(error) if self.direct.is_enabled() && falls_through(&error) => {
+                                proxies = Some(error);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
-                self.direct.resolve(request).await
+                match (self.direct.resolve(request).await, proxies) {
+                    (Ok(mut source), Some(failure)) => {
+                        source.recovery_metadata.attempts += 1;
+                        source
+                            .recovery_metadata
+                            .failover_from
+                            .push(EndpointFailure::new("custom", &failure).to_string());
+                        Ok(source)
+                    }
+                    (Ok(source), None) => Ok(source),
+                    (Err(error), Some(failure)) => Err(merge_failures(&failure, error)),
+                    (Err(error), None) => Err(error),
+                }
             }
             _ => Err(TwError::with_message(
                 code::INVALID_REQUEST,
@@ -2558,6 +2630,191 @@ mod tests {
         assert_eq!(health["active"], false);
         assert_eq!(health["checked"], false);
         hub.shutdown();
+    }
+
+    /// Counts its calls and answers like [`Always`].
+    struct Counting {
+        calls: AtomicU64,
+    }
+
+    impl Counting {
+        fn calls(&self) -> u64 {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl DirectPlaybackProvider for Counting {
+        fn resolve<'a>(
+            &'a self,
+            request: &'a ResolveRequest,
+        ) -> BoxFuture<'a, TwResult<ResolvedPlaybackSource>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Always.resolve(request).await
+            })
+        }
+    }
+
+    /// A provider whose answer is always `error`.
+    struct Failing {
+        error: TwError,
+    }
+
+    impl DirectPlaybackProvider for Failing {
+        fn resolve<'a>(
+            &'a self,
+            _request: &'a ResolveRequest,
+        ) -> BoxFuture<'a, TwResult<ResolvedPlaybackSource>> {
+            Box::pin(async move { Err(self.error.clone()) })
+        }
+    }
+
+    fn vod(id: &str) -> ResolveRequest {
+        ResolveRequest {
+            target: ResolveTarget::Vod(id.to_string()),
+            preferred_quality: None,
+            audio_only: false,
+        }
+    }
+
+    /// A hub whose one configured endpoint answers 500, with a counting direct provider.
+    fn hub_with_failing_endpoint(direct_enabled: bool) -> (ResolverHub, Arc<Counting>) {
+        let fetcher = FakeFetcher::new(vec![("r.example", vec![status(500)])]);
+        let events = Arc::new(EventHub::new(64, 64, 33));
+        let hub = ResolverHub::new(fetcher, Arc::new(RequestFilter::new()), events);
+        let direct = Arc::new(Counting {
+            calls: AtomicU64::new(0),
+        });
+        hub.set_direct_provider(direct.clone());
+        hub.set_direct_enabled(direct_enabled);
+        hub.configure(
+            &json!({
+                "endpoints": [{"id": "e", "url": "https://r.example"}],
+                "policy": {"autoFailover": true, "maxRetries": 0},
+            }),
+            false,
+        )
+        .unwrap();
+        (hub, direct)
+    }
+
+    #[tokio::test]
+    async fn auto_goes_on_to_the_direct_provider_only_when_the_switch_is_on() {
+        let (hub, direct) = hub_with_failing_endpoint(true);
+        let source = hub.resolve("auto", &live("abc")).await.unwrap();
+        assert_eq!(source.recovery_metadata.resolver, "direct");
+        assert_eq!(
+            source.recovery_metadata.failover_from,
+            ["custom:endpoint_failed:500"],
+            "the endpoints' failure is kept, in the shape every failure has"
+        );
+        assert_eq!(source.recovery_metadata.attempts, 2);
+        assert_eq!(direct.calls(), 1);
+
+        let (hub, direct) = hub_with_failing_endpoint(false);
+        let error = hub.resolve("auto", &live("abc")).await.unwrap_err();
+        assert_eq!(error.code, code::ENDPOINT_FAILED);
+        assert_eq!(
+            error.message.as_deref(),
+            Some("e:server_error:500"),
+            "with the switch off the endpoints' error is returned unchanged"
+        );
+        assert_eq!(direct.calls(), 0, "the switch is off: nothing is contacted");
+    }
+
+    #[tokio::test]
+    async fn auto_resolves_videos_and_clips_directly_when_the_endpoints_cannot() {
+        // Endpoints resolve live channels only: `unsupported_kind` leaves room for the next source.
+        let (hub, direct) = hub_with_failing_endpoint(true);
+        assert_eq!(
+            hub.resolve("auto", &vod("55"))
+                .await
+                .unwrap()
+                .recovery_metadata
+                .resolver,
+            "direct"
+        );
+        assert_eq!(direct.calls(), 1);
+        let (hub, direct) = hub_with_failing_endpoint(false);
+        assert_eq!(
+            hub.resolve("auto", &vod("55")).await.unwrap_err().code,
+            code::UNSUPPORTED_KIND
+        );
+        assert_eq!(direct.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_does_not_call_the_direct_provider_when_the_endpoints_succeed_or_the_request_is_wrong()
+     {
+        let fetcher = FakeFetcher::new(vec![("r.example", vec![playlist(MASTER)])]);
+        let events = Arc::new(EventHub::new(64, 64, 33));
+        let hub = ResolverHub::new(fetcher, Arc::new(RequestFilter::new()), events);
+        let direct = Arc::new(Counting {
+            calls: AtomicU64::new(0),
+        });
+        hub.set_direct_provider(direct.clone());
+        hub.set_direct_enabled(true);
+        hub.configure(
+            &json!({"endpoints": [{"id": "e", "url": "https://r.example"}]}),
+            false,
+        )
+        .unwrap();
+        let source = hub.resolve("auto", &live("abc")).await.unwrap();
+        assert_eq!(source.recovery_metadata.resolver, "custom");
+        assert_eq!(
+            hub.resolve("auto", &live("not a channel"))
+                .await
+                .unwrap_err()
+                .code,
+            code::INVALID_CHANNEL
+        );
+        assert_eq!(direct.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_reports_both_failures_in_the_endpoint_failure_shape() {
+        let fetcher = FakeFetcher::new(vec![("r.example", vec![status(500)])]);
+        let build = |error: TwError| {
+            let hub = ResolverHub::new(
+                fetcher.clone(),
+                Arc::new(RequestFilter::new()),
+                Arc::new(EventHub::new(64, 64, 33)),
+            );
+            hub.set_direct_provider(Arc::new(Failing { error }));
+            hub.set_direct_enabled(true);
+            hub.configure(
+                &json!({
+                    "endpoints": [{"id": "e", "url": "https://r.example"}],
+                    "policy": {"autoFailover": true, "maxRetries": 0},
+                }),
+                false,
+            )
+            .unwrap();
+            hub
+        };
+
+        let hub = build(TwError::new(code::INTEGRITY_REQUIRED));
+        let error = hub.resolve("auto", &live("abc")).await.unwrap_err();
+        assert_eq!(error.code, code::ENDPOINT_FAILED);
+        assert_eq!(
+            error.message.as_deref(),
+            Some("custom:endpoint_failed:500 direct:integrity_required")
+        );
+        assert_eq!(error.status, Some(500));
+
+        let hub = build(TwError::new(code::RATE_LIMITED).status(429));
+        let error = hub.resolve("auto", &live("abc")).await.unwrap_err();
+        assert_eq!(
+            error.message.as_deref(),
+            Some("custom:endpoint_failed:500 direct:rate_limited:429")
+        );
+        assert_eq!(error.status, Some(429), "the direct status is the latest");
+
+        // An offline or unknown channel is an answer, not a failure of the sources.
+        let hub = build(TwError::new(code::NOT_FOUND).status(404));
+        let error = hub.resolve("auto", &live("abc")).await.unwrap_err();
+        assert_eq!(error.code, code::NOT_FOUND);
+        assert_eq!(error.status, Some(404));
     }
 
     #[test]

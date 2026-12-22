@@ -86,7 +86,15 @@ const String kTwitchPolicyKey = 'twitch.resolver_policy.v1';
 /// The request filter (`TwitchFilterSettings.encode`).
 const String kTwitchFilterKey = 'twitch.request_filter.v1';
 
+/// `bool`, default [kTwitchUseInternalApiDefault]: the user's opt-in to Twitch's
+/// own internal API for direct playback (no proxy). It is a runtime setting and
+/// never a build flag: off, the native core makes no request of that kind.
+const String kTwitchUseInternalApiKey = 'twitch.use_internal_api.v1';
+
 const bool kTwitchActiveDefault = true;
+
+/// The internal API is off until the user switches it on.
+const bool kTwitchUseInternalApiDefault = false;
 
 /// Latency profiles handed to the player (`playTwitchLive(latencyProfile:)`).
 const String kTwitchLatencyStandard = 'standard';
@@ -122,6 +130,7 @@ const List<String> kTwitchPrefKeys = <String>[
   kTwitchEventTransportKey,
   kTwitchPolicyKey,
   kTwitchFilterKey,
+  kTwitchUseInternalApiKey,
 ];
 
 /// A Twitch application Client ID is a short alphanumeric token; this rejects
@@ -153,6 +162,7 @@ final class TwitchPrefsData {
     this.eventTransport = kTwitchTransportAuto,
     this.policy = const TwitchEndpointPolicy(),
     this.filter = const TwitchFilterSettings(),
+    this.useInternalApi = kTwitchUseInternalApiDefault,
   });
 
   final String clientId;
@@ -166,6 +176,9 @@ final class TwitchPrefsData {
   final String eventTransport;
   final TwitchEndpointPolicy policy;
   final TwitchFilterSettings filter;
+
+  /// The user opted in to Twitch's internal API for direct playback.
+  final bool useInternalApi;
 }
 
 /// Decodes a stored string value; [fallback] for a missing or unreadable one.
@@ -274,6 +287,10 @@ TwitchPrefsData decodeTwitchPrefs(
     ),
     policy: TwitchEndpointPolicy.decode(raw[kTwitchPolicyKey]),
     filter: TwitchFilterSettings.decode(raw[kTwitchFilterKey]),
+    useInternalApi: decodeTwitchBool(
+      raw[kTwitchUseInternalApiKey],
+      fallback: kTwitchUseInternalApiDefault,
+    ),
   );
 }
 
@@ -292,6 +309,7 @@ Map<String, String> encodeTwitchPrefs(TwitchPrefsData data) => <String, String>{
   kTwitchEventTransportKey: encodeTwitchString(data.eventTransport),
   kTwitchPolicyKey: data.policy.encode(),
   kTwitchFilterKey: data.filter.encode(),
+  kTwitchUseInternalApiKey: encodeTwitchBool(data.useInternalApi),
 };
 
 /// Reads one stored preference (null when absent).
@@ -385,6 +403,11 @@ class TwitchPrefsStore extends ChangeNotifier {
 
   TwitchEndpointPolicy get policy => _data.policy;
   TwitchFilterSettings get filter => _data.filter;
+
+  /// The user's opt-in to Twitch's internal API for direct playback (default
+  /// off). The hub forwards it to the native core, which makes no request of
+  /// that kind while it is off.
+  bool get useInternalApi => _data.useInternalApi;
 
   /// Reads every preference once; concurrent callers share the read. Unreadable
   /// storage keeps the defaults.
@@ -522,6 +545,13 @@ class TwitchPrefsStore extends ChangeNotifier {
     return _changed(kTwitchFilterKey, next.encode());
   }
 
+  Future<void> setUseInternalApi(bool value) {
+    if (!_loaded) return load().then((_) => setUseInternalApi(value));
+    if (value == _data.useInternalApi) return Future<void>.value();
+    _data = _copy(useInternalApi: value);
+    return _changed(kTwitchUseInternalApiKey, encodeTwitchBool(value));
+  }
+
   TwitchPrefsData _copy({
     String? clientId,
     bool? active,
@@ -534,6 +564,7 @@ class TwitchPrefsStore extends ChangeNotifier {
     String? eventTransport,
     TwitchEndpointPolicy? policy,
     TwitchFilterSettings? filter,
+    bool? useInternalApi,
   }) => TwitchPrefsData(
     clientId: clientId ?? _data.clientId,
     active: active ?? _data.active,
@@ -547,6 +578,7 @@ class TwitchPrefsStore extends ChangeNotifier {
     eventTransport: eventTransport ?? _data.eventTransport,
     policy: policy ?? _data.policy,
     filter: filter ?? _data.filter,
+    useInternalApi: useInternalApi ?? _data.useInternalApi,
   );
 
   Future<void> _changed(String storageKey, String encoded) {

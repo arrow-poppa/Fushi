@@ -392,8 +392,12 @@ mod tests {
         );
         assert!(
             filter
-                .evaluate(&url("https://usher.ttvnw.net/api/channel/hls/x.m3u8"))
-                .allowed
+                .evaluate(&url(&format!(
+                    "{}/api/channel/hls/x.m3u8",
+                    crate::gql::DEFAULT_USHER_BASE_URL
+                )))
+                .allowed,
+            "the built-in rules never block the hosts of Twitch's own streams"
         );
         assert!(
             filter

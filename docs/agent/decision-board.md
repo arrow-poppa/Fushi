@@ -100,3 +100,8 @@ node scripts/decisions.mjs show <id>
 - **Twitch 直播默认改回 Fushi libmpv 播放器（Automatic 代理故障切换默认，官方嵌入降为最终兜底）** — 来源：用户请求 2026-12-22 Round 2（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`）；拍板结果：**做（`do`），取代上条「官方嵌入默认」决定**。
   - 默认播放源改为 `Automatic`：直播优先通过 Rust `CustomEndpointResolver` 走 Fushi 自带 libmpv 播放器（`VideoFushiPage`）。用户若选了偏好代理预设则先试该预设，未选则按快速顺序（短超时、零单节点重试）自动切换内置代理预设，并记住上次成功的预设下次优先尝试；自定义 HTTPS 端点同样走 libmpv。
   - 官方嵌入播放器（`player.twitch.tv` WebView）降为所有代理均失败时的最终兜底（展示明确失败原因与「Retry with proxy」操作），以及非直连模式下的 VOD / 剪辑播放。安全边界与单一预设注册表守卫保持不变。
+- **Twitch 内部 API 直连播放（可选开关，默认关闭）** — 来源：用户请求 2026-12-22 Round 3（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，经架构评审转述）；拍板结果：**做（`do`）**，**只对一个模块覆盖早前「不使用 Twitch 私有 API」约束**。
+  - 设置里新增运行时开关「Use Twitch's internal API」（偏好键 `twitch.use_internal_api.v1`，默认关闭，附简短警告：该接口不对第三方应用开放、Twitch 可随时变更或封禁、Twitch 自家广告仍在流内）。它取代原来的编译期开关 `FUSHI_TWITCH_DIRECT_PLAYBACK`（已删除，不再有任何编译期入口）；开关关闭时原生核心在发出任何请求之前就返回 `authorization_required`，零请求。
+  - 开关打开后的来源顺序：用户代理（Automatic 预设 / 自定义端点）→ 内部 API 直连 → 官方嵌入兜底；顺序由 Rust 解析器（`resolver: auto`）决定。直播与点播（VOD，可拖动）走 libmpv，剪辑走签名 MP4；选择 Official 时仍只打开官方嵌入，不碰任何其他来源。
+  - 收口：所有 GraphQL / usher 主机、操作名、持久化查询哈希与公开 client id 只出现在 `native/fushi_twitch/src/gql.rs`（含其测试夹具），守卫 `fushi/test/media/video/twitch/twitch_private_api_confinement_guard_test.dart` 禁止其余 Rust / Dart 文件出现；Rust 测试对本地 mock 服务验证 token → usher URL、错误码、凭据不外泄到非 Twitch 主机、开关关闭时零请求。
+  - 安全边界不变：不发送 OAuth token / cookie / 用户标识（匿名请求，同官方网页播放器）；不跟随重定向；保持 crate 诚实的 User-Agent（不伪装浏览器）；遇到完整性校验返回 `integrity_required` 并回退官方播放器，不做任何绕过；不处理广告。

@@ -1109,9 +1109,12 @@ Future<void> playTwitchLive(
     final TwitchPlaybackPlan plan = await planTwitchPlayback(
       source: activeSource,
       hasEnabledCustomEndpoint: hub.hasActiveResolverEndpoints,
+      useInternalApi: hub.useInternalApi,
+      // `auto`: the user's endpoints first and, only when the user switched
+      // Twitch's internal API on, Twitch's own streams next. The core decides.
       resolve: () async {
         await ensureSession();
-        return client.resolve(channel: channel, resolver: 'custom');
+        return client.resolve(channel: channel, resolver: 'auto');
       },
     );
     if (!context.mounted) return;
@@ -1132,7 +1135,7 @@ Future<void> playTwitchLive(
             await ensureSession();
             final ResolvedPlaybackSource resolved = await client.resolve(
               channel: channel,
-              resolver: 'custom',
+              resolver: 'auto',
             );
             unawaited(
               hub.recordWorkingProxyPreset(resolved.recovery.endpointId),
@@ -1215,6 +1218,71 @@ Future<void> playTwitchLive(
         }
     }
   }
+}
+
+/// Plays a Twitch video or clip in Fushi's player straight from Twitch, which
+/// the user opted into ([TwitchSessionHub.internalApiInUse]). Returns false,
+/// having opened nothing, when that is not possible (the switch is off, the
+/// official player is chosen, or Twitch gave no playable file): the caller then
+/// opens the official embed.
+Future<bool> playTwitchRecording(
+  BuildContext context, {
+  required TwitchClient client,
+  required TwitchVideoKind kind,
+  required String id,
+  required String title,
+  String? thumbnail,
+}) async {
+  if (!isTwitchSourcesAvailable || kind == TwitchVideoKind.live) return false;
+  final TwitchSessionHub hub = TwitchSessionHub.instance;
+  if (!hub.internalApiInUse) return false;
+  final NavigatorState navigator = Navigator.of(context);
+  final AppModel app = ProviderScope.containerOf(
+    context,
+    listen: false,
+  ).read(appProvider);
+  final Set<String> mediaTypes = kind == TwitchVideoKind.clip
+      ? const <String>{'mp4'}
+      : const <String>{'hls'};
+  // Only Twitch's own streams hold videos and clips, so no proxy is asked.
+  Future<ResolvedPlaybackSource> resolve() async {
+    await hub.ensurePlayerSession(client);
+    return client.resolve(
+      videoId: kind == TwitchVideoKind.vod ? id : null,
+      clipId: kind == TwitchVideoKind.clip ? id : null,
+      resolver: 'direct',
+    );
+  }
+
+  final ResolvedPlaybackSource first;
+  try {
+    first = await resolve();
+  } on Object {
+    return false;
+  }
+  if (!isValidTwitchPlaybackSource(first, mediaTypes: mediaTypes)) return false;
+  if (!context.mounted) return true;
+  final TwitchVideoClient video = TwitchVideoClient.recording(
+    kind: kind,
+    mediaId: id,
+    title: title,
+    thumbnail: thumbnail,
+    latencyProfile: hub.prefs?.latencyProfile ?? kTwitchLatencyStandard,
+    initialSource: first,
+    resolve: resolve,
+  );
+  await navigator.push(
+    adaptivePageRoute<void>(
+      context: context,
+      builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
+        info: video.info,
+        client: video,
+        repo: VideoBookRepository(app.database),
+        ownsRemoteClient: true,
+      ),
+    ),
+  );
+  return true;
 }
 
 class VideoFushiPage extends ConsumerStatefulWidget {

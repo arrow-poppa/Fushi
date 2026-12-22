@@ -5,6 +5,7 @@
 //! hosts and only after `allowLocalOverrides` is set explicitly.
 
 use crate::error::{TwError, TwResult, code};
+use crate::gql::{DEFAULT_GQL_URL, DEFAULT_USHER_BASE_URL};
 use crate::net::{parse_url, url_allowed};
 use crate::util::{get_bool, get_str, get_u64};
 use serde_json::Value;
@@ -27,6 +28,10 @@ pub struct Config {
     pub oauth_base_url: String,
     pub helix_base_url: String,
     pub eventsub_ws_url: String,
+    /// Where the opt-in direct playback module sends its requests (see `gql.rs`). The defaults
+    /// are named there, never here; a base only differs for the loopback test servers.
+    pub gql_url: String,
+    pub usher_base_url: String,
     pub allow_local_overrides: bool,
     pub connect_timeout_ms: u64,
     pub request_timeout_ms: u64,
@@ -48,6 +53,8 @@ impl Default for Config {
             oauth_base_url: DEFAULT_OAUTH_BASE_URL.to_string(),
             helix_base_url: DEFAULT_HELIX_BASE_URL.to_string(),
             eventsub_ws_url: DEFAULT_EVENTSUB_WS_URL.to_string(),
+            gql_url: DEFAULT_GQL_URL.to_string(),
+            usher_base_url: DEFAULT_USHER_BASE_URL.to_string(),
             allow_local_overrides: false,
             connect_timeout_ms: 8_000,
             request_timeout_ms: 20_000,
@@ -106,12 +113,20 @@ impl Config {
         if let Some(url) = get_str(patch, "eventsubUrl") {
             next.eventsub_ws_url = normalized_base(&url, allow, true)?;
         }
+        if let Some(url) = get_str(patch, "gqlUrl") {
+            next.gql_url = normalized_base(&url, allow, false)?;
+        }
+        if let Some(url) = get_str(patch, "usherBaseUrl") {
+            next.usher_base_url = normalized_base(&url, allow, false)?;
+        }
         if !allow {
             // Turning the override off must not leave a plain-http endpoint behind.
             for (current, websocket) in [
                 (&next.oauth_base_url, false),
                 (&next.helix_base_url, false),
                 (&next.eventsub_ws_url, true),
+                (&next.gql_url, false),
+                (&next.usher_base_url, false),
             ] {
                 parse_url(current, false, websocket)?;
             }
@@ -276,7 +291,16 @@ mod tests {
         assert_eq!(cfg.oauth_base_url, "https://id.twitch.tv/oauth2");
         assert_eq!(cfg.helix_base_url, "https://api.twitch.tv/helix");
         assert_eq!(cfg.eventsub_ws_url, "wss://eventsub.wss.twitch.tv/ws");
-        assert!(!cfg.direct_playback_enabled);
+        assert_eq!(cfg.gql_url, DEFAULT_GQL_URL);
+        assert_eq!(cfg.usher_base_url, DEFAULT_USHER_BASE_URL);
+        assert!(
+            DEFAULT_GQL_URL.starts_with("https://")
+                && DEFAULT_USHER_BASE_URL.starts_with("https://")
+        );
+        assert!(
+            !cfg.direct_playback_enabled,
+            "the internal API stays off until the user switches it on"
+        );
         assert!(!cfg.allow_local_overrides);
         assert_eq!(cfg.batch_window_ms, 33);
         assert!(cfg.client_id.is_empty());
@@ -288,15 +312,29 @@ mod tests {
         let patch = json!({"helixBaseUrl": "http://127.0.0.1:9/helix"});
         assert_eq!(cfg.apply(&patch).unwrap_err().code, code::INSECURE_URL);
         assert_eq!(cfg.helix_base_url, DEFAULT_HELIX_BASE_URL);
+        for plain in [
+            json!({"gqlUrl": "http://127.0.0.1:9/x"}),
+            json!({"usherBaseUrl": "http://127.0.0.1:9/x"}),
+        ] {
+            assert_eq!(
+                cfg.apply(&plain).unwrap_err().code,
+                code::INSECURE_URL,
+                "{plain} needs the explicit local override too"
+            );
+        }
         let patch = json!({
             "allowLocalOverrides": true,
             "helixBaseUrl": "http://127.0.0.1:9/helix/",
             "oauthBaseUrl": "http://localhost:9/oauth2",
             "eventsubUrl": "ws://127.0.0.1:9/ws",
+            "gqlUrl": "http://127.0.0.1:9/gql",
+            "usherBaseUrl": "http://localhost:9/usher/",
         });
         cfg.apply(&patch).unwrap();
         assert_eq!(cfg.helix_base_url, "http://127.0.0.1:9/helix");
         assert_eq!(cfg.eventsub_ws_url, "ws://127.0.0.1:9/ws");
+        assert_eq!(cfg.gql_url, "http://127.0.0.1:9/gql");
+        assert_eq!(cfg.usher_base_url, "http://localhost:9/usher");
         // A remote plain-http host stays rejected even with the override.
         let remote = json!({"helixBaseUrl": "http://example.com/helix"});
         assert_eq!(cfg.apply(&remote).unwrap_err().code, code::INSECURE_URL);

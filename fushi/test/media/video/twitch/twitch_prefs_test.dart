@@ -207,6 +207,11 @@ void main() {
       expect(data.eventTransport, kTwitchTransportAuto);
       expect(data.policy.maxRetries, 1);
       expect(data.filter.enabled, isFalse);
+      expect(
+        data.useInternalApi,
+        isFalse,
+        reason: "Twitch's internal API is off until the user turns it on",
+      );
     });
 
     test('round-trips every value', () {
@@ -231,6 +236,7 @@ void main() {
           block: <String>['ads.example'],
           allow: <String>['ok.example'],
         ),
+        useInternalApi: true,
       );
       final TwitchPrefsData back = decodeTwitchPrefs(encodeTwitchPrefs(data));
       expect(back.clientId, data.clientId);
@@ -249,6 +255,7 @@ void main() {
       expect(back.filter.builtin, isFalse);
       expect(back.filter.block, <String>['ads.example']);
       expect(back.filter.allow, <String>['ok.example']);
+      expect(back.useInternalApi, isTrue);
     });
 
     test('garbage and foreign values fall back to the defaults', () {
@@ -262,6 +269,7 @@ void main() {
         kTwitchEventTransportKey: '"carrier-pigeon"',
         kTwitchPolicyKey: 'not json',
         kTwitchFilterKey: '[1,2]',
+        kTwitchUseInternalApiKey: '"yes"',
       });
       expect(data.clientId, isEmpty);
       expect(data.active, isTrue);
@@ -273,6 +281,7 @@ void main() {
       expect(data.eventTransport, kTwitchTransportAuto);
       expect(data.policy.maxRetries, 1);
       expect(data.filter.enabled, isFalse);
+      expect(data.useInternalApi, isFalse, reason: 'never on by accident');
     });
 
     test('a Client ID looks like a short alphanumeric token', () {
@@ -405,6 +414,24 @@ void main() {
       expect(storage.values[kTwitchClientIdKey], '"abcdef0123456789"');
       expect(await store.setClientId(''), isTrue);
       expect(store.clientId, isEmpty);
+    });
+
+    test("Twitch's internal API switch persists and starts off", () async {
+      final _Storage storage = _Storage();
+      final TwitchPrefsStore store = _store(storage);
+      await store.load();
+      expect(store.useInternalApi, isFalse);
+      await store.setUseInternalApi(false);
+      expect(storage.writes, isEmpty, reason: 'nothing changed');
+      await store.setUseInternalApi(true);
+      expect(store.useInternalApi, isTrue);
+      expect(storage.values[kTwitchUseInternalApiKey], 'true');
+
+      final TwitchPrefsStore later = _store(storage);
+      await later.load();
+      expect(later.useInternalApi, isTrue, reason: 'read back after a restart');
+      await later.setUseInternalApi(false);
+      expect(storage.values[kTwitchUseInternalApiKey], 'false');
     });
 
     test('latency profile and transport accept only known values', () async {

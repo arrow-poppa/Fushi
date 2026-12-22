@@ -17,6 +17,8 @@ import 'package:fushi/src/media/video/twitch/twitch_sign_in_panel.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/media/video/twitch/twitch_video_client.dart'
+    show TwitchVideoKind, isValidTwitchPlaybackSource;
 import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
 import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
@@ -42,6 +44,50 @@ typedef TwitchPlay =
       VoidCallback? onOpenChannel,
     });
 
+/// Plays a video or a clip straight from Twitch in Fushi's player (the user's
+/// opt-in internal API). True when it did; false means the caller opens the
+/// official embed instead.
+typedef TwitchPlayRecording =
+    Future<bool> Function(
+      BuildContext context, {
+      required TwitchClient client,
+      required TwitchVideoKind kind,
+      required String id,
+      required String title,
+      String? thumbnail,
+    });
+
+Future<bool> Function(BuildContext, TwitchVod)? _vodHook(
+  TwitchPlayRecording? play,
+  TwitchClient client,
+) => play == null
+    ? null
+    : (BuildContext context, TwitchVod vod) {
+        final String thumbnail = vod.thumbnail(640, 360);
+        return play(
+          context,
+          client: client,
+          kind: TwitchVideoKind.vod,
+          id: vod.id,
+          title: vod.title,
+          thumbnail: thumbnail.isEmpty ? null : thumbnail,
+        );
+      };
+
+Future<bool> Function(BuildContext, TwitchClip)? _clipHook(
+  TwitchPlayRecording? play,
+  TwitchClient client,
+) => play == null
+    ? null
+    : (BuildContext context, TwitchClip clip) => play(
+        context,
+        client: client,
+        kind: TwitchVideoKind.clip,
+        id: clip.id,
+        title: clip.title,
+        thumbnail: clip.thumbnailUrl.isEmpty ? null : clip.thumbnailUrl,
+      );
+
 /// Only an explicit action on a Twitch link may leave the app.
 Uri? twitchExternalUri(String url) {
   final uri = Uri.tryParse(url);
@@ -61,10 +107,15 @@ class TwitchFeedPage extends StatefulWidget {
     required this.database,
     required this.active,
     required this.onPlay,
+    this.onPlayRecording,
   });
   final FushiDatabase database;
   final bool active;
   final TwitchPlay onPlay;
+
+  /// Plays videos and clips in Fushi's player when the user opted into
+  /// Twitch's internal API; null always opens the official embed.
+  final TwitchPlayRecording? onPlayRecording;
 
   @override
   State<TwitchFeedPage> createState() => _TwitchFeedPageState();
@@ -155,6 +206,8 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
           dataSource: ClientTwitchChannelDataSource(client),
           onPlayLive: (BuildContext ctx, String ch, TwitchStream? stream) =>
               _play(ctx, ch, stream),
+          tryPlayVod: _vodHook(widget.onPlayRecording, client),
+          tryPlayClip: _clipHook(widget.onPlayRecording, client),
           sessionListenable: _hub,
           isSessionActive: () => _hub.client == client && _hub.signedIn,
           onOpenSettings: _settings,
@@ -243,6 +296,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
                     initialTab: _hub.prefs!.startTab,
                     languages: _hub.prefs!.feedLanguages,
                     onPlay: _play,
+                    onPlayRecording: widget.onPlayRecording,
                     updateLanguages: (Set<String> selection) async {
                       try {
                         await _hub.prefs!.setFeedLanguages(selection);
@@ -514,6 +568,7 @@ class _Catalog extends StatefulWidget {
     required this.languages,
     required this.settings,
     required this.onPlay,
+    required this.onPlayRecording,
     required this.updateLanguages,
     required this.error,
   });
@@ -524,6 +579,7 @@ class _Catalog extends StatefulWidget {
   final ValueChanged<Set<String>> updateLanguages;
   final VoidCallback settings;
   final _Play onPlay;
+  final TwitchPlayRecording? onPlayRecording;
   final String? error;
   @override
   State<_Catalog> createState() => _CatalogState();
@@ -547,6 +603,8 @@ class _CatalogState extends State<_Catalog> {
           dataSource: ClientTwitchChannelDataSource(widget.client),
           onPlayLive: (BuildContext ctx, String ch, TwitchStream? stream) =>
               widget.onPlay(ctx, ch, stream),
+          tryPlayVod: _vodHook(widget.onPlayRecording, widget.client),
+          tryPlayClip: _clipHook(widget.onPlayRecording, widget.client),
           sessionListenable: TwitchSessionHub.instance,
           isSessionActive: () {
             final TwitchSessionHub hub = TwitchSessionHub.instance;
@@ -625,17 +683,41 @@ class _CatalogState extends State<_Catalog> {
   Future<ResolvedPlaybackSource?> _resolveInlinePreview(String channel) async {
     final TwitchSessionHub hub = TwitchSessionHub.instance;
     if (hub.playbackSource == TwitchPlaybackSource.officialPlayer ||
-        !hub.hasActiveResolverEndpoints) {
+        !(hub.hasActiveResolverEndpoints || hub.useInternalApi)) {
       return null;
     }
     try {
       await hub.ensurePlayerSession(widget.client);
+      // `auto`: the user's endpoints first and, only with the internal API
+      // switched on, Twitch's own streams next. The core decides.
       final ResolvedPlaybackSource source = await widget.client.resolve(
         channel: channel,
-        resolver: 'custom',
+        resolver: 'auto',
       );
       unawaited(hub.recordWorkingProxyPreset(source.recovery.endpointId));
       return source;
+    } on Object {
+      return null;
+    }
+  }
+
+  /// The playable file of a clip when the user opted into Twitch's internal
+  /// API; null plays the clip in the official embed.
+  Future<ResolvedPlaybackSource?> _resolveClipMedia(String clipId) async {
+    final TwitchSessionHub hub = TwitchSessionHub.instance;
+    if (!hub.internalApiInUse) return null;
+    try {
+      await hub.ensurePlayerSession(widget.client);
+      final ResolvedPlaybackSource source = await widget.client.resolve(
+        clipId: clipId,
+        resolver: 'direct',
+      );
+      return isValidTwitchPlaybackSource(
+            source,
+            mediaTypes: const <String>{'mp4'},
+          )
+          ? source
+          : null;
     } on Object {
       return null;
     }
@@ -761,6 +843,7 @@ class _CatalogState extends State<_Catalog> {
           child: tabsFor(overVideo: true),
         ),
         categories: () => client.topCategories(),
+        resolveClipMedia: _resolveClipMedia,
         clips: (String gameId, String? cursor, TwitchClipsWindow window) =>
             client.clips(
               gameId: gameId,

@@ -1167,15 +1167,21 @@ void main() {
       final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
       await rig.hub.prepare(rig.database);
       await rig.hub.ensureReady();
-      client.calls.clear();
+      expect(client.countPrefix('resolvers:'), 1);
+      final int started = client.calls.length;
 
       await rig.hub.setUseInternalApi(true);
-      expect(client.calls, <String>['direct:on']);
+      expect(client.calls.sublist(started), <String>['direct:on']);
       expect(client.directPlayback, isTrue);
       await rig.hub.setUseInternalApi(true);
-      expect(client.calls, <String>['direct:on'], reason: 'no change, no call');
+      expect(client.calls.sublist(started), <String>[
+        'direct:on',
+      ], reason: 'no change, no call');
       await rig.hub.setUseInternalApi(false);
-      expect(client.calls, <String>['direct:on', 'direct:off']);
+      expect(client.calls.sublist(started), <String>[
+        'direct:on',
+        'direct:off',
+      ]);
       expect(client.directPlayback, isFalse);
       expect(
         client.countPrefix('resolvers:'),

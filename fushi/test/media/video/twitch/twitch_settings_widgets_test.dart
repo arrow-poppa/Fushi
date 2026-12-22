@@ -152,10 +152,19 @@ Future<void> _showScreen(
   await tester.pumpAndSettle();
 }
 
-Future<void> _tapText(WidgetTester tester, String text) async {
-  await tester.tap(find.text(text));
+/// Taps [finder] after scrolling it into view. The page is a plain column in a
+/// scroller, so a row far down can lie past the window however tall the window
+/// is made: every tap here scrolls to its target first instead of betting on a
+/// window size that the next row would outgrow.
+Future<void> _tapIn(WidgetTester tester, Finder finder) async {
+  await tester.ensureVisible(finder);
+  await tester.pump();
+  await tester.tap(finder);
   await tester.pumpAndSettle();
 }
+
+Future<void> _tapText(WidgetTester tester, String text) =>
+    _tapIn(tester, find.text(text));
 
 VoidCallback? _pressOf<T extends Widget>(
   WidgetTester tester,
@@ -327,19 +336,19 @@ void main() {
         findsOneWidget,
       );
       expect(find.text(TwitchText.proxyThirdPartyTag), findsOneWidget);
-      await tester.tap(
+      await _tapIn(
+        tester,
         find.byKey(const ValueKey<String>('twitch-proxy-row-preset.pp_na')),
       );
-      await tester.pumpAndSettle();
       expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
       expect(rig.hub.prefs!.proxyPresetId, 'preset.pp_na');
       expect(tester.takeException(), isNull);
 
       // Tapping Automatic row clears pinned preset back to automatic order.
-      await tester.tap(
+      await _tapIn(
+        tester,
         find.byKey(const ValueKey<String>('twitch-proxy-row-auto')),
       );
-      await tester.pumpAndSettle();
       expect(rig.hub.prefs!.proxyPresetId, isEmpty);
 
       // Official player mode hides proxy picker and shows official card.

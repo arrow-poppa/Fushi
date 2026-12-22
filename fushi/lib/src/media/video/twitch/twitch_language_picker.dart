@@ -268,7 +268,7 @@ class TwitchLanguagePickerSheet extends StatefulWidget {
 
 class _TwitchLanguagePickerSheetState extends State<TwitchLanguagePickerSheet> {
   final TextEditingController _search = TextEditingController();
-  late Set<String> _draft = normalizeTwitchLanguages(
+  late final Set<String> _draft = normalizeTwitchLanguages(
     widget.initialSelected,
   ).toSet();
   String _query = '';

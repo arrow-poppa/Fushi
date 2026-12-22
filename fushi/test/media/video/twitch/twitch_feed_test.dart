@@ -163,38 +163,51 @@ void main() {
     expect(opened, isTrue);
   });
 
-  testWidgets('clips use the selected category and discard the old results', (
+  testWidgets('the Clips header floats over the video as one compact row', (
     tester,
   ) async {
-    final calls = <String>[];
+    var selected = TwitchFeedTab.clips;
+    var tools = 0;
     await tester.pumpWidget(
       MaterialApp(
+        theme: ThemeData.light(),
         home: Scaffold(
-          body: TwitchClipsList(
-            categories: () async => TwitchPage([
-              TwitchCategory.fromJson({'id': '1', 'name': 'Travel'}),
-              TwitchCategory.fromJson({'id': '2', 'name': 'Music'}),
-            ], null),
-            clips: (gameId, cursor) async {
-              calls.add(gameId);
-              return TwitchPage([
-                TwitchClip.fromJson({
-                  'title': 'Clip $gameId',
-                  'url': 'https://clips.twitch.tv/Sample',
-                }),
-              ], null);
-            },
+          backgroundColor: Colors.black,
+          body: StatefulBuilder(
+            builder: (_, update) => TwitchFeedTabs(
+              tab: selected,
+              overVideo: true,
+              onSelected: (value) => update(() => selected = value),
+              onTools: () => tools++,
+            ),
           ),
         ),
       ),
     );
+    // No heading row: "Clips" is only the selected tab.
+    expect(find.text('Clips'), findsOneWidget);
+    expect(find.text('Live Now'), findsNothing);
+    // White labels whatever the app theme is.
+    expect(tester.widget<Text>(find.text('Clips')).style?.color, Colors.white);
+    expect(
+      tester.widget<Text>(find.text('Live')).style?.color,
+      const Color(0xB3FFFFFF),
+    );
+    // The tools action ends the same row.
+    final action = find.byTooltip('Filters and discovery');
+    expect(
+      tester.getCenter(action).dy,
+      closeTo(tester.getCenter(find.text('Clips')).dy, 8),
+    );
+    expect(
+      tester.getCenter(action).dx,
+      greaterThan(tester.getCenter(find.text('Clips')).dx),
+    );
+    await tester.tap(action);
+    expect(tools, 1);
+    await tester.tap(find.text('Live'));
     await tester.pumpAndSettle();
-    expect(find.text('Clip 1'), findsOneWidget);
-    await tester.tap(find.text('Music'));
-    await tester.pumpAndSettle();
-    expect(calls, ['1', '2']);
-    expect(find.text('Clip 1'), findsNothing);
-    expect(find.text('Clip 2'), findsOneWidget);
+    expect(selected, TwitchFeedTab.live);
   });
 
   testWidgets('quick language toggles preserve the other selections', (

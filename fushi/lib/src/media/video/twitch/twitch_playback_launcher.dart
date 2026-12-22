@@ -54,13 +54,16 @@ Uri? twitchOfficialVodEmbedUri(String videoId) {
 }
 
 /// Builds the official Twitch embedded clip player URL for [clipId], or null
-/// when [clipId] is not a valid clip slug.
-Uri? twitchOfficialClipEmbedUri(String clipId) {
+/// when [clipId] is not a valid clip slug. [autoplay] and [muted] are sent only
+/// when given, so the plain call keeps the embed's own defaults.
+Uri? twitchOfficialClipEmbedUri(String clipId, {bool? autoplay, bool? muted}) {
   final String clean = clipId.trim();
   if (!_kClipSlugPattern.hasMatch(clean)) return null;
   return Uri.https(kTwitchOfficialClipsEmbedHost, '/embed', <String, String>{
     'clip': clean,
     'parent': kTwitchOfficialEmbedParent,
+    if (autoplay != null) 'autoplay': autoplay ? 'true' : 'false',
+    if (muted != null) 'muted': muted ? 'true' : 'false',
   });
 }
 

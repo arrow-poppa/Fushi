@@ -1,11 +1,15 @@
 import 'dart:async';
 
 import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
+import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_language_picker.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart'
     show TwitchPlayerChannelInfo;
+import 'package:fushi/src/media/video/twitch/twitch_live_tab.dart';
+import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
@@ -18,14 +22,12 @@ import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
 import 'package:fushi/src/utils/components/fushi_staggered_entrance.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
-import 'package:fushi/src/utils/components/glass/fushi_glass_chips.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_inputs.dart';
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 typedef TwitchPlay =
     Future<void> Function(
@@ -236,6 +238,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
                   return _Catalog(
                     key: ObjectKey(client),
                     client: client,
+                    active: _active,
                     settings: _settings,
                     initialTab: _hub.prefs!.startTab,
                     languages: _hub.prefs!.feedLanguages,
@@ -354,6 +357,7 @@ class TwitchFeedTabs extends StatelessWidget {
     this.onOpenLanguages,
     this.onRemoveLanguage,
     this.onClearLanguages,
+    this.overVideo = false,
   });
   final TwitchFeedTab tab;
   final ValueChanged<TwitchFeedTab> onSelected;
@@ -365,71 +369,102 @@ class TwitchFeedTabs extends StatelessWidget {
   final ValueChanged<String>? onRemoveLanguage;
   final VoidCallback? onClearLanguages;
 
-  @override
-  Widget build(BuildContext context) {
+  /// The compact variant that floats over a full-bleed video (the Clips tab):
+  /// white labels and underline whatever the theme is, the tools action at the
+  /// end of the tab row, and no heading row.
+  final bool overVideo;
+
+  Widget _tabs(BuildContext context) {
     final ThemeData theme = Theme.of(context);
     final TwitchPalette palette = TwitchPalette.of(context);
-    final bool showLanguageControls =
-        section == null && tab != TwitchFeedTab.clips;
-    final bool hasActiveLanguages = filtered || languages.isNotEmpty;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 18),
-          child: Row(
-            children: <Widget>[
-              for (final TwitchFeedTab t in TwitchFeedTab.values)
-                Padding(
-                  padding: const EdgeInsets.only(right: 22),
-                  child: Semantics(
-                    selected: t == tab && section == null,
-                    child: FushiPlainButton(
-                      onPressed: () => onSelected(t),
-                      borderRadius: BorderRadius.zero,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 9),
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            border: Border(
-                              bottom: BorderSide(
-                                width: 2.5,
-                                color: t == tab && section == null
-                                    ? palette.accentText
-                                    : Colors.transparent,
-                              ),
-                            ),
+    final Color selectedColor = overVideo ? Colors.white : palette.accentText;
+    final Color idleColor = overVideo
+        ? const Color(0xB3FFFFFF)
+        : theme.colorScheme.onSurfaceVariant;
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      child: Row(
+        children: <Widget>[
+          for (final TwitchFeedTab t in TwitchFeedTab.values)
+            Padding(
+              padding: const EdgeInsets.only(right: 22),
+              child: Semantics(
+                selected: t == tab && section == null,
+                child: FushiPlainButton(
+                  onPressed: () => onSelected(t),
+                  borderRadius: BorderRadius.zero,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 9),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        border: Border(
+                          bottom: BorderSide(
+                            width: 2.5,
+                            color: t == tab && section == null
+                                ? selectedColor
+                                : Colors.transparent,
                           ),
-                          child: Padding(
-                            padding: const EdgeInsets.only(bottom: 3),
-                            child: Text(
-                              t.title,
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: t == tab && section == null
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: t == tab && section == null
-                                    ? palette.accentText
-                                    : theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 3),
+                        child: Text(
+                          t.title,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: t == tab && section == null
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: t == tab && section == null
+                                ? selectedColor
+                                : idleColor,
                           ),
                         ),
                       ),
                     ),
                   ),
                 ),
-            ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final TwitchPalette palette = TwitchPalette.of(context);
+    final bool hasActiveLanguages = filtered || languages.isNotEmpty;
+    if (overVideo) {
+      return Row(
+        children: <Widget>[
+          Expanded(child: _tabs(context)),
+          FushiIconButtonControl(
+            tooltip: TwitchText.feedToolsTooltip,
+            onPressed: onTools,
+            icon: const FushiIcon(FushiIcons.settings, color: Colors.white),
           ),
-        ),
+          const SizedBox(width: 4),
+        ],
+      );
+    }
+    final bool showLanguageControls =
+        section == null && tab != TwitchFeedTab.clips;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        _tabs(context),
         const SizedBox(height: 8),
         Row(
           children: <Widget>[
             const SizedBox(width: 15),
             Expanded(
               child: Text(
-                section ?? (tab == TwitchFeedTab.clips ? 'Clips' : 'Live Now'),
+                section ??
+                    (tab == TwitchFeedTab.clips
+                        ? TwitchText.clipsHeading
+                        : TwitchText.liveNowHeading),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.titleMedium?.copyWith(
@@ -445,7 +480,7 @@ class TwitchFeedTabs extends StatelessWidget {
               ),
             ],
             FushiIconButtonControl(
-              tooltip: 'Filters and discovery',
+              tooltip: TwitchText.feedToolsTooltip,
               onPressed: onTools,
               icon: FushiIcon(
                 FushiIcons.settings,
@@ -474,6 +509,7 @@ class _Catalog extends StatefulWidget {
   const _Catalog({
     super.key,
     required this.client,
+    required this.active,
     required this.initialTab,
     required this.languages,
     required this.settings,
@@ -482,6 +518,7 @@ class _Catalog extends StatefulWidget {
     required this.error,
   });
   final TwitchClient client;
+  final bool active;
   final TwitchFeedTab initialTab;
   final List<String> languages;
   final ValueChanged<Set<String>> updateLanguages;
@@ -585,6 +622,54 @@ class _CatalogState extends State<_Catalog> {
     }
   }
 
+  Future<ResolvedPlaybackSource?> _resolveInlinePreview(String channel) async {
+    final TwitchSessionHub hub = TwitchSessionHub.instance;
+    if (hub.playbackSource == TwitchPlaybackSource.officialPlayer ||
+        !hub.hasActiveResolverEndpoints) {
+      return null;
+    }
+    try {
+      await hub.ensurePlayerSession(widget.client);
+      final ResolvedPlaybackSource source = await widget.client.resolve(
+        channel: channel,
+        resolver: 'custom',
+      );
+      unawaited(hub.recordWorkingProxyPreset(source.recovery.endpointId));
+      return source;
+    } on Object {
+      return null;
+    }
+  }
+
+  /// The Helix `started_at` that bounds a clip window; null reaches back
+  /// without limit.
+  static DateTime? _clipsStart(TwitchClipsWindow window) => switch (window) {
+    TwitchClipsWindow.day => DateTime.now().toUtc().subtract(
+      const Duration(days: 1),
+    ),
+    TwitchClipsWindow.week => DateTime.now().toUtc().subtract(
+      const Duration(days: 7),
+    ),
+    TwitchClipsWindow.all => null,
+  };
+
+  void _openClipFull(TwitchClip clip) {
+    final Uri? embed = twitchOfficialClipEmbedUri(clip.id);
+    if (embed == null) return;
+    Navigator.of(context).push(
+      adaptivePageRoute<void>(
+        context: context,
+        builder: (BuildContext _) => TwitchEmbedPlayerPage(
+          channel: clip.broadcasterName.toLowerCase(),
+          title: clip.title.isNotEmpty ? clip.title : clip.broadcasterName,
+          embedUriOverride: embed,
+          externalUriOverride: twitchExternalUri(clip.url),
+          onOpenChannel: () => _profile(clip.broadcasterName.toLowerCase()),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final bool search =
@@ -597,34 +682,39 @@ class _CatalogState extends State<_Catalog> {
       tab,
       discovery,
       query,
-      game?.id,
+      tab == TwitchFeedTab.live ? null : game?.id,
       live ? langs.join(',') : '',
       revision,
     ));
     final double chromeInset = FushiFloatingChromeInset.of(context);
+    // A route pushed over the feed (a channel, a player, settings) leaves
+    // this widget mounted: previews and clips must stop while it covers it.
+    final bool active =
+        widget.active && (ModalRoute.of(context)?.isCurrent ?? true);
+    TwitchFeedTabs tabsFor({bool overVideo = false}) => TwitchFeedTabs(
+      tab: tab,
+      section: discovery?.title,
+      filtered: langs.isNotEmpty,
+      languages: langs,
+      overVideo: overVideo,
+      onOpenLanguages: _openLanguagePicker,
+      onRemoveLanguage: (String code) =>
+          widget.updateLanguages(<String>{...langs}..remove(code)),
+      onClearLanguages: () => widget.updateLanguages(const <String>{}),
+      onTools: _tools,
+      onSelected: (TwitchFeedTab t) => setState(() {
+        tab = t;
+        discovery = null;
+        category = null;
+        query = '';
+      }),
+    );
+    final TwitchFeedTabs feedTabs = tabsFor();
     final List<Widget> headerSlivers = <Widget>[
       if (chromeInset > 0)
         SliverToBoxAdapter(child: SizedBox(height: chromeInset)),
-      SliverToBoxAdapter(
-        child: TwitchFeedTabs(
-          tab: tab,
-          section: discovery?.title,
-          filtered: langs.isNotEmpty,
-          languages: langs,
-          onOpenLanguages: _openLanguagePicker,
-          onRemoveLanguage: (String code) =>
-              widget.updateLanguages(<String>{...langs}..remove(code)),
-          onClearLanguages: () => widget.updateLanguages(const <String>{}),
-          onTools: _tools,
-          onSelected: (TwitchFeedTab t) => setState(() {
-            tab = t;
-            discovery = null;
-            category = null;
-            query = '';
-          }),
-        ),
-      ),
-      if (game != null)
+      SliverToBoxAdapter(child: feedTabs),
+      if (game != null && tab != TwitchFeedTab.live)
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -663,25 +753,65 @@ class _CatalogState extends State<_Catalog> {
       return CustomScrollView(slivers: headerSlivers);
     }
     return switch (discovery) {
-      null when tab == TwitchFeedTab.clips => TwitchClipsList(
+      null when tab == TwitchFeedTab.clips => TwitchClipsPager(
         key: key,
-        headerSlivers: headerSlivers,
+        active: active,
+        topChrome: Padding(
+          padding: EdgeInsets.only(top: chromeInset),
+          child: tabsFor(overVideo: true),
+        ),
         categories: () => client.topCategories(),
-        clips: (String gameId, String? cursor) =>
-            client.clips(gameId: gameId, cursor: cursor),
+        clips: (String gameId, String? cursor, TwitchClipsWindow window) =>
+            client.clips(
+              gameId: gameId,
+              cursor: cursor,
+              startedAt: _clipsStart(window),
+            ),
+        fetchUsers: (List<String> ids) => client.users(ids: ids),
+        fetchLiveStreams: (List<String> ids) async =>
+            (await client.streams(userIds: ids)).items,
+        onOpenChannel: _profile,
+        onExpandClip: _openClipFull,
+      ),
+      null when tab == TwitchFeedTab.live => TwitchLiveDiscoveryView(
+        key: key,
+        active: active,
+        headerSlivers: headerSlivers,
+        selectedCategory: game,
+        onCategoryChanged: (TwitchCategory? next) =>
+            setState(() => category = next),
+        fetchCategories: () => client.topCategories(),
+        fetchFollowedCarousel: () => client.followedCarousel(),
+        fetchUsers: (List<String> ids) => client.users(ids: ids),
+        fetchChannels: (List<String> ids) => client.channels(ids),
+        resolvePreview: _resolveInlinePreview,
+        fetchStreams: (String? cursor) async {
+          final TwitchPage<TwitchStream> page = await client.streams(
+            cursor: cursor,
+            languages: langs,
+            gameIds: game == null ? const <String>[] : <String>[game.id],
+          );
+          return TwitchPage<TwitchStream>(
+            page.items
+                .where(
+                  (TwitchStream s) => twitchLanguageAllowed(langs, s.language),
+                )
+                .toList(),
+            page.cursor,
+          );
+        },
+        onPlay: (TwitchStream s, TwitchUser? u) =>
+            widget.onPlay(context, s.userLogin, s, u),
+        onProfile: _profile,
       ),
       null => TwitchLiveList(
         key: key,
         headerSlivers: headerSlivers,
         fetchUsers: (List<String> ids) => client.users(ids: ids),
         fetch: (String? cursor) async {
-          final TwitchPage<TwitchStream> page = tab == TwitchFeedTab.following
-              ? await client.followedStreams(cursor: cursor)
-              : await client.streams(
-                  cursor: cursor,
-                  languages: langs,
-                  gameIds: game == null ? const <String>[] : <String>[game.id],
-                );
+          final TwitchPage<TwitchStream> page = await client.followedStreams(
+            cursor: cursor,
+          );
           return TwitchPage<TwitchStream>(
             page.items
                 .where(
@@ -733,122 +863,6 @@ class _CatalogState extends State<_Catalog> {
     };
   }
 }
-
-/// The Helix clip listing requires a broadcaster or game. Make the chosen
-/// category explicit and keep playback in the existing external-link flow.
-class TwitchClipsList extends StatefulWidget {
-  const TwitchClipsList({
-    super.key,
-    required this.categories,
-    required this.clips,
-    this.headerSlivers = const <Widget>[],
-  });
-  final Future<TwitchPage<TwitchCategory>> Function() categories;
-  final Future<TwitchPage<TwitchClip>> Function(String gameId, String? cursor)
-  clips;
-  final List<Widget> headerSlivers;
-
-  @override
-  State<TwitchClipsList> createState() => _TwitchClipsListState();
-}
-
-class _TwitchClipsListState extends State<TwitchClipsList> {
-  late Future<TwitchPage<TwitchCategory>> _categories = widget.categories();
-  String? _selected;
-
-  @override
-  Widget build(BuildContext context) =>
-      FutureBuilder<TwitchPage<TwitchCategory>>(
-        future: _categories,
-        builder:
-            (
-              BuildContext context,
-              AsyncSnapshot<TwitchPage<TwitchCategory>> snapshot,
-            ) {
-              if (snapshot.hasError) {
-                return CustomScrollView(
-                  slivers: <Widget>[
-                    ...widget.headerSlivers,
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(
-                        child: FushiTextButton(
-                          onPressed: () =>
-                              setState(() => _categories = widget.categories()),
-                          child: const Text('Retry'),
-                        ),
-                      ),
-                    ),
-                  ],
-                );
-              }
-              final List<TwitchCategory>? games = snapshot.data?.items;
-              if (games == null) {
-                return CustomScrollView(
-                  slivers: <Widget>[
-                    ...widget.headerSlivers,
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(child: adaptiveIndicator(context: context)),
-                    ),
-                  ],
-                );
-              }
-              if (games.isEmpty) {
-                return CustomScrollView(
-                  slivers: <Widget>[
-                    ...widget.headerSlivers,
-                    const SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(child: Text('No categories available.')),
-                    ),
-                  ],
-                );
-              }
-              final String id = _selected ?? games.first.id;
-              return _Paged<TwitchClip>(
-                key: ValueKey<String>(id),
-                horizontalPadding: 12,
-                headerSlivers: <Widget>[
-                  ...widget.headerSlivers,
-                  SliverToBoxAdapter(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 4,
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          for (final TwitchCategory game in games)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 6),
-                              child: FushiFilterChip(
-                                label: Text(game.name),
-                                selected: id == game.id,
-                                onSelected: (bool _) =>
-                                    setState(() => _selected = game.id),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-                fetch: (String? cursor) => widget.clips(id, cursor),
-                item: _clipLink,
-              );
-            },
-      );
-}
-
-Widget _clipLink(TwitchClip c) => _ExternalLink(
-  url: c.url,
-  title: c.title,
-  duration: c.duration,
-  views: c.viewCount,
-  thumbnail: (_, _) => c.thumbnailUrl,
-);
 
 /// The stream listing carries channel IDs but no avatars. Load profiles in
 /// one batch per page without delaying the rows or changing their geometry.
@@ -1014,67 +1028,6 @@ class _PagedState<T> extends State<_Paged<T>> {
           ),
         ],
       ),
-    );
-  }
-}
-
-class _ExternalLink extends StatefulWidget {
-  const _ExternalLink({
-    required this.url,
-    this.title,
-    this.duration,
-    this.views,
-    this.thumbnail,
-  });
-  final String url;
-  final String? title;
-  final Duration? duration;
-  final int? views;
-  final String Function(int, int)? thumbnail;
-  @override
-  State<_ExternalLink> createState() => _ExternalLinkState();
-}
-
-class _ExternalLinkState extends State<_ExternalLink> {
-  bool failed = false;
-  Future<void> _open(Uri target) async {
-    bool launched = false;
-    try {
-      launched = await launchUrl(target, mode: LaunchMode.externalApplication);
-    } catch (_) {
-      // Do not display URL or platform details.
-    }
-    if (mounted) setState(() => failed = !launched);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final uri = twitchExternalUri(widget.url);
-    final thumb = widget.thumbnail;
-    return FushiListItem(
-      leading: thumb == null
-          ? null
-          : SizedBox(
-              width: 80,
-              height: 45,
-              child: TwitchThumbnail(source: thumb),
-            ),
-      title: Text(widget.title ?? 'Open on Twitch'),
-      subtitle: Text(
-        [
-          if (widget.duration != null)
-            widget.duration.toString().split('.').first,
-          if (widget.views != null) '${widget.views} views',
-          if (uri == null)
-            'Unavailable'
-          else if (failed)
-            'Could not open Twitch'
-          else if (widget.title != null)
-            'Open on Twitch',
-        ].join(' · '),
-      ),
-      trailing: const FushiIcon(FushiIcons.openInNew),
-      onTap: uri == null ? null : () => _open(uri),
     );
   }
 }

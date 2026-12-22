@@ -167,6 +167,53 @@ abstract final class TwitchText {
     _ => latencyStandard,
   };
 
+  // ── live tab and clips ───────────────────────────────────────────────────
+
+  static const String liveNowHeading = 'Live Now';
+  static const String clipsHeading = 'Clips';
+  static const String feedToolsTooltip = 'Filters and discovery';
+  static const String categoryAll = 'All';
+  static const String retry = 'Retry';
+  static const String loadMore = 'More';
+  static const String moreOptions = 'More options';
+  static const String liveEmpty = 'No live streams right now.';
+  static const String followedCarouselTitle = 'From channels you follow';
+  static const String followedCarouselError =
+      'Could not load the channels you follow.';
+  static const String offlineLabel = 'OFFLINE';
+
+  /// The second line of an offline channel's card: `OFFLINE | <stream title>`.
+  static String offlineTitle(String title) =>
+      title.isEmpty ? offlineLabel : '$offlineLabel | $title';
+
+  /// How long ago a channel last streamed, in the largest whole unit.
+  static String streamedAgo(Duration elapsed) {
+    if (elapsed.inMinutes < 60) {
+      return 'Streamed ${elapsed.inMinutes.clamp(1, 59)}m ago';
+    }
+    if (elapsed.inHours < 24) return 'Streamed ${elapsed.inHours}h ago';
+    if (elapsed.inDays < 30) return 'Streamed ${elapsed.inDays}d ago';
+    return 'Streamed ${(elapsed.inDays ~/ 30).clamp(1, 12)}mo ago';
+  }
+
+  static String viewers(String count) => '$count viewers';
+  static String watchChannel(String name, String count) =>
+      'Watch $name, $count viewers';
+  static String openChannel(String name) => 'Open $name channel';
+  static const String previewMute = 'Mute preview';
+  static const String previewUnmute = 'Unmute preview';
+  static const String pillPaidPromotion = 'Includes Paid Promotion';
+  static const String pillCertainAudiences = 'Intended for certain audiences';
+  static const String menuWatchStream = 'Watch stream';
+  static const String menuShareStream = 'Share stream';
+  static String menuGoToChannel(String name) => 'Go to $name’s channel';
+  static const String clipsEmpty = 'No clips available.';
+  static const String clipMute = 'Mute clip';
+  static const String clipUnmute = 'Unmute clip';
+  static const String clipShare = 'Share clip';
+  static const String clipExpand = 'Expand clip';
+  static String clipViews(String count) => '$count views';
+
   // ── playback source ──────────────────────────────────────────────────────
 
   static const String playbackSection = 'Playback';

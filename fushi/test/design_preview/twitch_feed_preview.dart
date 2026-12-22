@@ -10,7 +10,9 @@ import 'package:flutter/services.dart' show FontLoader;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/focus/fushi_focus_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_live_tab.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
 import 'package:fushi/src/models/theme_notifier.dart';
@@ -70,6 +72,12 @@ Future<void> _seedImage(
     height,
     NetworkImage(_url(index, avatar)),
   ).obtainKey(ImageConfiguration.empty);
+  await _cacheSeed(key, width, height, index);
+}
+
+// Paints the fixture picture of [index] at [width]x[height] and caches it
+// under [key].
+Future<void> _cacheSeed(Object key, int width, int height, int index) async {
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder)..scale(width / 160, height / 90);
   final hue = (220.0 + index * 67) % 360;
@@ -124,6 +132,262 @@ Future<void> _fonts(String family, List<String> paths) async {
     );
   }
   await loader.load();
+}
+
+// ── Live and Clips tabs ──────────────────────────────────────────────────
+
+final _now = DateTime.utc(2026, 12, 22, 12);
+
+const _clipTitles = [
+  'Snowfall over the square',
+  'Sunset on the pier',
+  'Street musician duet',
+];
+
+TwitchUser _previewUser(int i) => TwitchUser.fromJson({
+  'id': '$i',
+  'login': _data[i].$1.toLowerCase(),
+  'displayName': _data[i].$1,
+  'broadcasterType': i == 2 ? '' : 'partner',
+  'profileImageUrl': _url(i, true),
+  'offlineImageUrl': _url((i + 3) % _data.length, false),
+});
+
+TwitchChannel _previewChannel(int i) => TwitchChannel.fromJson({
+  'broadcasterId': '$i',
+  'isBrandedContent': i == 0,
+  'contentClassificationLabels': [if (i == 1) 'MatureGame'],
+});
+
+List<TwitchStream> _liveStreams() => [
+  for (int i = 0; i < _data.length; i++)
+    TwitchStream.fromJson({
+      'id': 's$i',
+      'userId': '$i',
+      'userLogin': _data[i].$1.toLowerCase(),
+      'userName': _data[i].$1,
+      'title': _data[i].$2,
+      'gameName': _data[i].$3,
+      'language': _data[i].$4,
+      'tags': [
+        _data[i].$5,
+        if (i == 0) 'NightWalk',
+        if (i == 1) ...['Studio', 'Q&A'],
+      ],
+      'viewerCount': _data[i].$6,
+      'thumbnailUrl': _url(i, false),
+    }),
+];
+
+/// A channel of the "From channels you follow" strip: live, or offline since
+/// [endedAgo].
+TwitchFollowedCarouselItem _followedItem(int i, {Duration? endedAgo}) {
+  final row = _data[i];
+  final login = row.$1.toLowerCase();
+  return TwitchFollowedCarouselItem.fromJson({
+    'user': {
+      'id': '$i',
+      'login': login,
+      'displayName': row.$1,
+      'broadcasterType': 'partner',
+      'profileImageUrl': _url(i, true),
+      'offlineImageUrl': _url((i + 3) % _data.length, false),
+    },
+    'channel': {
+      'broadcasterId': '$i',
+      'broadcasterLogin': login,
+      'broadcasterName': row.$1,
+      'title': row.$2,
+    },
+    if (endedAgo == null)
+      'stream': {
+        'id': 's$i',
+        'userId': '$i',
+        'userLogin': login,
+        'userName': row.$1,
+        'title': row.$2,
+        'viewerCount': row.$6,
+        'thumbnailUrl': _url(i, false),
+      }
+    else
+      'lastStream': {
+        'startedAt': _now
+            .subtract(endedAgo + const Duration(hours: 3))
+            .toIso8601String(),
+        'durationSeconds': 3 * 3600,
+      },
+  });
+}
+
+TwitchClip _previewClip(int i) {
+  final id = 'Clip${String.fromCharCode(65 + i)}';
+  return TwitchClip.fromJson({
+    'id': id,
+    'url': 'https://clips.twitch.tv/$id',
+    'broadcasterId': '$i',
+    'broadcasterName': _data[i].$1,
+    'gameId': '${i + 1}',
+    'title': _clipTitles[i],
+    'viewCount': const [15200, 8900, 4300][i],
+    'thumbnailUrl': _url(i, false),
+  });
+}
+
+/// The app shell of a tab capture: the Fushi theme in [brightness] around
+/// [body], inside the boundary [key] that is captured.
+Widget _previewApp(Brightness brightness, Key key, Widget body) {
+  final scheme = buildFushiColorScheme(
+    seedColor: kFushiDefaultSeed,
+    brightness: brightness,
+  );
+  return MaterialApp(
+    debugShowCheckedModeBanner: false,
+    theme: buildFushiThemeData(
+      scheme: scheme,
+      textTheme: FushiTypeScale.buildTextTheme(
+        const TextStyle(fontFamily: 'FeedPreview'),
+      ),
+    ).copyWith(platform: TargetPlatform.android),
+    home: RepaintBoundary(
+      key: key,
+      child: FushiFocusRoot(
+        child: Scaffold(backgroundColor: scheme.surface, body: body),
+      ),
+    ),
+  );
+}
+
+Widget _liveScene(Brightness brightness, Key key) => _previewApp(
+  brightness,
+  key,
+  TwitchLiveDiscoveryView(
+    clock: () => _now,
+    fetchStreams: (_) async => TwitchPage(_liveStreams(), null),
+    fetchCategories: () async => TwitchPage([
+      for (final (id, name) in [
+        ('1', 'Travel & Outdoors'),
+        ('2', 'Just Chatting'),
+        ('3', 'Art'),
+        ('4', 'Music'),
+      ])
+        TwitchCategory.fromJson({'id': id, 'name': name}),
+    ], null),
+    fetchUsers: (ids) async => [
+      for (final id in ids) _previewUser(int.parse(id)),
+    ],
+    fetchChannels: (ids) async => [
+      for (final id in ids) _previewChannel(int.parse(id)),
+    ],
+    fetchFollowedCarousel: () async => [
+      _followedItem(0),
+      _followedItem(1),
+      _followedItem(2, endedAgo: const Duration(hours: 22)),
+      _followedItem(3, endedAgo: const Duration(days: 3)),
+    ],
+    selectedCategory: null,
+    onCategoryChanged: (_) {},
+    onPlay: (_, _) {},
+    onProfile: (_) {},
+    headerSlivers: [
+      SliverToBoxAdapter(
+        child: TwitchFeedTabs(
+          tab: TwitchFeedTab.live,
+          onSelected: (_) {},
+          onTools: () {},
+        ),
+      ),
+    ],
+  ),
+);
+
+Widget _clipsScene(Brightness brightness, Key key) => _previewApp(
+  brightness,
+  key,
+  TwitchClipsPager(
+    // A still capture: the first frame of the clip, nothing plays.
+    active: false,
+    categories: () async => TwitchPage([
+      for (final (id, name) in [
+        ('1', 'Travel & Outdoors'),
+        ('2', 'Just Chatting'),
+        ('3', 'Art'),
+      ])
+        TwitchCategory.fromJson({'id': id, 'name': name}),
+    ], null),
+    clips: (gameId, cursor, window) async =>
+        TwitchPage([_previewClip(int.parse(gameId) - 1)], null),
+    fetchUsers: (ids) async => [
+      for (final id in ids) _previewUser(int.parse(id)),
+    ],
+    fetchLiveStreams: (ids) async => [
+      for (final id in ids)
+        if (id == '0')
+          TwitchStream.fromJson({
+            'id': 's0',
+            'userId': '0',
+            'userLogin': _data[0].$1.toLowerCase(),
+            'viewerCount': _data[0].$6,
+          }),
+    ],
+    embedBuilder: (_, _, _) => const SizedBox.shrink(),
+    topChrome: TwitchFeedTabs(
+      tab: TwitchFeedTab.clips,
+      overVideo: true,
+      onSelected: (_) {},
+      onTools: () {},
+    ),
+  ),
+);
+
+/// The network pictures the pumped scene asks for, with the number of the
+/// fixture each one stands for.
+List<(ResizeImage, int)> _networkImages(WidgetTester tester) {
+  final images = <(ResizeImage, int)>[];
+  for (final image in tester.widgetList<Image>(find.byType(Image))) {
+    final provider = image.image;
+    if (provider is! ResizeImage) continue;
+    final source = provider.imageProvider;
+    if (source is! NetworkImage) continue;
+    images.add((provider, int.parse(Uri.parse(source.url).pathSegments.first)));
+  }
+  return images;
+}
+
+/// Pumps [scene] twice: the first pass shows which pictures it needs (and at
+/// which sizes), the second shows it with every one of them seeded. The sizes
+/// are read from the laid-out tree, so a layout change cannot leave a
+/// placeholder in the capture unnoticed.
+Future<void> _pumpSeeded(WidgetTester tester, Widget Function() scene) async {
+  await tester.pumpWidget(scene());
+  await tester.pumpAndSettle();
+  final needed = _networkImages(tester);
+  expect(needed, isNotEmpty);
+  await tester.runAsync(() async {
+    for (final (provider, index) in needed) {
+      final key = await provider.obtainKey(ImageConfiguration.empty);
+      await _cacheSeed(key, provider.width!, provider.height!, index);
+    }
+  });
+  // A fresh tree resolves the seeded pictures instead of the failed requests.
+  await tester.pumpWidget(const SizedBox.shrink());
+  await tester.pumpWidget(scene());
+  await tester.pumpAndSettle();
+  expect(find.byType(RawImage), findsNWidgets(_networkImages(tester).length));
+  for (final raw in tester.widgetList<RawImage>(find.byType(RawImage))) {
+    expect(raw.image, isNotNull);
+  }
+}
+
+Future<void> _capture(WidgetTester tester, Key key, String name) async {
+  final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(key));
+  await tester.runAsync(() async {
+    final image = await boundary.toImage(pixelRatio: 2);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    final file = File('build/twitch-feed/$name.png');
+    file.parent.createSync(recursive: true);
+    file.writeAsBytesSync(bytes!.buffer.asUint8List());
+  });
 }
 
 void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
@@ -458,6 +722,34 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
         file.parent.createSync(recursive: true);
         file.writeAsBytesSync(bytes!.buffer.asUint8List());
       });
+    });
+  }
+
+  for (final brightness in Brightness.values) {
+    testWidgets('Twitch live tab ${brightness.name}', (tester) async {
+      tester.view.devicePixelRatio = 2;
+      tester.view.physicalSize = const Size(720, 1600);
+      addTearDown(tester.view.reset);
+      const key = ValueKey('live-capture');
+      await _pumpSeeded(tester, () => _liveScene(brightness, key));
+      expect(find.text('From channels you follow'), findsOneWidget);
+      expect(find.text('Streamed 22h ago'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('twitch-large-live-card-nordlicht')),
+        findsOneWidget,
+      );
+      await _capture(tester, key, 'live-${brightness.name}');
+    });
+
+    testWidgets('Twitch clips tab ${brightness.name}', (tester) async {
+      tester.view.devicePixelRatio = 2;
+      tester.view.physicalSize = const Size(720, 1600);
+      addTearDown(tester.view.reset);
+      const key = ValueKey('clips-capture');
+      await _pumpSeeded(tester, () => _clipsScene(brightness, key));
+      expect(find.text('Snowfall over the square'), findsOneWidget);
+      expect(find.text('LIVE'), findsOneWidget);
+      await _capture(tester, key, 'clips-${brightness.name}');
     });
   }
 }

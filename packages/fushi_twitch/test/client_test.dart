@@ -1215,29 +1215,42 @@ void main() {
     );
 
     test(
-      "Twitch's internal API is contacted only while the switch is on",
+      'a switch from a proxy to Twitch never asks the old proxy again',
       () async {
         final twitch = await _Twitch.start();
-        const playlist =
-            '#EXTM3U\n'
-            '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,'
-            'CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000\n'
-            'https://cdn.example/1080.m3u8\n';
-        twitch.mock.routes['POST /gql'] = (seen, response) =>
-            _reply(response, 200, {
-              'data': {
-                'streamPlaybackAccessToken': {
-                  'value': '{"expires":4102444800}',
-                  'signature': 'sig',
-                },
-              },
-            });
-        twitch.mock.routes['GET /usher/api/v2/channel/hls/somechannel.m3u8'] =
-            _playlist(playlist);
-        final options = {
-          'gqlUrl': '${twitch.base}/gql',
-          'usherBaseUrl': '${twitch.base}/usher',
-        };
+        final options = _stubDirectPlayback(twitch);
+        twitch.mock.routes['GET /old/live/somechannel'] = _playlist(_master);
+        final client = await _newClient(
+          twitch,
+          _Vault(),
+          direct: true,
+          options: options,
+        );
+        await client.configureResolvers(
+          endpoints: [
+            ResolverEndpointProfile(id: 'old', url: '${twitch.base}/old'),
+          ],
+        );
+        expect(
+          (await client.resolve(channel: 'somechannel')).recovery.resolver,
+          'custom',
+        );
+        final asked = twitch.mock.count('GET /old/live/somechannel');
+
+        await client.configureResolvers(endpoints: const []);
+        expect(
+          (await client.resolve(channel: 'somechannel')).recovery.resolver,
+          'direct',
+        );
+        expect(twitch.mock.count('GET /old/live/somechannel'), asked);
+      },
+    );
+
+    test(
+      'Twitch is asked for direct playback only while the gate is open',
+      () async {
+        final twitch = await _Twitch.start();
+        final options = _stubDirectPlayback(twitch);
         final client = await _newClient(twitch, _Vault(), options: options);
         await _signIn(client);
         int requests() =>
@@ -1253,7 +1266,7 @@ void main() {
             reason: resolver,
           );
         }
-        expect(requests(), 0, reason: 'off by default: nothing is requested');
+        expect(requests(), 0, reason: 'gate closed: nothing is requested');
 
         expect(await client.setDirectPlayback(true), isTrue);
         final source = await client.resolve(channel: 'somechannel');
@@ -1286,9 +1299,9 @@ void main() {
           )).code,
           'authorization_required',
         );
-        expect(requests(), 2, reason: 'switching it off stops the requests');
+        expect(requests(), 2, reason: 'closing the gate stops the requests');
 
-        // The start-up value of the switch is honoured as well.
+        // The start-up value of the gate is honoured as well.
         final eager = await _newClient(
           twitch,
           _Vault(),
@@ -2462,6 +2475,30 @@ Map<String, Object?> _chat(
 }, id: 'env-$id');
 
 // --------------------------------------------------------------------- helpers
+
+/// Stands in for Twitch's side of direct playback on [twitch]'s mock, and
+/// returns the core settings that point at it.
+Map<String, Object?> _stubDirectPlayback(_Twitch twitch) {
+  const playlist =
+      '#EXTM3U\n'
+      '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,'
+      'CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000\n'
+      'https://cdn.example/1080.m3u8\n';
+  twitch.mock.routes['POST /gql'] = (seen, response) => _reply(response, 200, {
+    'data': {
+      'streamPlaybackAccessToken': {
+        'value': '{"expires":4102444800}',
+        'signature': 'sig',
+      },
+    },
+  });
+  twitch.mock.routes['GET /usher/api/v2/channel/hls/somechannel.m3u8'] =
+      _playlist(playlist);
+  return {
+    'gqlUrl': '${twitch.base}/gql',
+    'usherBaseUrl': '${twitch.base}/usher',
+  };
+}
 
 Future<TwitchClient> _newClient(
   _Twitch twitch,

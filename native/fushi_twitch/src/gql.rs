@@ -1,14 +1,15 @@
-//! Opt-in direct playback through Twitch's internal web services.
+//! Direct playback through Twitch's internal web services.
 //!
 //! This is the only module of the crate that names those services: the GraphQL endpoint with
 //! its persisted queries, the usher playlist service and the web player's public client id.
 //! `fushi/test/media/video/twitch/twitch_private_api_confinement_guard_test.dart` fails when any
 //! other file of the crate mentions them.
 //!
-//! The user approved this on 2026-12-22 as an opt-in (docs/agent/decision-board.md). It runs only
-//! after "Use Twitch's internal API" is switched on, which reaches the core as
-//! `directPlaybackEnabled`. While the switch is off the resolver hub answers
-//! `authorization_required` before this module is called, so not one request leaves the process.
+//! It is the default video source, the user's decision of 2026-12-22
+//! (docs/agent/decision-board.md). The host opens `directPlaybackEnabled` for every video source
+//! but the official player. While it is closed, which is also how the core starts, the resolver
+//! hub answers `authorization_required` before this module is called, so not one request leaves
+//! the process.
 //!
 //! The requests are the anonymous ones the web player itself makes:
 //!
@@ -577,7 +578,7 @@ impl DirectPlaybackProvider for DirectPlayback {
 }
 
 /// A stand-in for the whole service (token requests, usher playlists, clip tokens), for this
-/// module's tests and for the crate's end-to-end test of the switch. Test-only; it keeps the
+/// module's tests and for the crate's end-to-end test of the gate. Test-only; it keeps the
 /// service's request and answer shapes in this file, the only one allowed to know them.
 #[cfg(test)]
 pub(crate) mod fake_service {

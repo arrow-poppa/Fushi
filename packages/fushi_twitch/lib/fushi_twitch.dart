@@ -69,11 +69,11 @@ interface class TwitchClient {
   final bool allowLocalOverrides;
   final String? oauthBaseUrl, helixBaseUrl, eventsubUrl;
 
-  /// The start-up value of the user's "Use Twitch's internal API" switch (off
-  /// by default). While it is off, `resolve(resolver: 'direct')` and the direct
-  /// step of `resolve(resolver: 'auto')` report `authorization_required`
-  /// without making any request. A running client follows the switch through
-  /// [setDirectPlayback].
+  /// The start-up value of the direct-playback gate (closed unless the host
+  /// opens it). While it is closed, `resolve(resolver: 'direct')` and the
+  /// direct step of `resolve(resolver: 'auto')` report
+  /// `authorization_required` without making any request. A running client
+  /// follows the gate through [setDirectPlayback].
   final bool directPlaybackEnabled;
 
   /// Extra native settings (`connectTimeoutMs`, `maxRetries`, `queueCapacity`,
@@ -1012,6 +1012,8 @@ interface class TwitchClient {
   // --------------------------------------------------------------- resolvers
 
   /// Replaces the supplied sections (`fixtures`, `endpoints` with `policy`).
+  /// The `endpoints` list is replaced as a whole: an empty one leaves none, and
+  /// so does one the core refuses.
   Future<ResolverSummary> configureResolvers({
     List<ResolverFixture>? fixtures,
     List<ResolverEndpointProfile>? endpoints,
@@ -1050,9 +1052,9 @@ interface class TwitchClient {
     'audioOnly': audioOnly,
   }, ResolvedPlaybackSource.fromJson);
 
-  /// Switches the opt-in use of Twitch's internal API on or off in the running
-  /// core and returns the switch as the core now holds it. Off, the core makes
-  /// no request of that kind at all.
+  /// Opens or closes the direct-playback gate in the running core and returns
+  /// the gate as the core now holds it. Closed, the core makes no request to
+  /// Twitch's internal services at all.
   Future<bool> setDirectPlayback(bool enabled) => _schedule(
     'configure',
     () async => _b(

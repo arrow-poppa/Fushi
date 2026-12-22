@@ -522,8 +522,8 @@ impl Core {
             filter.clone(),
             hub.clone(),
         ));
-        // The provider exists from the start; it is called only while the user's switch is on
-        // (`directPlaybackEnabled`, default off).
+        // The provider exists from the start; it is called only while the host holds the gate
+        // open (`directPlaybackEnabled`, closed until the host opens it).
         resolvers.set_direct_provider(Arc::new(gql::DirectPlayback::new(
             shared.clone(),
             filter.clone(),
@@ -1795,7 +1795,7 @@ mod tests {
     }
 
     #[test]
-    fn the_internal_api_switch_gates_every_request_end_to_end() {
+    fn the_direct_playback_gate_holds_every_request_end_to_end() {
         use crate::gql::fake_service::{CLAIMS, twitch};
         let mock = twitch(CLAIMS);
         let worker = Handle::open();
@@ -1810,14 +1810,25 @@ mod tests {
             configured["data"]["directPlaybackEnabled"], false,
             "{configured}"
         );
-        for resolver in ["direct", "auto"] {
-            let reply = worker.call(json!({"op": "resolve", "resolver": resolver, "channel": "somechannel", "generation": 0}));
-            assert_eq!(reply["error"], "authorization_required", "{reply}");
+        // A live channel, a video and a clip: the official-player source asks Twitch for none.
+        for target in [
+            json!({"channel": "somechannel"}),
+            json!({"videoId": "55"}),
+            json!({"clipId": "SomeClip-abc"}),
+        ] {
+            for resolver in ["direct", "auto"] {
+                let mut request = target.clone();
+                request["op"] = json!("resolve");
+                request["resolver"] = json!(resolver);
+                request["generation"] = json!(0);
+                let reply = worker.call(request);
+                assert_eq!(reply["error"], "authorization_required", "{reply}");
+            }
         }
         assert_eq!(
             mock.count(),
             0,
-            "with the switch off nothing leaves the process"
+            "with the gate closed nothing leaves the process"
         );
 
         let on = worker.call(json!({"op": "configure", "directPlaybackEnabled": true}));
@@ -1838,7 +1849,7 @@ mod tests {
         assert_eq!(
             mock.count(),
             2,
-            "switching it off again stops the requests at once"
+            "closing it again stops the requests at once"
         );
     }
 

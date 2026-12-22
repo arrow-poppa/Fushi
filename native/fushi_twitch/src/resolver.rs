@@ -7,16 +7,18 @@
 //!   manual selection, priority order, optional failover, bounded retries with exponential
 //!   backoff, a circuit breaker and an on-demand health check that is suspended while the
 //!   Twitch provider is inactive.
-//! * [`AuthorizedDirectResolver`]: gated behind `directPlaybackEnabled` (default off, the
-//!   user's "Use Twitch's internal API" switch). It holds no Twitch address itself: the provider
-//!   it calls once enabled is `crate::gql::DirectPlayback`, the only module that knows them, and
-//!   it answers `authorization_required` without calling anything while the switch is off.
+//! * [`AuthorizedDirectResolver`]: direct Twitch playback behind the `directPlaybackEnabled`
+//!   gate. The core starts with it closed; the host opens it for every video source but the
+//!   official player. It holds no Twitch address itself: the provider it calls while the gate is
+//!   open is `crate::gql::DirectPlayback`, the only module that knows them, and while the gate is
+//!   closed it answers `authorization_required` without calling anything.
 //!
 //! Hard invariants for custom endpoints: no third-party URL is compiled in; the resolver has
 //! no access to Twitch OAuth tokens, cookies or user identity and sends none of them; only an
-//! allowlist of non-credential headers is ever forwarded.
+//! allowlist of non-credential headers is ever forwarded. The host's list replaces the previous
+//! one as a whole (see [`ResolverHub::configure`]).
 //!
-//! The source order of `auto` is the user's endpoints first, then (switch on) the direct
+//! The source order of `auto` is the user's endpoints first, then (gate open) the direct
 //! provider. The official embedded player is the Dart side's last resort, not a resolver.
 
 use crate::chat::EventHub;
@@ -1414,8 +1416,8 @@ impl StreamResolver for CustomEndpointResolver {
 
 // ----------------------------------------------------------------- direct resolver
 
-/// Where direct playback comes from once the user has switched it on. The production
-/// implementation is `crate::gql::DirectPlayback`; tests install their own.
+/// Where direct playback comes from while its gate is open. The production implementation is
+/// `crate::gql::DirectPlayback`; tests install their own.
 pub trait DirectPlaybackProvider: Send + Sync {
     fn resolve<'a>(
         &'a self,
@@ -1464,7 +1466,7 @@ impl StreamResolver for AuthorizedDirectResolver {
             if !self.is_enabled() {
                 return Err(TwError::with_message(
                     code::AUTHORIZATION_REQUIRED,
-                    "direct playback through Twitch's internal API is switched off",
+                    "direct playback is switched off",
                 ));
             }
             let provider = self
@@ -1588,6 +1590,10 @@ impl ResolverHub {
     }
 
     /// Replaces the sections present in `req` (`fixtures`, `endpoints` with `policy`).
+    ///
+    /// The `endpoints` list is replaced as a whole. An empty one leaves no endpoints, and so
+    /// does one the core refuses: endpoints the user replaced are never asked again, and their
+    /// health probes stop.
     pub fn configure(&self, req: &Value, allow_local: bool) -> TwResult<Value> {
         if let Some(rows) = req.get("fixtures") {
             let resolver = ControlledFixtureResolver::from_json(
@@ -1599,21 +1605,39 @@ impl ResolverHub {
             *self.fixture.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(resolver));
         }
         if let Some(rows) = req.get("endpoints") {
-            let empty = json!({});
-            let policy = req.get("policy").unwrap_or(&empty);
-            let resolver = CustomEndpointResolver::from_json(
-                rows,
-                policy,
-                self.fetcher.clone(),
-                self.filter.clone(),
-                allow_local,
-                system_clock(),
-            )?;
-            resolver.set_active(self.active.load(Ordering::SeqCst));
-            *self.custom.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(resolver));
+            let (next, refused) = match self.endpoint_resolver(rows, req.get("policy"), allow_local)
+            {
+                Ok(next) => (next, Ok(())),
+                Err(error) => (None, Err(error)),
+            };
+            *self.custom.write().unwrap_or_else(|e| e.into_inner()) = next;
             self.restart_health_task();
+            refused?;
         }
         Ok(self.summary())
+    }
+
+    /// The resolver for an `endpoints` list, or none for a list with nothing in it.
+    fn endpoint_resolver(
+        &self,
+        rows: &Value,
+        policy: Option<&Value>,
+        allow_local: bool,
+    ) -> TwResult<Option<Arc<CustomEndpointResolver>>> {
+        let Some([_, ..]) = rows.as_array().map(Vec::as_slice) else {
+            return Ok(None);
+        };
+        let empty = json!({});
+        let resolver = CustomEndpointResolver::from_json(
+            rows,
+            policy.unwrap_or(&empty),
+            self.fetcher.clone(),
+            self.filter.clone(),
+            allow_local,
+            system_clock(),
+        )?;
+        resolver.set_active(self.active.load(Ordering::SeqCst));
+        Ok(Some(Arc::new(resolver)))
     }
 
     pub fn summary(&self) -> Value {
@@ -1658,9 +1682,9 @@ impl ResolverHub {
                     if custom.has_enabled_endpoint() {
                         match custom.resolve(request).await {
                             Ok(source) => return Ok(source),
-                            // The next source is tried only when the user switched the internal
-                            // API on. Otherwise the endpoints' failure is the answer, unchanged,
-                            // and nothing else is contacted.
+                            // The next source is tried only while the direct gate is open.
+                            // Otherwise the endpoints' failure is the answer, unchanged, and
+                            // nothing else is contacted.
                             Err(error) if self.direct.is_enabled() && falls_through(&error) => {
                                 proxies = Some(error);
                             }
@@ -3055,6 +3079,98 @@ mod tests {
             !message.contains("custom:endpoint_failed"),
             "the proxies are not folded into one entry"
         );
+    }
+
+    /// A hub with the direct gate open and one endpoint that works, and what each was asked.
+    fn hub_with_working_endpoint() -> (ResolverHub, Arc<FakeFetcher>, Arc<Counting>) {
+        let fetcher = FakeFetcher::new(vec![("r.example", vec![playlist(MASTER)])]);
+        let events = Arc::new(EventHub::new(64, 64, 33));
+        let hub = ResolverHub::new(fetcher.clone(), Arc::new(RequestFilter::new()), events);
+        let direct = Arc::new(Counting {
+            calls: AtomicU64::new(0),
+        });
+        hub.set_direct_provider(direct.clone());
+        hub.set_direct_enabled(true);
+        hub.configure(
+            &json!({"endpoints": [{"id": "e", "url": "https://r.example"}]}),
+            false,
+        )
+        .unwrap();
+        (hub, fetcher, direct)
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_leaves_no_endpoint_and_the_old_one_is_never_asked_again() {
+        let (hub, fetcher, direct) = hub_with_working_endpoint();
+        let source = hub.resolve("auto", &live("abc")).await.unwrap();
+        assert_eq!(source.recovery_metadata.resolver, "custom");
+        let asked = fetcher.urls().len();
+        assert_eq!(direct.calls(), 0);
+
+        let summary = hub.configure(&json!({"endpoints": []}), false).unwrap();
+        assert_eq!(summary["endpoints"], 0);
+        let source = hub.resolve("auto", &live("abc")).await.unwrap();
+        assert_eq!(source.recovery_metadata.resolver, "direct");
+        assert!(source.recovery_metadata.failover_from.is_empty());
+        assert_eq!(fetcher.urls().len(), asked, "the old endpoint is not asked");
+        assert_eq!(
+            hub.resolve("custom", &live("abc")).await.unwrap_err().code,
+            code::NO_ENDPOINT
+        );
+        assert_eq!(hub.health(true).await["endpoints"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_refused_list_leaves_no_endpoint_either() {
+        for refused in [
+            json!([
+                {"id": "x", "url": "https://s.example"},
+                {"id": "x", "url": "https://t.example"},
+            ]),
+            json!([{"id": "x", "url": "http://s.example"}]),
+        ] {
+            let (hub, fetcher, direct) = hub_with_working_endpoint();
+            assert!(
+                hub.configure(&json!({"endpoints": refused}), false)
+                    .is_err()
+            );
+            assert_eq!(hub.summary()["endpoints"], 0);
+            let source = hub.resolve("auto", &live("abc")).await.unwrap();
+            assert_eq!(source.recovery_metadata.resolver, "direct");
+            assert_eq!(direct.calls(), 1);
+            assert!(
+                fetcher.urls().is_empty(),
+                "neither the replaced list nor the refused one is asked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn emptying_the_list_ends_the_health_task_and_none_starts_later() {
+        let events = Arc::new(EventHub::new(64, 64, 33));
+        let hub = ResolverHub::new(
+            FakeFetcher::new(vec![]),
+            Arc::new(RequestFilter::new()),
+            events,
+        );
+        hub.set_active(true);
+        hub.configure(
+            &json!({
+                "endpoints": [{"id": "e", "url": "https://r.example", "healthUrl": "https://r.example/health"}],
+                "policy": {"healthIntervalMs": 5000},
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(lock(&hub.health_task).is_some());
+
+        hub.configure(&json!({"endpoints": []}), false).unwrap();
+        assert!(lock(&hub.health_task).is_none());
+        hub.set_active(true);
+        assert!(lock(&hub.health_task).is_none());
+        let health = hub.health(true).await;
+        assert_eq!(health["checked"], false);
+        assert_eq!(health["endpoints"], json!([]));
     }
 
     /// An error that is not a list of entries (its message is prose) is one entry of its own,

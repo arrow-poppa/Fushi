@@ -299,7 +299,7 @@ mod tests {
         );
         assert!(
             !cfg.direct_playback_enabled,
-            "the internal API stays off until the user switches it on"
+            "direct playback stays closed until the host opens it"
         );
         assert!(!cfg.allow_local_overrides);
         assert_eq!(cfg.batch_window_ms, 33);

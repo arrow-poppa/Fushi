@@ -237,6 +237,8 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
                         else
                           TwitchFeedTabs(
                             tab: TwitchFeedTab.following,
+                            languages: const <String>[],
+                            onOpenLanguages: () {},
                             onSelected: (_) {},
                             onTools: () {},
                           ),

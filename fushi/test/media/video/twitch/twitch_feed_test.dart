@@ -1,7 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_language_picker.dart';
+import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
+import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
@@ -318,6 +321,245 @@ void main() {
         reason: 'visible feed items must occupy the top region after scroll',
       );
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'language picker sheet searches, pins selected languages, clears and applies',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(420, 820);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      List<String>? applied;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: TwitchThemeScope(
+              child: TwitchLanguagePickerSheet(
+                initialSelected: const <String>['pt'],
+                onApply: (List<String> next) => applied = next,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Portuguese starts pinned in the Selected section above the main list.
+      expect(
+        find.byKey(const ValueKey<String>('twitch-language-selected-section')),
+        findsOneWidget,
+      );
+      final double selectedTop = tester
+          .getTopLeft(
+            find.byKey(const ValueKey<String>('twitch-language-row-pt')),
+          )
+          .dy;
+      final double arabicTop = tester
+          .getTopLeft(
+            find.byKey(const ValueKey<String>('twitch-language-row-ar')),
+          )
+          .dy;
+      expect(
+        selectedTop,
+        lessThan(arabicTop),
+        reason: 'selected languages must stay pinned above alphabetical entries',
+      );
+
+      // Search by native name or code and select Japanese.
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('twitch-language-search')),
+        '日本語',
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey<String>('twitch-language-row-ja')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('twitch-language-row-ar')),
+        findsNothing,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-language-row-ja')),
+      );
+      await tester.pumpAndSettle();
+
+      // Clear search and verify both Japanese and Portuguese are pinned at top.
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('twitch-language-search')),
+        '',
+      );
+      await tester.pumpAndSettle();
+      final double jaPinnedTop = tester
+          .getTopLeft(
+            find.byKey(const ValueKey<String>('twitch-language-row-ja')),
+          )
+          .dy;
+      final double bgTop = tester
+          .getTopLeft(
+            find.byKey(const ValueKey<String>('twitch-language-row-bg')),
+          )
+          .dy;
+      expect(jaPinnedTop, lessThan(bgTop));
+
+      // Apply returns normalized catalog-ordered codes.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-language-apply')),
+      );
+      await tester.pumpAndSettle();
+      expect(applied, <String>['ja', 'pt']);
+
+      // Clear resets the draft to All languages and Apply commits empty list.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-language-clear')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey<String>('twitch-language-selected-section')),
+        findsNothing,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-language-apply')),
+      );
+      await tester.pumpAndSettle();
+      expect(applied, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'feed header shows language summary and removable pill chips',
+    (WidgetTester tester) async {
+      List<String> selected = <String>['en', 'pt', 'ja', 'es'];
+      bool pickerOpened = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: TwitchThemeScope(
+              child: StatefulBuilder(
+                builder: (BuildContext context, StateSetter update) =>
+                    TwitchFeedTabs(
+                      tab: TwitchFeedTab.live,
+                      languages: selected,
+                      onSelected: (TwitchFeedTab _) {},
+                      onTools: () {},
+                      onOpenLanguages: () => pickerOpened = true,
+                      onRemoveLanguage: (String code) => update(
+                        () => selected = selected
+                            .where((String c) => c != code)
+                            .toList(),
+                      ),
+                      onClearLanguages: () =>
+                          update(() => selected = const <String>[]),
+                    ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('English, Portuguese +2'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-active-lang-en')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('twitch-active-lang-pt')),
+        findsOneWidget,
+      );
+
+      // Tapping the header language pill opens the picker.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-language-filter-button')),
+      );
+      expect(pickerOpened, isTrue);
+
+      // Tapping an active language pill removes only that language.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-active-lang-pt')),
+      );
+      await tester.pumpAndSettle();
+      expect(selected, <String>['en', 'ja', 'es']);
+      expect(find.text('English, Japanese +1'), findsOneWidget);
+
+      // Tapping Clear all resets back to All languages and hides the chip row.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-active-lang-clear-all')),
+      );
+      await tester.pumpAndSettle();
+      expect(selected, isEmpty);
+      expect(find.text('All languages'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-active-language-chips')),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'Following filters locally across pages while retaining cursor on empty pages',
+    (WidgetTester tester) async {
+      const List<String> langs = <String>['pt'];
+      final List<String?> cursors = <String?>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TwitchLiveList(
+              fetch: (String? cursor) async {
+                cursors.add(cursor);
+                final TwitchPage<TwitchStream> raw = cursor == null
+                    ? TwitchPage<TwitchStream>(<TwitchStream>[
+                        TwitchStream.fromJson(<String, Object?>{
+                          'userId': '1',
+                          'userLogin': 'english_stream',
+                          'userName': 'EnglishStream',
+                          'title': 'English broadcast',
+                          'language': 'en',
+                        }),
+                      ], 'page-2')
+                    : TwitchPage<TwitchStream>(<TwitchStream>[
+                        TwitchStream.fromJson(<String, Object?>{
+                          'userId': '2',
+                          'userLogin': 'brasil_stream',
+                          'userName': 'BrasilStream',
+                          'title': 'Transmissao ao vivo',
+                          'language': 'pt',
+                        }),
+                      ], null);
+                return TwitchPage<TwitchStream>(
+                  raw.items
+                      .where(
+                        (TwitchStream s) =>
+                            twitchLanguageAllowed(langs, s.language),
+                      )
+                      .toList(),
+                  raw.cursor,
+                );
+              },
+              fetchUsers: (_) async => const <TwitchUser>[],
+              onPlay: (_) {},
+              onProfile: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Page 1 had no Portuguese streams, yet pagination cursor is retained.
+      expect(cursors, <String?>[null]);
+      expect(find.text('EnglishStream'), findsNothing);
+      expect(find.text('No matches on this page.'), findsOneWidget);
+      expect(find.text('Load more'), findsOneWidget);
+
+      await tester.tap(find.text('Load more'));
+      await tester.pumpAndSettle();
+
+      expect(cursors, <String?>[null, 'page-2']);
+      expect(find.text('BrasilStream'), findsOneWidget);
     },
   );
 }

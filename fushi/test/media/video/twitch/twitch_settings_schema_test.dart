@@ -21,6 +21,7 @@ const List<String> _hubFiles = <String>[
   'twitch_gate.dart',
   'twitch_secure_vault.dart',
   'twitch_languages.dart',
+  'twitch_language_picker.dart',
   'twitch_endpoint_config.dart',
   'twitch_endpoint_store.dart',
   'twitch_proxy_presets.dart',

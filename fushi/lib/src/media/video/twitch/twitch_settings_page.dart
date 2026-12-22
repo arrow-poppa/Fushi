@@ -20,6 +20,7 @@ library;
 
 import 'dart:async';
 
+import 'package:fushi/src/media/video/twitch/twitch_language_picker.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
@@ -34,10 +35,11 @@ import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/utils/components/fushi_design_tokens.dart';
 import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi/src/utils/components/fushi_inline_notice.dart';
-import 'package:fushi/src/utils/components/fushi_material_components.dart';
 import 'package:fushi/src/utils/components/fushi_section_title.dart';
 import 'package:fushi/src/utils/components/fushi_staggered_entrance.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
+import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
+import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:fushi/src/utils/components/settings_shared.dart'
     show AdaptiveSettingsSegmentedRow, AdaptiveSettingsSwitchRow;
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
@@ -416,24 +418,73 @@ class TwitchFeedSettingsSection extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             const TwitchHint(TwitchText.feedLanguagesHint),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                FushiSelectableChip(
-                  label: TwitchText.feedLanguagesAll,
-                  selected: selected.isEmpty,
-                  onSelected: (bool _) => unawaited(prefs.clearFeedLanguages()),
+            FushiPlainButton(
+              key: const ValueKey<String>('twitch-settings-languages-row'),
+              onPressed: () => unawaited(
+                showTwitchLanguagePicker(
+                  context,
+                  selected: selected,
+                  onApply: (List<String> next) =>
+                      unawaited(prefs.setFeedLanguages(next)),
                 ),
-                for (final TwitchLanguage language in kTwitchFeedLanguages)
-                  FushiSelectableChip(
-                    label: language.name,
-                    selected: selected.contains(language.code),
-                    onSelected: (bool _) =>
-                        unawaited(prefs.toggleFeedLanguage(language.code)),
+              ),
+              borderRadius: BorderRadius.circular(10),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: TwitchPalette.of(context).surfaceElevated,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: selected.isEmpty
+                        ? TwitchPalette.of(context).border
+                        : TwitchPalette.of(context).accent,
                   ),
-              ],
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 11,
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      FushiIcon(
+                        FushiIcons.language,
+                        size: 18,
+                        color: selected.isEmpty
+                            ? TwitchPalette.of(context).textSecondary
+                            : TwitchPalette.of(context).accentText,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          twitchLanguageFilterSummary(selected),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: selected.isEmpty
+                                ? TwitchPalette.of(context).textPrimary
+                                : TwitchPalette.of(context).accentText,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      FushiIcon(
+                        FushiIcons.chevronRight,
+                        size: 18,
+                        color: TwitchPalette.of(context).textSecondary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
+            if (selected.isNotEmpty)
+              TwitchActiveLanguageChips(
+                languages: selected,
+                padding: const EdgeInsets.only(top: 10),
+                onRemove: (String code) =>
+                    unawaited(prefs.toggleFeedLanguage(code)),
+                onClearAll: () => unawaited(prefs.clearFeedLanguages()),
+              ),
           ],
         ),
         TwitchGroup(

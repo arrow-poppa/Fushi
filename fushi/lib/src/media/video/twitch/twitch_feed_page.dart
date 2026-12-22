@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_language_picker.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart'
     show TwitchPlayerChannelInfo;
@@ -349,17 +350,28 @@ class TwitchFeedTabs extends StatelessWidget {
     required this.onTools,
     this.section,
     this.filtered = false,
+    this.languages = const <String>[],
+    this.onOpenLanguages,
+    this.onRemoveLanguage,
+    this.onClearLanguages,
   });
   final TwitchFeedTab tab;
   final ValueChanged<TwitchFeedTab> onSelected;
   final VoidCallback onTools;
   final String? section;
   final bool filtered;
+  final List<String> languages;
+  final VoidCallback? onOpenLanguages;
+  final ValueChanged<String>? onRemoveLanguage;
+  final VoidCallback? onClearLanguages;
 
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
     final TwitchPalette palette = TwitchPalette.of(context);
+    final bool showLanguageControls =
+        section == null && tab != TwitchFeedTab.clips;
+    final bool hasActiveLanguages = filtered || languages.isNotEmpty;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -425,16 +437,31 @@ class TwitchFeedTabs extends StatelessWidget {
                 ),
               ),
             ),
+            if (showLanguageControls && onOpenLanguages != null) ...<Widget>[
+              const SizedBox(width: 8),
+              TwitchLanguageFilterButton(
+                selected: languages,
+                onPressed: onOpenLanguages!,
+              ),
+            ],
             FushiIconButtonControl(
               tooltip: 'Filters and discovery',
               onPressed: onTools,
               icon: FushiIcon(
                 FushiIcons.settings,
-                color: filtered ? palette.accentText : null,
+                color: hasActiveLanguages ? palette.accentText : null,
               ),
             ),
           ],
         ),
+        if (showLanguageControls &&
+            languages.isNotEmpty &&
+            onRemoveLanguage != null)
+          TwitchActiveLanguageChips(
+            languages: languages,
+            onRemove: onRemoveLanguage!,
+            onClearAll: onClearLanguages,
+          ),
       ],
     );
   }
@@ -499,42 +526,57 @@ class _CatalogState extends State<_Catalog> {
     );
   }
 
+  Future<void> _openLanguagePicker() async {
+    await showTwitchLanguagePicker(
+      context,
+      selected: widget.languages,
+      onApply: (List<String> next) {
+        if (!mounted) return;
+        widget.updateLanguages(next.toSet());
+      },
+    );
+  }
+
   Future<void> _tools() async {
-    var selected = widget.languages.toSet();
-    final action = await adaptiveModalSheet<_FeedAction>(
+    bool openLanguagePicker = false;
+    final _FeedAction? action = await adaptiveModalSheet<_FeedAction>(
       context: context,
-      builder: (sheetContext) => SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                TwitchText.feedLanguagesTitle,
-                style: Theme.of(sheetContext).textTheme.titleMedium,
-              ),
-              StatefulBuilder(
-                builder: (_, update) => TwitchLanguageFilters(
-                  selected: selected,
-                  onChanged: (next) {
-                    if (!mounted) return;
-                    update(() => selected = next);
-                    widget.updateLanguages(next);
+      md3Theme: twitchThemeOf(context),
+      builder: (BuildContext sheetContext) => TwitchThemeScope(
+        child: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                FushiListItem(
+                  leading: const FushiIcon(FushiIcons.language),
+                  title: const Text(TwitchText.feedLanguagesSheetTitle),
+                  subtitle: Text(twitchLanguageFilterSummary(widget.languages)),
+                  trailing: const FushiIcon(FushiIcons.chevronRight),
+                  onTap: () {
+                    openLanguagePicker = true;
+                    Navigator.of(sheetContext).pop();
                   },
                 ),
-              ),
-              for (final item in _FeedAction.values)
-                FushiListItem(
-                  title: Text(item.title),
-                  onTap: () => Navigator.of(sheetContext).pop(item),
-                ),
-            ],
+                for (final _FeedAction item in _FeedAction.values)
+                  FushiListItem(
+                    title: Text(item.title),
+                    onTap: () => Navigator.of(sheetContext).pop(item),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
     );
-    if (!mounted || action == null) return;
+    if (!mounted) return;
+    if (openLanguagePicker) {
+      await _openLanguagePicker();
+      return;
+    }
+    if (action == null) return;
     if (action == _FeedAction.settings) {
       widget.settings();
     } else if (action == _FeedAction.refresh) {
@@ -573,6 +615,11 @@ class _CatalogState extends State<_Catalog> {
           tab: tab,
           section: discovery?.title,
           filtered: langs.isNotEmpty,
+          languages: langs,
+          onOpenLanguages: _openLanguagePicker,
+          onRemoveLanguage: (String code) =>
+              widget.updateLanguages(<String>{...langs}..remove(code)),
+          onClearLanguages: () => widget.updateLanguages(const <String>{}),
           onTools: _tools,
           onSelected: (TwitchFeedTab t) => setState(() {
             tab = t;

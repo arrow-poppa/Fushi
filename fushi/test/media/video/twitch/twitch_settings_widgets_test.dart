@@ -10,7 +10,7 @@ import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_sign_in_panel.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart'
-    show FushiSelectableChip, FushiTextField;
+    show FushiTextField;
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart'
     show FushiFilledButton, FushiOutlinedButton;
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
@@ -153,12 +153,6 @@ Future<void> _tapText(WidgetTester tester, String text) async {
   await tester.tap(find.text(text));
   await tester.pumpAndSettle();
 }
-
-bool _chipSelected(WidgetTester tester, String label) => tester
-    .widget<FushiSelectableChip>(
-      find.widgetWithText(FushiSelectableChip, label),
-    )
-    .selected;
 
 VoidCallback? _pressOf<T extends Widget>(
   WidgetTester tester,
@@ -599,29 +593,71 @@ void main() {
   });
 
   group('the feed', () {
-    testWidgets('language chips toggle one language each, All clears them', (
-      WidgetTester tester,
-    ) async {
-      final _Rig rig = _rig(prefs: _withClientId);
-      await rig.hub.prepare(rig.database);
-      await _show(tester, TwitchFeedSettingsSection(hub: rig.hub));
-      expect(rig.hub.prefs!.feedLanguages, isEmpty);
-      expect(_chipSelected(tester, TwitchText.feedLanguagesAll), isTrue);
-      await _tapText(tester, 'Japanese');
-      await _tapText(tester, 'French');
-      expect(rig.hub.prefs!.feedLanguages, <String>['fr', 'ja']);
-      // The chips follow the preferences (the hub forwards their changes).
-      expect(_chipSelected(tester, 'Japanese'), isTrue);
-      expect(_chipSelected(tester, 'French'), isTrue);
-      expect(_chipSelected(tester, TwitchText.feedLanguagesAll), isFalse);
-      await _tapText(tester, 'French');
-      expect(rig.hub.prefs!.feedLanguages, <String>['ja']);
-      expect(_chipSelected(tester, 'French'), isFalse);
-      await _tapText(tester, TwitchText.feedLanguagesAll);
-      expect(rig.hub.prefs!.feedLanguages, isEmpty);
-      expect(_chipSelected(tester, 'Japanese'), isFalse);
-      expect(_chipSelected(tester, TwitchText.feedLanguagesAll), isTrue);
-    });
+    testWidgets(
+      'language selector opens picker, persists selection, and chips remove items',
+      (WidgetTester tester) async {
+        final _Rig rig = _rig(prefs: _withClientId);
+        await rig.hub.prepare(rig.database);
+        await _show(tester, TwitchFeedSettingsSection(hub: rig.hub));
+        expect(rig.hub.prefs!.feedLanguages, isEmpty);
+        expect(find.text(TwitchText.feedLanguagesAll), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('twitch-settings-languages-row')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(TwitchText.feedLanguagesSheetTitle), findsOneWidget);
+
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('twitch-language-search')),
+          'japanese',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('twitch-language-row-ja')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('twitch-language-search')),
+          'french',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('twitch-language-row-fr')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('twitch-language-apply')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(rig.hub.prefs!.feedLanguages, <String>['fr', 'ja']);
+        expect(find.text('French, Japanese'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('twitch-active-lang-fr')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey<String>('twitch-active-lang-ja')),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('twitch-active-lang-fr')),
+        );
+        await tester.pumpAndSettle();
+        expect(rig.hub.prefs!.feedLanguages, <String>['ja']);
+
+        await tester.tap(
+          find.byKey(const ValueKey<String>('twitch-active-lang-ja')),
+        );
+        await tester.pumpAndSettle();
+        expect(rig.hub.prefs!.feedLanguages, isEmpty);
+        expect(find.text(TwitchText.feedLanguagesAll), findsOneWidget);
+      },
+    );
 
     testWidgets('opening tab changes without starting the client', (
       tester,

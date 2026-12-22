@@ -51,26 +51,74 @@ void main() {
     },
   );
   group('languages', () {
-    test('the quick toggles come first and are independent of the UI', () {
-      final List<String> codes = <String>[
-        for (final TwitchLanguage l in kTwitchFeedLanguages) l.code,
-      ];
-      expect(codes.take(9).toList(), <String>[
-        'en',
-        'fr',
-        'de',
-        'es',
-        'it',
-        'pt',
-        'ru',
-        'ja',
-        'el',
-      ]);
-      expect(codes.toSet().length, codes.length, reason: 'no duplicates');
-    });
+    test(
+      'offers the full Twitch broadcast catalog in alphabetical order with Other last',
+      () {
+        final List<String> codes = <String>[
+          for (final TwitchLanguage l in kTwitchFeedLanguages) l.code,
+        ];
+        expect(codes.length, 35);
+        expect(codes.toSet().length, codes.length, reason: 'no duplicates');
+        expect(codes.last, 'other');
+        // All 18 previously stored codes plus Twitch's extended Helix codes.
+        expect(
+          codes,
+          containsAll(<String>[
+            'en',
+            'ar',
+            'bg',
+            'ca',
+            'zh',
+            'zh-hk',
+            'cs',
+            'da',
+            'nl',
+            'fi',
+            'fr',
+            'de',
+            'el',
+            'hi',
+            'hu',
+            'id',
+            'it',
+            'ja',
+            'ko',
+            'ms',
+            'no',
+            'pl',
+            'pt',
+            'ro',
+            'ru',
+            'sk',
+            'es',
+            'sv',
+            'tl',
+            'th',
+            'tr',
+            'uk',
+            'vi',
+            'asl',
+            'other',
+          ]),
+        );
+        // Every code matches Helix validation (1..8 ASCII letters or hyphen).
+        for (final String code in codes) {
+          expect(RegExp(r'^[a-z]{2,5}(-[a-z]{2})?$').hasMatch(code), isTrue);
+        }
+        // Everything before `other` is sorted alphabetically by English name.
+        final List<String> names = <String>[
+          for (final TwitchLanguage l in kTwitchFeedLanguages.take(
+            kTwitchFeedLanguages.length - 1,
+          ))
+            l.name,
+        ];
+        final List<String> sorted = List<String>.of(names)..sort();
+        expect(names, sorted);
+      },
+    );
 
     test(
-      'normalize keeps known codes, in catalog order, without duplicates',
+      'normalize migrates old stored values, drops unknowns, and respects the Helix cap',
       () {
         expect(
           normalizeTwitchLanguages(<String>[
@@ -79,23 +127,64 @@ void main() {
             'xx',
             'FR',
             'en',
+            'ZH_HK',
+            'ASL',
+            'other',
+            'unknown-lang',
             '',
           ]),
-          <String>['en', 'fr', 'ja'],
+          <String>['asl', 'zh-hk', 'en', 'fr', 'ja', 'other'],
         );
         expect(normalizeTwitchLanguages(const <String>[]), isEmpty);
+        expect(
+          normalizeTwitchLanguages(<String>[
+            for (final TwitchLanguage l in kTwitchFeedLanguages) l.code,
+          ]).length,
+          lessThanOrEqualTo(kTwitchMaxFeedLanguages),
+        );
+        // First-run default (no stored key) preselects nothing ("All languages").
+        expect(decodeTwitchPrefs(const <String, String?>{}).feedLanguages, isEmpty);
       },
     );
 
-    test('an empty selection allows every language, else the primary tag', () {
+    test('allowed matches empty, exact codes, and base-tag regional variants', () {
       expect(twitchLanguageAllowed(const <String>[], 'fr'), isTrue);
       expect(twitchLanguageAllowed(const <String>[], ''), isTrue);
       expect(twitchLanguageAllowed(const <String>['fr', 'de'], 'FR'), isTrue);
       expect(twitchLanguageAllowed(const <String>['fr'], 'en'), isFalse);
       expect(twitchLanguageAllowed(const <String>['zh'], 'zh-hk'), isTrue);
+      expect(twitchLanguageAllowed(const <String>['zh-hk'], 'zh-hk'), isTrue);
+      expect(twitchLanguageAllowed(const <String>['zh-hk'], 'zh'), isFalse);
+      expect(twitchLanguageAllowed(const <String>['asl'], 'ASL'), isTrue);
+      expect(twitchLanguageAllowed(const <String>['other'], 'other'), isTrue);
       expect(twitchLanguageAllowed(const <String>['en'], ''), isFalse);
       expect(twitchLanguageName('el'), 'Greek');
+      expect(twitchLanguageName('zh-hk'), 'Chinese (Hong Kong)');
+      expect(twitchLanguageName('asl'), 'American Sign Language');
       expect(twitchLanguageName('zz'), 'zz');
+    });
+
+    test('summary and search query match English, native names, and codes', () {
+      expect(twitchLanguageFilterSummary(const <String>[]), 'All languages');
+      expect(twitchLanguageFilterSummary(const <String>['en']), 'English');
+      expect(
+        twitchLanguageFilterSummary(const <String>['en', 'pt']),
+        'English, Portuguese',
+      );
+      expect(
+        twitchLanguageFilterSummary(const <String>['en', 'pt', 'ja', 'fr']),
+        'English, Portuguese +2',
+      );
+      final TwitchLanguage pt = twitchLanguageByCode('pt')!;
+      final TwitchLanguage ja = twitchLanguageByCode('ja')!;
+      final TwitchLanguage zhHk = twitchLanguageByCode('zh-hk')!;
+      expect(twitchLanguageMatchesQuery(pt, 'portug'), isTrue);
+      expect(twitchLanguageMatchesQuery(pt, 'português'), isTrue);
+      expect(twitchLanguageMatchesQuery(pt, 'pt'), isTrue);
+      expect(twitchLanguageMatchesQuery(ja, '日本語'), isTrue);
+      expect(twitchLanguageMatchesQuery(zhHk, 'hong kong'), isTrue);
+      expect(twitchLanguageMatchesQuery(zhHk, 'zh-hk'), isTrue);
+      expect(twitchLanguageMatchesQuery(pt, 'japanese'), isFalse);
     });
   });
 

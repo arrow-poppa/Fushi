@@ -139,9 +139,22 @@ abstract final class TwitchText {
   static const String startTabHint = 'Choose the first tab when Twitch starts.';
   static const String feedLanguagesTitle = 'Feed languages';
   static const String feedLanguagesHint =
-      'Only streams in these languages are listed. None selected shows every '
-      'language. This is independent from the app and the language you learn.';
+      'Only show live streams in these languages. Leave empty to show all '
+      'languages. Separate from the app and learning language.';
   static const String feedLanguagesAll = 'All languages';
+  static const String feedLanguagesButton = 'Language';
+  static const String feedLanguagesSheetTitle = 'Filter by language';
+  static const String feedLanguagesSearchHint = 'Search languages';
+  static const String feedLanguagesSelectedHeading = 'Selected';
+  static const String feedLanguagesListHeading = 'Languages';
+  static const String feedLanguagesNoMatch = 'No matching languages';
+  static const String feedLanguagesClear = 'Clear';
+  static const String feedLanguagesClearAll = 'Clear all';
+  static const String feedLanguagesApply = 'Apply';
+  static const String feedLanguagesClose = 'Close';
+
+  static String feedLanguagesSelectedCount(int count) => '$count selected';
+  static String feedLanguagesRemoveTooltip(String name) => 'Remove $name';
   static const String latencyTitle = 'Latency profile';
   static const String latencyHint = 'Applies to the next live stream you open.';
   static const String latencyStandard = 'Standard';

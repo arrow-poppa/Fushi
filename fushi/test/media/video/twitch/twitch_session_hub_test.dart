@@ -1492,4 +1492,146 @@ void main() {
       expect(client.count('filter'), 3, reason: 'applied: nothing to redo');
     });
   });
+
+  // A player session is ready when the core accepted what *that* session uses.
+  // The check used to ask for the whole configuration, so one rejected proxy
+  // profile made a video or a clip that never asks a proxy fall back to the
+  // official player, and the internal-API opt-in looked broken.
+  group('what a player session needs of the worker configuration', () {
+    final Matcher refused = throwsA(
+      isA<TwitchException>().having(
+        (TwitchException e) => e.code,
+        'code',
+        'configuration_required',
+      ),
+    );
+
+    test(
+      'a proxy profile the core rejected stops a live stream only',
+      () async {
+        final FakeHubClient client = FakeHubClient()
+          ..failResolvers = 'invalid_request';
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
+        expect(rig.hub.configErrorCode, 'invalid_request');
+
+        await expectLater(rig.hub.ensurePlayerSession(client), refused);
+        await rig.hub.ensurePlayerSession(
+          client,
+          use: TwitchSessionUse.recording,
+        );
+        await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+      },
+    );
+
+    test('the request filter and the internal-API step stop a video, never '
+        'a chat', () async {
+      final FakeHubClient client = FakeHubClient()
+        ..failFilter = 'invalid_request';
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      await expectLater(
+        rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.recording),
+        refused,
+      );
+      await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+
+      client
+        ..failFilter = null
+        ..failDirect = 'invalid_request';
+      await expectLater(
+        rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.recording),
+        refused,
+      );
+      await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+
+      client.failDirect = null;
+      await rig.hub.ensurePlayerSession(
+        client,
+        use: TwitchSessionUse.recording,
+      );
+    });
+
+    test('removing the last profile stops a live stream until a new worker '
+        'starts, and nothing else', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(
+        prefs: <String, String>{
+          ..._withClientId,
+          kTwitchPlaybackSourceKey: '"customEndpoint"',
+        },
+        clientFactory: lend(client),
+      );
+      await rig.hub.prepare(rig.database);
+      await rig.hub.saveEndpointProfile(
+        const TwitchEndpointProfile(
+          id: 'main',
+          url: 'https://resolver.example',
+        ),
+      );
+      await rig.hub.ensureReady();
+      // The core cannot empty its resolver list in place.
+      client.failResolvers = 'invalid_request';
+      await rig.hub.removeEndpointProfile('main');
+      expect(rig.hub.restartNeeded, isTrue);
+
+      await expectLater(rig.hub.ensurePlayerSession(client), refused);
+      await rig.hub.ensurePlayerSession(
+        client,
+        use: TwitchSessionUse.recording,
+      );
+      await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+    });
+
+    test('a changed event transport waits for the restart without stopping '
+        'any session', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      await rig.hub.setEventTransport('json');
+      expect(rig.hub.restartNeeded, isTrue);
+      for (final TwitchSessionUse use in TwitchSessionUse.values) {
+        await rig.hub.ensurePlayerSession(client, use: use);
+      }
+    });
+
+    test(
+      'a chat pushes no configuration, a video does when it is behind',
+      () async {
+        final FakeHubClient client = FakeHubClient()
+          ..failDirect = 'invalid_request';
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
+        await rig.hub.setUseInternalApi(true);
+        expect(rig.hub.configErrorCode, 'invalid_request');
+        client.failDirect = null;
+
+        final int before = client.calls.length;
+        await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+        expect(
+          client.calls.length,
+          before,
+          reason: 'a pass rebuilds the resolvers: a chat leaves them alone',
+        );
+
+        await rig.hub.ensurePlayerSession(
+          client,
+          use: TwitchSessionUse.recording,
+        );
+        expect(client.calls.length, greaterThan(before));
+        expect(client.directPlayback, isTrue);
+        expect(rig.hub.configErrorCode, isNull);
+      },
+    );
+  });
 }

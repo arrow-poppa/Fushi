@@ -835,7 +835,10 @@ class _CatalogState extends State<_Catalog> {
     final TwitchSessionHub hub = widget.hub;
     if (!hub.internalApiInUse) return null;
     try {
-      await hub.ensurePlayerSession(widget.client);
+      await hub.ensurePlayerSession(
+        widget.client,
+        use: TwitchSessionUse.recording,
+      );
       final ResolvedPlaybackSource source = await widget.client.resolve(
         clipId: clipId,
         resolver: 'direct',

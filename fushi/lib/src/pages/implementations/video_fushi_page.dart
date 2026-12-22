@@ -1068,6 +1068,10 @@ Future<void> playTwitchLive(
   ).read(appProvider);
   final TwitchSessionHub hub = TwitchSessionHub.instance;
   Future<void> ensureSession() => hub.ensurePlayerSession(client);
+  // A chat uses nothing of the resolver configuration: a proxy profile the core
+  // rejected must not keep it from joining.
+  Future<void> ensureChatSession() =>
+      hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
   final bool signedIn = client.authenticated;
   final bool canReadChat =
       signedIn && client.auth.scopes.contains('user:read:chat');
@@ -1093,7 +1097,10 @@ Future<void> playTwitchLive(
 
   TwitchLiveChatController buildLiveChat(ValueListenable<int?> position) =>
       TwitchLiveChatController(
-        transport: ClientChatTransport(client, ensureSession: ensureSession),
+        transport: ClientChatTransport(
+          client,
+          ensureSession: ensureChatSession,
+        ),
         channel: channel,
         position: position,
         channelInfo: resolvedInfo,
@@ -1248,7 +1255,7 @@ Future<bool> playTwitchRecording(
       : const <String>{'hls'};
   // Only Twitch's own streams hold videos and clips, so no proxy is asked.
   Future<ResolvedPlaybackSource> resolve() async {
-    await hub.ensurePlayerSession(client);
+    await hub.ensurePlayerSession(client, use: TwitchSessionUse.recording);
     return client.resolve(
       videoId: kind == TwitchVideoKind.vod ? id : null,
       clipId: kind == TwitchVideoKind.clip ? id : null,

@@ -98,6 +98,44 @@ enum TwitchSessionState {
   signedIn,
 }
 
+/// The steps of the configuration the hub pushes to a worker, each of which the
+/// core can refuse on its own.
+enum _ConfigStep { resolvers, filter, direct, provider }
+
+/// What a player session relies on in the worker's configuration, so that its
+/// readiness is judged on that alone: a proxy profile the core rejected says
+/// nothing about a video that plays straight from Twitch, and a chat needs no
+/// configuration at all.
+enum TwitchSessionUse {
+  /// A live stream resolved by the core: the user's endpoints, then (when the
+  /// user switched it on) Twitch's internal API. Relies on every step.
+  liveStream,
+
+  /// A video or a clip straight from Twitch's internal API: no proxy is asked,
+  /// so the endpoint profiles and the provider flag do not matter. The request
+  /// filter and the internal-API switch do.
+  recording,
+
+  /// A live chat: only a ready worker. Nothing of the configuration is used, so
+  /// none is applied for it either (a pass rebuilds the resolvers).
+  chat,
+}
+
+/// The configuration steps [use] relies on.
+Set<_ConfigStep> _stepsOf(TwitchSessionUse use) => switch (use) {
+  TwitchSessionUse.liveStream => const <_ConfigStep>{
+    _ConfigStep.resolvers,
+    _ConfigStep.filter,
+    _ConfigStep.direct,
+    _ConfigStep.provider,
+  },
+  TwitchSessionUse.recording => const <_ConfigStep>{
+    _ConfigStep.filter,
+    _ConfigStep.direct,
+  },
+  TwitchSessionUse.chat => const <_ConfigStep>{},
+};
+
 /// Codes of [TwitchHubException].
 abstract final class TwitchHubCode {
   static const String unavailable = 'unavailable';
@@ -291,7 +329,16 @@ class TwitchSessionHub extends ChangeNotifier {
   StreamSubscription<EndpointHealthEvent>? _healthEvents;
   TwitchHubStatus _runtime = TwitchHubStatus.idle;
   String? _errorCode;
-  String? _configError;
+
+  /// What the core refused in the last configuration pass, by step, in the order
+  /// the refusals came in. [TwitchSessionUse] says which steps a session needs.
+  final Map<_ConfigStep, String> _configErrors = <_ConfigStep, String>{};
+
+  /// The resolver list could not be emptied in place (the last profile was
+  /// removed), so a live stream would still ask the removed profile until a new
+  /// worker starts. Nothing else is stale: a video, a clip and a chat never
+  /// touch the resolver list.
+  bool _resolversStale = false;
   Future<TwitchClient>? _starting;
   Future<void>? _loading;
   TwitchDeviceLogin? _login;
@@ -343,7 +390,8 @@ class TwitchSessionHub extends ChangeNotifier {
 
   /// Short code of the native core refusing the configuration (a profile, the
   /// filter), or null. The client still works without it.
-  String? get configErrorCode => _configError;
+  String? get configErrorCode =>
+      _configErrors.isEmpty ? null : _configErrors.values.first;
 
   /// The started client, or null unless [status] is `ready`.
   TwitchClient? get client =>
@@ -555,7 +603,20 @@ class TwitchSessionHub extends ChangeNotifier {
 
   /// Explicit retries from an open player can recover the same worker. Never
   /// reconnect a stale player to a different account or a replaced client.
-  Future<void> ensurePlayerSession(TwitchClient expected) async {
+  ///
+  /// [use] says what the session relies on: only that part of the worker's
+  /// configuration has to be applied and accepted. A live stream asks for all of
+  /// it (the default), a video or a clip for the request filter and the
+  /// internal-API switch, a chat for nothing.
+  ///
+  /// Throws [TwitchException]: `closed` for a client that is not the hub's,
+  /// `worker_crashed` when it cannot be started, `configuration_required` when
+  /// the core refused a step this [use] relies on (or, for a live stream, the
+  /// last endpoint profile could not be removed from the running worker).
+  Future<void> ensurePlayerSession(
+    TwitchClient expected, {
+    TwitchSessionUse use = TwitchSessionUse.liveStream,
+  }) async {
     if (!identical(_client, expected) || !canStart) {
       throw const TwitchException('closed');
     }
@@ -566,12 +627,23 @@ class TwitchSessionHub extends ChangeNotifier {
     } on TwitchHubException {
       throw const TwitchException('worker_crashed');
     }
-    if (_appliedConfigVersion != _configVersion) {
+    // A pass pushes the whole configuration, which rebuilds the resolvers: a
+    // session that uses none of it leaves it alone.
+    if (_stepsOf(use).isNotEmpty && _appliedConfigVersion != _configVersion) {
       await _applyConfig(expected, clearIfEmpty: false);
     }
-    if (_configError != null || _restartNeeded) {
+    if (!_isConfiguredFor(use)) {
       throw const TwitchException('configuration_required');
     }
+  }
+
+  /// Whether the core accepted every step [use] relies on.
+  bool _isConfiguredFor(TwitchSessionUse use) {
+    final Set<_ConfigStep> steps = _stepsOf(use);
+    for (final _ConfigStep step in steps) {
+      if (_configErrors.containsKey(step)) return false;
+    }
+    return !(steps.contains(_ConfigStep.resolvers) && _resolversStale);
   }
 
   Future<TwitchClient> _start(
@@ -615,6 +687,7 @@ class TwitchSessionHub extends ChangeNotifier {
       throw const TwitchHubException(TwitchHubCode.initFailed, cause: 'bridge');
     }
     _restartNeeded = false;
+    _resolversStale = false;
     _setRuntime(TwitchHubStatus.ready);
     return client;
   }
@@ -666,16 +739,16 @@ class TwitchSessionHub extends ChangeNotifier {
     required bool clearIfEmpty,
   }) async {
     final int targetVersion = _configVersion;
-    _configError = null;
+    _configErrors.clear();
     final TwitchPrefsStore? prefs = _prefs;
     final ({List<TwitchEndpointProfile> profiles, TwitchEndpointPolicy policy})
     resolved = effectiveResolverConfig();
     final List<TwitchEndpointProfile> profiles = resolved.profiles;
-    Future<void> attempt(Future<void> Function() call) async {
+    Future<void> attempt(_ConfigStep step, Future<void> Function() call) async {
       try {
         await call();
       } on TwitchException catch (e) {
-        _configError ??= e.code;
+        _configErrors.putIfAbsent(step, () => e.code);
       }
     }
 
@@ -696,23 +769,25 @@ class TwitchSessionHub extends ChangeNotifier {
         if (profiles.isEmpty) {
           // The core cannot clear its list in place: a new worker will.
           _restartNeeded = true;
+          _resolversStale = true;
         } else {
-          _configError ??= e.code;
+          _configErrors.putIfAbsent(_ConfigStep.resolvers, () => e.code);
         }
       }
     }
     await attempt(
+      _ConfigStep.filter,
       () => client.configureFilter(
         (prefs?.filter ?? const TwitchFilterSettings()).toConfig(),
       ),
     );
-    await attempt(() => _pushDirectPlayback(client));
+    await attempt(_ConfigStep.direct, () => _pushDirectPlayback(client));
     final bool wantActive = _providerOwners.isNotEmpty;
-    await attempt(() async {
+    await attempt(_ConfigStep.provider, () async {
       await client.setProviderActive(wantActive);
       _providerActive = wantActive;
     });
-    if (identical(client, _client) && _configError == null) {
+    if (identical(client, _client) && _configErrors.isEmpty) {
       _appliedConfigVersion = targetVersion;
     }
     return targetVersion;
@@ -781,7 +856,7 @@ class TwitchSessionHub extends ChangeNotifier {
       await current.setProviderActive(wantActive);
       _providerActive = wantActive;
     } on TwitchException catch (e) {
-      _configError ??= e.code;
+      _configErrors.putIfAbsent(_ConfigStep.provider, () => e.code);
       _notify();
     }
   }
@@ -980,7 +1055,7 @@ class TwitchSessionHub extends ChangeNotifier {
       try {
         await _pushDirectPlayback(running);
       } on TwitchException catch (e) {
-        _configError ??= e.code;
+        _configErrors.putIfAbsent(_ConfigStep.direct, () => e.code);
         _configVersion++;
       }
     }
@@ -1115,7 +1190,8 @@ class TwitchSessionHub extends ChangeNotifier {
     final TwitchClient? client = _detachClient();
     _runtime = TwitchHubStatus.idle;
     _errorCode = null;
-    _configError = null;
+    _configErrors.clear();
+    _resolversStale = false;
     _restartNeeded = false;
     _health = const <EndpointHealthStatus>[];
     _notify();

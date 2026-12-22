@@ -1,11 +1,13 @@
 /// Pure playback routing between Fushi's libmpv player and Twitch's official
 /// embedded player. The video source decides what the native resolver asks (the
 /// picked proxy or the user's endpoints first, then Twitch itself); the official
-/// player is the last resort when resolution fails.
+/// player is the last resort when resolution fails. [TwitchLaunchGate] lets the
+/// latest tap decide which player opens.
 ///
 /// No Flutter UI, no HTTP client, no credentials.
 library;
 
+import 'package:flutter/foundation.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
@@ -271,18 +273,20 @@ parseTwitchPlaybackFailure(TwitchException error) {
 ///   invalid channel).
 ///
 /// [asksProxiesFirst] says the source puts a proxy or an endpoint before Twitch
-/// itself; without one, whatever failed was Twitch's.
+/// itself; without one, whatever failed was Twitch's. [mediaTypes] are those the
+/// player takes: HLS for a live channel and a video, MP4 for a clip.
 Future<TwitchPlaybackPlan> planTwitchPlayback({
   required TwitchPlaybackSource source,
   required bool asksProxiesFirst,
   required Future<ResolvedPlaybackSource> Function() resolve,
+  Set<String> mediaTypes = const <String>{'hls'},
 }) async {
   if (source == TwitchPlaybackSource.officialPlayer) {
     return const TwitchOfficialEmbedPlaybackPlan();
   }
   try {
     final ResolvedPlaybackSource resolved = await resolve();
-    if (!isValidTwitchPlaybackSource(resolved)) {
+    if (!isValidTwitchPlaybackSource(resolved, mediaTypes: mediaTypes)) {
       return TwitchOfficialEmbedPlaybackPlan(
         fallbackErrorCode: 'invalid_source',
         fallbackDetail: 'invalid_source',
@@ -328,3 +332,78 @@ final class TwitchTakeoverWatch {
     return announce;
   }
 }
+
+/// What `playTwitchRecording` did with a video or clip, for the page that asked.
+sealed class TwitchRecordingOutcome {
+  const TwitchRecordingOutcome();
+}
+
+/// Fushi's player was opened.
+final class TwitchRecordingPlayed extends TwitchRecordingOutcome {
+  const TwitchRecordingPlayed();
+}
+
+/// The page is to open Twitch's official embed, saying [plan]'s reason, if it has
+/// one, for not playing straight from Twitch.
+final class TwitchRecordingEmbed extends TwitchRecordingOutcome {
+  const TwitchRecordingEmbed(this.plan);
+
+  final TwitchOfficialEmbedPlaybackPlan plan;
+}
+
+/// Nothing is to be opened: the page left, or the session closed under the call,
+/// which the page shows by itself.
+final class TwitchRecordingAbandoned extends TwitchRecordingOutcome {
+  const TwitchRecordingAbandoned();
+}
+
+/// The launch that asks Twitch what to play, from the tap until there is a page
+/// to push. [value] names the one the app is waiting for (see the
+/// `twitch…LaunchKey` functions), so that its tile can show it is busy. The
+/// latest tap wins: a launch of something else takes over, and the one it
+/// replaces opens nothing. A second tap on the same thing asks nothing more,
+/// unless whoever asked first no longer waits for it.
+final class TwitchLaunchGate extends ValueNotifier<String?> {
+  TwitchLaunchGate() : super(null);
+
+  int _latest = 0;
+  bool Function()? _wanted;
+
+  /// Runs [ask] as the launch of [target] and returns what it gave. Null means
+  /// the caller is to open nothing: [target] is being asked already, in which
+  /// case [ask] is not run, or a later launch has taken over. [wanted] says
+  /// whether the caller still waits for the answer.
+  Future<T?> run<T extends Object>(
+    String target,
+    Future<T> Function() ask, {
+    bool Function()? wanted,
+  }) async {
+    if (value == target && (_wanted?.call() ?? true)) return null;
+    final int launch = ++_latest;
+    _wanted = wanted;
+    value = target;
+    try {
+      final T answer = await ask();
+      return launch == _latest ? answer : null;
+    } on Object {
+      // The failure of a launch that was replaced concerns nobody.
+      if (launch == _latest) rethrow;
+      return null;
+    } finally {
+      if (launch == _latest) {
+        _wanted = null;
+        value = null;
+      }
+    }
+  }
+}
+
+/// The app's launch gate.
+final TwitchLaunchGate twitchLaunchGate = TwitchLaunchGate();
+
+String twitchLiveLaunchKey(String channel) =>
+    'live:${channel.trim().toLowerCase()}';
+
+String twitchVodLaunchKey(String videoId) => 'vod:$videoId';
+
+String twitchClipLaunchKey(String clipId) => 'clip:$clipId';

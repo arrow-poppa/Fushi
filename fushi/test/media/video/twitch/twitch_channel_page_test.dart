@@ -1,10 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
+import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/utils/components/fushi_motion_tokens.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
+
+import '../../../helpers/fake_inappwebview_platform.dart';
 
 final class _FakeChannelDataSource implements TwitchChannelDataSource {
   _FakeChannelDataSource({
@@ -165,7 +171,185 @@ TwitchChannelPageData _offlineMinimalData() =>
       'isLive': false,
     });
 
+const ValueKey<String> _vodBusy = ValueKey<String>('twitch-tile-busy-vod:9001');
+const ValueKey<String> _clipBusy = ValueKey<String>(
+  'twitch-tile-busy-clip:BestMomentClip',
+);
+const ValueKey<String> _liveBusy = ValueKey<String>(
+  'twitch-tile-busy-live:creator',
+);
+const ValueKey<String> _fallbackNotice = ValueKey<String>(
+  'twitch-embed-fallback-notice',
+);
+const ValueKey<String> _retry = ValueKey<String>('twitch-embed-retry');
+
+/// The channel page in a window tall enough to show every Home tile.
+Future<void> _showChannel(
+  WidgetTester tester, {
+  required TwitchLaunchGate launches,
+  Future<TwitchRecordingOutcome> Function(BuildContext, TwitchVod)? tryPlayVod,
+  Future<TwitchRecordingOutcome> Function(BuildContext, TwitchClip)?
+  tryPlayClip,
+  TwitchChannelPlayLive? onPlayLive,
+}) async {
+  tester.view.physicalSize = const Size(390, 2400);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: TwitchChannelPage(
+        gate: () => true,
+        login: 'creator',
+        dataSource: _FakeChannelDataSource(pageData: _liveData()),
+        launchGate: launches,
+        tryPlayVod: tryPlayVod,
+        tryPlayClip: tryPlayClip,
+        onPlayLive: onPlayLive ?? (_, _, _) async {},
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+/// Lets a pushed or popped route finish. The embed's spinner never settles.
+Future<void> _pumpRoute(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 500));
+  await tester.pump();
+}
+
 void main() {
+  testWidgets('the tapped tile is busy and no other tap starts a launch', (
+    WidgetTester tester,
+  ) async {
+    final TwitchLaunchGate launches = TwitchLaunchGate();
+    final Completer<TwitchRecordingOutcome> answer =
+        Completer<TwitchRecordingOutcome>();
+    int asked = 0;
+    Future<TwitchRecordingOutcome> ask() {
+      asked++;
+      return answer.future;
+    }
+
+    await _showChannel(
+      tester,
+      launches: launches,
+      tryPlayVod: (_, _) => ask(),
+      tryPlayClip: (_, _) => ask(),
+    );
+    expect(find.byKey(_vodBusy), findsNothing);
+    await tester.tap(find.text('Day 3 archive'));
+    await tester.pump();
+    await tester.pump(FushiMotion.short);
+    expect(find.byKey(_vodBusy), findsOneWidget);
+    expect(find.byKey(_clipBusy), findsNothing);
+    expect(find.byKey(_liveBusy), findsNothing);
+
+    await tester.tap(find.text('Day 3 archive'));
+    await tester.tap(find.text('Unexpected encounter'));
+    await tester.pump();
+    expect(asked, 1);
+
+    answer.complete(const TwitchRecordingPlayed());
+    await tester.pumpAndSettle();
+    expect(find.byKey(_vodBusy), findsNothing);
+    expect(launches.value, isNull);
+    expect(find.byType(TwitchEmbedPlayerPage), findsNothing);
+  });
+
+  testWidgets(
+    'a video Twitch cannot play opens the embed with the reason, and Retry '
+    'asks again',
+    (WidgetTester tester) async {
+      installFakeInAppWebViewPlatform();
+      int asked = 0;
+      await _showChannel(
+        tester,
+        launches: TwitchLaunchGate(),
+        tryPlayVod: (_, _) async {
+          asked++;
+          return const TwitchRecordingEmbed(
+            TwitchOfficialEmbedPlaybackPlan(
+              fallbackErrorCode: 'timeout',
+              fallbackFromTwitch: true,
+            ),
+          );
+        },
+      );
+      await tester.tap(find.text('Day 3 archive'));
+      await _pumpRoute(tester);
+      expect(find.byKey(_fallbackNotice), findsOneWidget);
+      expect(
+        find.text(
+          TwitchText.fallbackNotice(
+            customEndpoint: false,
+            errorCode: 'timeout',
+            fromTwitch: true,
+            recording: true,
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(asked, 1);
+
+      await tester.tap(find.byKey(_retry));
+      await _pumpRoute(tester);
+      expect(asked, 2);
+      // It failed again, so the embed is back with its reason.
+      expect(find.byKey(_fallbackNotice), findsOneWidget);
+    },
+  );
+
+  testWidgets('the official player opens with no notice and no Retry', (
+    WidgetTester tester,
+  ) async {
+    installFakeInAppWebViewPlatform();
+    await _showChannel(
+      tester,
+      launches: TwitchLaunchGate(),
+      tryPlayClip: (_, _) async =>
+          const TwitchRecordingEmbed(TwitchOfficialEmbedPlaybackPlan()),
+    );
+    await tester.tap(find.text('Unexpected encounter'));
+    await _pumpRoute(tester);
+    expect(find.byType(TwitchEmbedPlayerPage), findsOneWidget);
+    expect(find.byKey(_fallbackNotice), findsNothing);
+    expect(find.byKey(_retry), findsNothing);
+  });
+
+  testWidgets('the live preview is busy while its launch asks', (
+    WidgetTester tester,
+  ) async {
+    final TwitchLaunchGate launches = TwitchLaunchGate();
+    final Completer<bool> answer = Completer<bool>();
+    int asked = 0;
+    await _showChannel(
+      tester,
+      launches: launches,
+      // As `playTwitchLive` does: it asks under the launch gate.
+      onPlayLive: (_, String login, _) async {
+        await launches.run(twitchLiveLaunchKey(login), () {
+          asked++;
+          return answer.future;
+        });
+      },
+    );
+    final Finder preview = find.byKey(
+      const ValueKey<String>('twitch-channel-live-preview'),
+    );
+    await tester.tap(preview);
+    await tester.pump();
+    await tester.pump(FushiMotion.short);
+    expect(find.byKey(_liveBusy), findsOneWidget);
+    await tester.tap(preview);
+    await tester.pump();
+    expect(asked, 1);
+
+    answer.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.byKey(_liveBusy), findsNothing);
+  });
+
   testWidgets(
     'live channel page displays header, pins tab strip after scroll, and plays live preview',
     (WidgetTester tester) async {

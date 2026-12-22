@@ -48,7 +48,7 @@ typedef TwitchPlay =
 /// Plays a video or a clip straight from Twitch in Fushi's player. True when it
 /// did; false means the caller opens the official embed instead.
 typedef TwitchPlayRecording =
-    Future<bool> Function(
+    Future<TwitchRecordingOutcome> Function(
       BuildContext context, {
       required TwitchClient client,
       required TwitchVideoKind kind,
@@ -57,7 +57,7 @@ typedef TwitchPlayRecording =
       String? thumbnail,
     });
 
-Future<bool> Function(BuildContext, TwitchVod)? _vodHook(
+Future<TwitchRecordingOutcome> Function(BuildContext, TwitchVod)? _vodHook(
   TwitchPlayRecording? play,
   TwitchClient client,
 ) => play == null
@@ -74,7 +74,7 @@ Future<bool> Function(BuildContext, TwitchVod)? _vodHook(
         );
       };
 
-Future<bool> Function(BuildContext, TwitchClip)? _clipHook(
+Future<TwitchRecordingOutcome> Function(BuildContext, TwitchClip)? _clipHook(
   TwitchPlayRecording? play,
   TwitchClient client,
 ) => play == null

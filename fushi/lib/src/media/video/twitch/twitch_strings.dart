@@ -295,6 +295,7 @@ abstract final class TwitchText {
     String? errorCode,
     int? httpStatus,
     bool fromTwitch = false,
+    bool recording = false,
   }) {
     final String target = customEndpoint ? 'custom endpoint' : 'proxy';
     // The failing source as the sentence's subject and as its object.
@@ -313,7 +314,8 @@ abstract final class TwitchText {
         'Playing straight from Twitch is switched off — using the official '
             'Twitch player.',
       'forbidden' =>
-        '$subject blocked this request (HTTP ${httpStatus ?? 403} — may be '
+        '$subject blocked this request (HTTP ${httpStatus ?? 403} — '
+            '${recording ? 'it may be for subscribers only, or ' : 'may be '}'
             'blocked in your region) — using the official Twitch player.',
       'timeout' => '$subject timed out — using the official Twitch player.',
       'network' =>
@@ -349,8 +351,9 @@ abstract final class TwitchText {
         'The request filter blocked $object — using the official Twitch '
             'player.',
       'not_found' =>
-        '$subject could not find this channel — using the official Twitch '
-            'player.',
+        '$subject could not find this '
+            '${recording ? 'video or clip' : 'channel'} — using the official '
+            'Twitch player.',
       'no_endpoint' =>
         'No $target is configured — using the official Twitch player.',
       'invalid_source' =>

@@ -369,7 +369,7 @@ import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart'
-    show ResolvedPlaybackSource, TwitchClient;
+    show ResolvedPlaybackSource, TwitchClient, TwitchException;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
@@ -1112,12 +1112,18 @@ Future<void> playTwitchLive(
   while (retryRequested && context.mounted) {
     retryRequested = false;
     final TwitchPlaybackSource activeSource = hub.playbackSource;
-    final TwitchPlaybackPlan plan = await planTwitchPlayback(
-      source: activeSource,
-      asksProxiesFirst: hub.hasActiveResolverEndpoints,
-      resolve: () => hub.resolveLive(client, channel),
+    // The latest tap decides: a second tap on this channel asks nothing more,
+    // and a tap on something else replaces this launch.
+    final TwitchPlaybackPlan? plan = await twitchLaunchGate.run(
+      twitchLiveLaunchKey(channel),
+      () => planTwitchPlayback(
+        source: activeSource,
+        asksProxiesFirst: hub.hasActiveResolverEndpoints,
+        resolve: () => hub.resolveLive(client, channel),
+      ),
+      wanted: () => context.mounted,
     );
-    if (!context.mounted) return;
+    if (plan == null || !context.mounted) return;
 
     switch (plan) {
       case TwitchLibmpvPlaybackPlan(:final initialSource):
@@ -1214,11 +1220,11 @@ Future<void> playTwitchLive(
   }
 }
 
-/// Plays a Twitch video or clip in Fushi's player, straight from Twitch.
-/// Returns false, having opened nothing, when that is not possible (the official
-/// player is the video source, or Twitch gave no playable file): the caller
-/// then opens the official embed.
-Future<bool> playTwitchRecording(
+/// Plays a Twitch video or clip in Fushi's player, straight from Twitch. When
+/// that is not possible (the official player is the video source, or Twitch gave
+/// no playable file) nothing is opened and the caller is told what to say in the
+/// official embed. Returns once the player is pushed, not when it closes.
+Future<TwitchRecordingOutcome> playTwitchRecording(
   BuildContext context, {
   required TwitchClient client,
   required TwitchVideoKind kind,
@@ -1226,9 +1232,10 @@ Future<bool> playTwitchRecording(
   required String title,
   String? thumbnail,
 }) async {
-  if (!isTwitchSourcesAvailable || kind == TwitchVideoKind.live) return false;
+  if (!isTwitchSourcesAvailable || kind == TwitchVideoKind.live) {
+    return const TwitchRecordingEmbed(TwitchOfficialEmbedPlaybackPlan());
+  }
   final TwitchSessionHub hub = TwitchSessionHub.instance;
-  if (!hub.directPlaybackAllowed) return false;
   final NavigatorState navigator = Navigator.of(context);
   final AppModel app = ProviderScope.containerOf(
     context,
@@ -1243,35 +1250,53 @@ Future<bool> playTwitchRecording(
     clipId: kind == TwitchVideoKind.clip ? id : null,
   );
 
-  final ResolvedPlaybackSource first;
+  final TwitchPlaybackPlan plan;
   try {
-    first = await resolve();
-  } on Object {
-    return false;
+    plan = await planTwitchPlayback(
+      source: hub.playbackSource,
+      asksProxiesFirst: false,
+      resolve: resolve,
+      mediaTypes: mediaTypes,
+    );
+  } on TwitchException {
+    // Only a closed or cancelled call gets this far.
+    return const TwitchRecordingAbandoned();
   }
-  if (!isValidTwitchPlaybackSource(first, mediaTypes: mediaTypes)) return false;
-  if (!context.mounted) return true;
-  final TwitchVideoClient video = TwitchVideoClient.recording(
-    kind: kind,
-    mediaId: id,
-    title: title,
-    thumbnail: thumbnail,
-    latencyProfile: hub.prefs?.latencyProfile ?? kTwitchLatencyStandard,
-    initialSource: first,
-    resolve: resolve,
-  );
-  await navigator.push(
-    adaptivePageRoute<void>(
-      context: context,
-      builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
-        info: video.info,
-        client: video,
-        repo: VideoBookRepository(app.database),
-        ownsRemoteClient: true,
-      ),
-    ),
-  );
-  return true;
+  if (!context.mounted) return const TwitchRecordingAbandoned();
+  switch (plan) {
+    case TwitchOfficialEmbedPlaybackPlan():
+      if (plan.isFallback) {
+        hub.recordPlaybackFailure(
+          plan.fallbackDetail ?? plan.fallbackErrorCode,
+        );
+      }
+      return TwitchRecordingEmbed(plan);
+    case TwitchLibmpvPlaybackPlan(:final initialSource):
+      hub.recordPlaybackFailure(null);
+      final TwitchVideoClient video = TwitchVideoClient.recording(
+        kind: kind,
+        mediaId: id,
+        title: title,
+        thumbnail: thumbnail,
+        latencyProfile: hub.prefs?.latencyProfile ?? kTwitchLatencyStandard,
+        initialSource: initialSource,
+        resolve: resolve,
+      );
+      unawaited(
+        navigator.push(
+          adaptivePageRoute<void>(
+            context: context,
+            builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
+              info: video.info,
+              client: video,
+              repo: VideoBookRepository(app.database),
+              ownsRemoteClient: true,
+            ),
+          ),
+        ),
+      );
+      return const TwitchRecordingPlayed();
+  }
 }
 
 class VideoFushiPage extends ConsumerStatefulWidget {

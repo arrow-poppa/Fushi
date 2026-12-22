@@ -62,6 +62,10 @@ const PLATFORM: &str = "web";
 const MAX_GQL_BYTES: usize = 512 * 1024;
 /// A source is renewed this long before its token lapses (the margin `build_source` uses).
 const REFRESH_MARGIN_MS: u64 = 30_000;
+/// The longest a whole direct resolve takes, the token request and the playlist request
+/// together; a lower request timeout bounds it as well. A player that waits has the official
+/// embed to offer instead, so this is shorter than the two requests' own limits added up.
+const DIRECT_DEADLINE: Duration = Duration::from_secs(10);
 
 /// What the playback token is for.
 #[derive(Clone, Copy)]
@@ -573,7 +577,18 @@ impl DirectPlaybackProvider for DirectPlayback {
         &'a self,
         request: &'a ResolveRequest,
     ) -> BoxFuture<'a, TwResult<ResolvedPlaybackSource>> {
-        Box::pin(self.resolve_target(request))
+        Box::pin(async move {
+            let limit = DIRECT_DEADLINE.min(Duration::from_millis(
+                self.shared.ctx().cfg.request_timeout_ms,
+            ));
+            match tokio::time::timeout(limit, self.resolve_target(request)).await {
+                Ok(result) => result,
+                Err(_) => Err(TwError::with_message(
+                    code::TIMEOUT,
+                    "direct playback took too long",
+                )),
+            }
+        })
     }
 }
 
@@ -799,6 +814,26 @@ mod tests {
             "a video does not use the live parameters"
         );
         assert_anonymous(&seen);
+    }
+
+    #[tokio::test]
+    async fn the_whole_resolve_is_bounded_not_only_each_request() {
+        // Each answer is within one request's limit, the two together are not. Without the
+        // bound the playlist's 404 would be the error.
+        let mock = Mock::start(|request: &Recorded| {
+            std::thread::sleep(Duration::from_millis(400));
+            match request.path() {
+                "/gql" => token_answer(false, CLAIMS),
+                _ => Answer::text(404, "text/plain", ""),
+            }
+        });
+        let shared = shared_for(&mock);
+        shared.configure(&json!({"requestTimeoutMs": 600})).unwrap();
+        let error = provider(&shared)
+            .resolve(&live("somechannel"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code::TIMEOUT);
     }
 
     #[tokio::test]

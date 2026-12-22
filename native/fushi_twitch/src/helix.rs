@@ -17,8 +17,10 @@ use crate::util::{
     backoff_ms, get_bool, get_str, get_str_list, get_u64, jitter_unit, lock, now_ms,
     optional_channel, valid_id, valid_login,
 };
+use futures_util::future::join_all;
 use reqwest::Method;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -209,7 +211,9 @@ impl Helix {
         let result = match op {
             "current_user" => self.current_user(ctx).await,
             "users" => self.users(ctx, req).await,
+            "channels" => self.channels(ctx, req).await,
             "followed_streams" => self.followed_streams(ctx, req).await,
+            "followed_carousel" => self.followed_carousel(ctx, req).await,
             "streams" => self.streams(ctx, req).await,
             "top_categories" => self.top_categories(ctx, req).await,
             "search_channels" => self.search_channels(ctx, req).await,
@@ -251,6 +255,94 @@ impl Helix {
         query.multi("id", &ids).multi("login", &logins);
         let response = self.get(ctx, "/users", &query.0).await?;
         Ok(json!({"items": rows(&response, norm_user)}))
+    }
+
+    async fn channels(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let ids = checked_ids(&get_str_list(req, "broadcasterIds"), 100)?;
+        if ids.is_empty() {
+            return Err(invalid("broadcasterIds are required"));
+        }
+        let mut query = Query::new();
+        query.multi("broadcaster_id", &ids);
+        let response = self.get(ctx, "/channels", &query.0).await?;
+        Ok(json!({"items": rows(&response, norm_channel)}))
+    }
+
+    /// One coarse query for the Live tab's "From channels you follow" strip: the
+    /// followed channels with their profile, channel metadata, live stream and
+    /// last broadcast. Three waves of parallel requests, eight at most: the
+    /// followed list with the live followed streams, then the profiles with the
+    /// channel metadata, then up to [`CAROUSEL_DATED`] best-effort `/videos`
+    /// lookups that date the offline channels. Every other request is
+    /// required: its failure is returned as it is, never shown as an offline
+    /// channel or as an empty strip.
+    async fn followed_carousel(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let user_id = self.self_id()?;
+        let limit = get_u64(req, "first")
+            .unwrap_or(CAROUSEL_DEFAULT)
+            .clamp(1, CAROUSEL_MAX);
+        let mut query = Query::new();
+        query
+            .add("user_id", user_id)
+            .add("first", limit.to_string());
+        let (follows, live) = tokio::join!(
+            self.get(ctx, "/channels/followed", &query.0),
+            self.get(ctx, "/streams/followed", &query.0),
+        );
+        let follows = follows?;
+        let streams = rows(&live?, norm_stream);
+        let ids = carousel_ids(&streams, &follows, limit as usize);
+        if ids.is_empty() {
+            return Ok(json!({"items": []}));
+        }
+
+        let mut users_query = Query::new();
+        users_query.multi("id", &ids);
+        let mut channels_query = Query::new();
+        channels_query.multi("broadcaster_id", &ids);
+        let (users, channels) = tokio::join!(
+            self.get(ctx, "/users", &users_query.0),
+            self.get(ctx, "/channels", &channels_query.0),
+        );
+        let users = rows(&users?, norm_user);
+        let channels = rows(&channels?, norm_channel);
+
+        let live_ids: HashSet<&str> = streams
+            .iter()
+            .filter_map(|stream| stream["userId"].as_str())
+            .collect();
+        let dated: Vec<&String> = ids
+            .iter()
+            .filter(|id| !live_ids.contains(id.as_str()))
+            .take(CAROUSEL_DATED)
+            .collect();
+        let found = join_all(dated.iter().map(|id| self.last_stream(ctx, id))).await;
+        let last_streams: HashMap<String, Value> = dated
+            .iter()
+            .zip(found)
+            .filter_map(|(id, last)| last.map(|last| ((*id).clone(), last)))
+            .collect();
+
+        Ok(json!({
+            "items": carousel_items(&ids, &users, &channels, &streams, &last_streams),
+        }))
+    }
+
+    /// When the channel's latest broadcast started and how long it lasted, or
+    /// `None` when it has no archive or the request failed: a decoration of
+    /// the carousel, never a reason to fail it.
+    async fn last_stream(&self, ctx: &Ctx, user_id: &str) -> Option<Value> {
+        let mut query = Query::new();
+        query
+            .add("user_id", user_id)
+            .add("first", "1")
+            .add("type", "archive");
+        let response = self.get(ctx, "/videos", &query.0).await.ok()?;
+        let video = norm_video(response["data"].get(0)?);
+        Some(json!({
+            "startedAt": video["createdAt"],
+            "durationSeconds": video["durationSeconds"],
+        }))
     }
 
     async fn followed_streams(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
@@ -744,6 +836,73 @@ fn checked_logins(values: &[String], max: usize) -> TwResult<Vec<String>> {
 
 // ---------------------------------------------------------------------- normalization
 
+/// Channels shown by the Live tab's carousel when the caller names no number.
+const CAROUSEL_DEFAULT: u64 = 12;
+const CAROUSEL_MAX: u64 = 20;
+/// Offline channels dated with one `/videos` request each.
+const CAROUSEL_DATED: usize = 4;
+
+/// The channels of the carousel: the live ones first, then the followed channels
+/// in the order Helix lists them, each once, at most `cap`.
+fn carousel_ids(live: &[Value], follows: &Value, cap: usize) -> Vec<String> {
+    let candidates = live
+        .iter()
+        .filter_map(|stream| stream["userId"].as_str())
+        .chain(
+            follows["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["broadcaster_id"].as_str()),
+        );
+    let mut ids: Vec<String> = Vec::new();
+    for id in candidates {
+        if ids.len() >= cap {
+            break;
+        }
+        if valid_id(id) && !ids.iter().any(|known| known == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+fn index_by<'a>(rows: &'a [Value], key: &str) -> HashMap<&'a str, &'a Value> {
+    rows.iter()
+        .filter_map(|row| row.get(key).and_then(Value::as_str).map(|id| (id, row)))
+        .collect()
+}
+
+/// Pairs each channel id with its profile, channel metadata, live stream and
+/// last broadcast. A channel without a profile (a closed account) is dropped:
+/// it could not be shown. Missing metadata degrades to an empty channel.
+fn carousel_items(
+    ids: &[String],
+    users: &[Value],
+    channels: &[Value],
+    live: &[Value],
+    last_streams: &HashMap<String, Value>,
+) -> Vec<Value> {
+    let users = index_by(users, "id");
+    let channels = index_by(channels, "broadcasterId");
+    let live = index_by(live, "userId");
+    ids.iter()
+        .filter_map(|id| {
+            let user = users.get(id.as_str())?;
+            Some(json!({
+                "user": user,
+                "channel": channels
+                    .get(id.as_str())
+                    .copied()
+                    .cloned()
+                    .unwrap_or_else(|| norm_channel(&Value::Null)),
+                "stream": live.get(id.as_str()),
+                "lastStream": last_streams.get(id),
+            }))
+        })
+        .collect()
+}
+
 fn vs(value: &Value, key: &str) -> String {
     value
         .get(key)
@@ -891,6 +1050,8 @@ pub fn norm_channel(v: &Value) -> Value {
         "title": vs(v, "title"),
         "delay": vi(v, "delay"),
         "tags": vtags(v, "tags"),
+        "contentClassificationLabels": vtags(v, "content_classification_labels"),
+        "isBrandedContent": vb(v, "is_branded_content"),
     })
 }
 
@@ -1223,6 +1384,79 @@ mod tests {
         assert_eq!(clip["viewCount"], 5500);
     }
 
+    #[test]
+    fn channel_carries_the_classification_labels_and_the_branded_content_flag() {
+        let channel = norm_channel(&json!({
+            "broadcaster_id": "42",
+            "broadcaster_login": "demo",
+            "broadcaster_name": "Demo",
+            "title": "Sponsored stream",
+            "content_classification_labels": ["MatureGame", "ProfanityVulgarity"],
+            "is_branded_content": true,
+        }));
+        assert_eq!(channel["isBrandedContent"], true);
+        assert_eq!(
+            channel["contentClassificationLabels"],
+            json!(["MatureGame", "ProfanityVulgarity"])
+        );
+        let bare = norm_channel(&json!({"broadcaster_id": "42"}));
+        assert_eq!(bare["isBrandedContent"], false);
+        assert_eq!(bare["contentClassificationLabels"], json!([]));
+    }
+
+    fn stream_row(user_id: &str) -> Value {
+        norm_stream(&json!({"user_id": user_id, "user_login": format!("login{user_id}")}))
+    }
+
+    #[test]
+    fn carousel_lists_live_channels_first_then_follows_once_each_up_to_the_cap() {
+        let live = [stream_row("30"), stream_row("10")];
+        let follows = json!({"data": [
+            {"broadcaster_id": "10"},
+            {"broadcaster_id": "20"},
+            {"broadcaster_id": "not an id"},
+            {"broadcaster_id": "40"},
+            {"broadcaster_id": "50"},
+        ]});
+        assert_eq!(
+            carousel_ids(&live, &follows, 10),
+            ["30", "10", "20", "40", "50"]
+        );
+        assert_eq!(carousel_ids(&live, &follows, 3), ["30", "10", "20"]);
+        assert_eq!(carousel_ids(&live, &follows, 1), ["30"]);
+        assert!(carousel_ids(&[], &json!({}), 5).is_empty());
+    }
+
+    #[test]
+    fn carousel_items_pair_every_part_by_channel_id() {
+        let ids = ["10", "20", "30"].map(String::from);
+        let users = [
+            norm_user(&json!({"id": "10", "login": "ten", "display_name": "Ten"})),
+            norm_user(&json!({"id": "20", "login": "twenty", "display_name": "Twenty"})),
+        ];
+        let channels = [norm_channel(
+            &json!({"broadcaster_id": "20", "title": "Late show"}),
+        )];
+        let live = [stream_row("10")];
+        let last_streams = HashMap::from([(
+            "20".to_string(),
+            json!({"startedAt": "2026-12-22T01:00:00Z", "durationSeconds": 3600}),
+        )]);
+        let items = carousel_items(&ids, &users, &channels, &live, &last_streams);
+        assert_eq!(items.len(), 2, "channel 30 has no profile and is dropped");
+        assert_eq!(items[0]["user"]["login"], "ten");
+        assert_eq!(items[0]["stream"]["userId"], "10");
+        assert_eq!(items[0]["lastStream"], Value::Null);
+        assert_eq!(
+            items[0]["channel"]["title"], "",
+            "missing metadata degrades to an empty channel"
+        );
+        assert_eq!(items[1]["user"]["login"], "twenty");
+        assert_eq!(items[1]["stream"], Value::Null);
+        assert_eq!(items[1]["channel"]["title"], "Late show");
+        assert_eq!(items[1]["lastStream"]["durationSeconds"], 3600);
+    }
+
     #[tokio::test]
     async fn requests_without_a_session_are_unauthorized_before_the_network() {
         let helix = Helix::new(AuthManager::new());
@@ -1231,10 +1465,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.unwrap_err().code, code::UNAUTHORIZED);
-        let result = helix
-            .dispatch(&ctx(), "followed_streams", &json!({}))
-            .await
-            .unwrap();
-        assert_eq!(result.unwrap_err().code, code::UNAUTHORIZED);
+        for op in ["followed_streams", "followed_carousel"] {
+            let result = helix.dispatch(&ctx(), op, &json!({})).await.unwrap();
+            assert_eq!(result.unwrap_err().code, code::UNAUTHORIZED, "{op}");
+        }
     }
 }

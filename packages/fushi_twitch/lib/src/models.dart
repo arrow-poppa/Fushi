@@ -277,7 +277,11 @@ final class TwitchChannel {
       gameName = _s(data['gameName']),
       title = _s(data['title']),
       delay = _i(data['delay']),
-      tags = _strings(data['tags']);
+      tags = _strings(data['tags']),
+      contentClassificationLabels = _strings(
+        data['contentClassificationLabels'],
+      ),
+      isBrandedContent = _b(data['isBrandedContent']);
   final String broadcasterId,
       broadcasterLogin,
       broadcasterName,
@@ -287,6 +291,36 @@ final class TwitchChannel {
       title;
   final int delay;
   final List<String> tags;
+  final List<String> contentClassificationLabels;
+  final bool isBrandedContent;
+}
+
+/// One channel of the Live tab's "From channels you follow" strip.
+final class TwitchFollowedCarouselItem {
+  TwitchFollowedCarouselItem.fromJson(Map<String, dynamic> data)
+    : user = TwitchUser.fromJson(_asJson(data['user'])),
+      channel = TwitchChannel.fromJson(_asJson(data['channel'])),
+      stream = data['stream'] is Map
+          ? TwitchStream.fromJson(_asJson(data['stream']))
+          : null,
+      lastBroadcastAt = _lastBroadcastEnd(data['lastStream']);
+  final TwitchUser user;
+  final TwitchChannel channel;
+
+  /// The live stream, or null while the channel is offline.
+  final TwitchStream? stream;
+
+  /// When the latest archived broadcast ended, or null when it is not known.
+  final DateTime? lastBroadcastAt;
+  bool get isLive => stream != null;
+}
+
+/// The end of a broadcast from its start and its length in seconds.
+DateTime? _lastBroadcastEnd(Object? raw) {
+  if (raw is! Map) return null;
+  final Map<String, dynamic> last = _asJson(raw);
+  final DateTime? started = _date(last['startedAt']);
+  return started?.add(Duration(seconds: _i(last['durationSeconds'])));
 }
 
 final class FollowRelation {

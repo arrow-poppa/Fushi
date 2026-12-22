@@ -464,7 +464,9 @@ fn is_cancellable(op: &str) -> bool {
         op,
         "current_user"
             | "users"
+            | "channels"
             | "followed_streams"
+            | "followed_carousel"
             | "streams"
             | "top_categories"
             | "search_channels"

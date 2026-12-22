@@ -453,6 +453,65 @@ void main() {
     );
 
     test(
+      'the followed carousel pairs live and offline channels in one call',
+      () async {
+        final twitch = await _Twitch.start();
+        twitch.followedIds = ['100', '200', 'not an id'];
+        twitch.liveFollowed.add('100');
+        final client = await _newClient(twitch, _Vault());
+        await _signIn(client);
+
+        final items = await client.followedCarousel(first: 5);
+
+        expect(items.map((i) => i.user.login), ['somechannel', 'otherchan']);
+        final live = items[0];
+        expect(live.isLive, isTrue);
+        expect(live.stream?.viewerCount, 1234);
+        expect(live.channel.title, 'Hello');
+        expect(live.lastBroadcastAt, isNull);
+        final offline = items[1];
+        expect(offline.isLive, isFalse);
+        expect(offline.stream, isNull);
+        expect(
+          offline.lastBroadcastAt,
+          DateTime.utc(2024, 1, 2, 5, 14, 10),
+          reason: 'the end of the archive: its start plus 2h10m5s',
+        );
+        // Bounded: one request per kind, and one dating lookup per offline channel.
+        for (final route in [
+          'GET /helix/channels/followed',
+          'GET /helix/streams/followed',
+          'GET /helix/channels',
+          'GET /helix/videos',
+        ]) {
+          expect(twitch.mock.count(route), 1, reason: route);
+        }
+        final profiles = twitch.mock
+            .where('GET /helix/users')
+            .where((seen) => seen.uri.queryParametersAll.containsKey('id'))
+            .single;
+        expect(profiles.uri.queryParametersAll['id'], ['100', '200']);
+      },
+    );
+
+    test(
+      'a failed followed request is thrown, never shown as an offline channel',
+      () async {
+        final twitch = await _Twitch.start();
+        twitch.followedIds = ['100', '200'];
+        twitch.followedStreamsStatus = 403;
+        final client = await _newClient(twitch, _Vault());
+        await _signIn(client);
+
+        final error = await _fails(client.followedCarousel());
+
+        expect(error.code, 'forbidden');
+        expect(error.status, 403);
+        expect(twitch.mock.count('GET /helix/videos'), 0);
+      },
+    );
+
+    test(
       'channelPage returns coarse-grained channel data and degrades 404 schedule cleanly',
       () async {
         final twitch = await _Twitch.start();
@@ -1928,6 +1987,10 @@ final class _Twitch {
     'somechannel': ('100', 'SomeChannel'),
     'otherchan': ('200', 'OtherChan'),
   };
+  // The ids `channels/followed` lists, and the followed channels that are live.
+  var followedIds = <String>['100'];
+  final liveFollowed = <String>{};
+  int? followedStreamsStatus;
   int issued = 0;
   int refreshes = 0;
   int devicePolls = 0;
@@ -2032,6 +2095,16 @@ final class _Twitch {
           'message': message,
         });
       }
+      final ids = seen.uri.queryParametersAll['id'];
+      if (ids != null) {
+        return _reply(response, 200, {
+          'data': [
+            for (final entry in channels.entries)
+              if (ids.contains(entry.value.$1))
+                _user(entry.value.$1, entry.key, entry.value.$2),
+          ],
+        });
+      }
       final logins = seen.uri.queryParametersAll['login'];
       if (logins != null) {
         return _reply(response, 200, {
@@ -2093,8 +2166,43 @@ final class _Twitch {
       if (!_authorized(seen)) return _unauthorized(response);
       return _reply(response, 200, {
         'data': [
-          {'broadcaster_id': '100', 'followed_at': '2024-05-01T00:00:00Z'},
+          for (final id in followedIds)
+            {'broadcaster_id': id, 'followed_at': '2024-05-01T00:00:00Z'},
         ],
+      });
+    };
+    routes['GET /helix/streams/followed'] = (seen, response) {
+      if (!_authorized(seen)) return _unauthorized(response);
+      final status = followedStreamsStatus;
+      if (status != null) {
+        return _reply(response, status, {
+          'status': status,
+          'message': 'refused',
+        });
+      }
+      return _reply(response, 200, {
+        'data': [
+          for (final entry in channels.entries)
+            if (liveFollowed.contains(entry.value.$1))
+              {
+                'id': 'live-${entry.value.$1}',
+                'user_id': entry.value.$1,
+                'user_login': entry.key,
+                'user_name': entry.value.$2,
+                'game_id': '509658',
+                'game_name': 'Just Chatting',
+                'type': 'live',
+                'title': 'Hello',
+                'viewer_count': 1234,
+                'started_at': '2024-01-02T03:04:05Z',
+                'language': 'en',
+                'thumbnail_url':
+                    'https://static-cdn.jtvnw.net/previews-ttv/live_user_${entry.key}-{width}x{height}.jpg',
+                'tags': ['English'],
+                'is_mature': false,
+              },
+        ],
+        'pagination': {},
       });
     };
     routes['GET /helix/channels/followers'] = (seen, response) {
@@ -2111,6 +2219,7 @@ final class _Twitch {
             'user_login': 'somechannel',
             'user_name': 'SomeChannel',
             'title': 'Past stream',
+            'created_at': '2024-01-02T03:04:05Z',
             'duration': '2h10m5s',
             'view_count': 4200,
             'url': 'https://www.twitch.tv/videos/v1',

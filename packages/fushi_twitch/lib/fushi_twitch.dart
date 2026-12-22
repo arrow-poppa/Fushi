@@ -877,6 +877,21 @@ final class TwitchClient {
     'includeFollow': includeFollow,
   }, TwitchChannelProfile.fromJson);
 
+  Future<List<TwitchChannel>> channels(List<String> broadcasterIds) => _read(
+    'channels',
+    {'broadcasterIds': broadcasterIds},
+    (d) => List.unmodifiable(_rows(d['items']).map(TwitchChannel.fromJson)),
+  );
+
+  /// The Live tab's "From channels you follow" strip in one native call: the
+  /// live followed channels first, then the offline ones, each with its profile,
+  /// channel metadata and, when it is offline, the end of its last broadcast.
+  /// A failed request is thrown, never shown as an offline channel.
+  Future<List<TwitchFollowedCarouselItem>> followedCarousel({int first = 12}) =>
+      _read('followed_carousel', {
+        'first': first,
+      }, (d) => _list(d['items'], TwitchFollowedCarouselItem.fromJson));
+
   /// Coarse-grained channel page query returning profile, follower total,
   /// follow status, recent videos, featured clips, categories, and schedule in
   /// a single native call.

@@ -1,11 +1,17 @@
-/// The Twitch account section of the settings: who is signed in, the device-code
-/// sign-in (a short code confirmed on any device, no redirect address needed)
-/// and, as an advanced option, the browser sign-in through `fushi://auth/twitch`.
+/// The Twitch account: who is signed in and the sign-in itself.
 ///
-/// Nothing starts by itself. The worker is created by the explicit buttons here
-/// ("Check", "Sign in"); the hub decides whether that is allowed (gate, switch,
-/// Client ID). Only short codes are shown for failures, never a token, a
-/// response or an address.
+/// The sign-in is Twitch's device-code flow, the one Twitch accepts for an app
+/// without a web server: one tap asks for a code and opens Twitch with that
+/// code already filled in, the user taps Authorize, and the controller notices
+/// on its own. The code stays on screen for confirming on another device.
+/// (A browser redirect back to `fushi://` cannot be registered: Twitch only
+/// accepts HTTPS redirect addresses.)
+///
+/// [compact] drops the section title and the status line, for the Twitch tab,
+/// which has a title of its own. Nothing starts by itself: the worker is created
+/// by the buttons here, and the hub decides whether that is allowed (gate,
+/// switch, Client ID). Only short codes are shown for failures, never a token,
+/// a response or an address.
 library;
 
 import 'dart:async';
@@ -35,9 +41,19 @@ bool isOpenableTwitchSignInAddress(String raw) {
 }
 
 class TwitchAccountSection extends StatefulWidget {
-  const TwitchAccountSection({required this.hub, super.key});
+  const TwitchAccountSection({
+    required this.hub,
+    this.compact = false,
+    this.openExternal,
+    super.key,
+  });
 
   final TwitchSessionHub hub;
+  final bool compact;
+
+  /// Opens a sign-in address outside Fushi; null uses the system browser or
+  /// the Twitch app. Replaceable in tests.
+  final Future<bool> Function(Uri uri)? openExternal;
 
   @override
   State<TwitchAccountSection> createState() => _TwitchAccountSectionState();
@@ -45,7 +61,8 @@ class TwitchAccountSection extends StatefulWidget {
 
 class _TwitchAccountSectionState extends State<TwitchAccountSection>
     with TwitchActionRunner<TwitchAccountSection> {
-  bool _advanced = false;
+  /// Set by a tap on "Sign in": the next code is opened on Twitch once.
+  bool _openNextCode = false;
 
   TwitchSessionHub get _hub => widget.hub;
 
@@ -59,19 +76,35 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
   Future<void> _signIn() => runAction(() async {
     await _hub.ensureReady();
     if (_hub.signedIn) return;
+    _openNextCode = true;
     _hub.startDeviceLogin();
   });
 
   Future<bool> _launch(String raw) async {
     if (!isOpenableTwitchSignInAddress(raw)) return false;
+    final Uri uri = Uri.parse(raw.trim());
     try {
-      return await launchUrl(
-        Uri.parse(raw.trim()),
-        mode: LaunchMode.externalApplication,
-      );
+      final Future<bool> Function(Uri uri)? open = widget.openExternal;
+      if (open != null) return await open(uri);
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
     } on Object {
       return false;
     }
+  }
+
+  /// Opens Twitch once for the code the last tap on "Sign in" asked for.
+  void _openCodeOnce(TwitchDeviceLogin? login) {
+    final DeviceAuthChallenge? challenge = login?.challenge;
+    if (!_openNextCode ||
+        login == null ||
+        login.state != TwitchDeviceLoginState.waiting ||
+        challenge == null) {
+      return;
+    }
+    _openNextCode = false;
+    WidgetsBinding.instance.addPostFrameCallback((Duration _) {
+      if (mounted) unawaited(_openPage(challenge.verificationUri));
+    });
   }
 
   Future<void> _openPage(String raw) async {
@@ -83,18 +116,6 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
     await Clipboard.setData(ClipboardData(text: code));
     if (mounted) setState(() => infoText = TwitchText.signInCodeCopied);
   }
-
-  /// Opens Twitch's authorization page in the system browser; the answer comes
-  /// back as `fushi://auth/twitch` and is completed by the app's link handler.
-  Future<void> _browserSignIn() => runAction(() async {
-    final String address = await _hub.beginPkceLogin();
-    if (!mounted) return;
-    if (await _launch(address)) {
-      if (mounted) setState(() => infoText = TwitchText.browserSignInOpened);
-    } else if (mounted) {
-      setState(() => errorText = TwitchText.signInOpenFailed);
-    }
-  });
 
   String _headline(TwitchHubStatus status, bool signedIn) => switch (status) {
     TwitchHubStatus.ready =>
@@ -112,47 +133,47 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
     final bool signedIn = _hub.signedIn && status == TwitchHubStatus.ready;
     final TwitchDeviceLogin? login = _hub.login;
     final bool signing = login != null && login.active;
+    _openCodeOnce(login);
+    final List<Widget> body = <Widget>[
+      if (!widget.compact) ...<Widget>[
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                _headline(status, signedIn),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+            if (busy || status == TwitchHubStatus.starting)
+              const Padding(
+                padding: EdgeInsets.only(left: 8),
+                child: TwitchSpinner(),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+      ],
+      if (!_hub.canStart)
+        const TwitchHint(TwitchText.accountNeedsSetup, bottom: 0)
+      else if (signedIn)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FushiOutlinedButton.icon(
+            onPressed: busy ? null : () => unawaited(runAction(_hub.signOut)),
+            icon: const FushiIcon(FushiIcons.logout),
+            label: const Text(TwitchText.signOut),
+          ),
+        )
+      else
+        ..._signedOutChildren(context, status, login, signing),
+    ];
     return Column(
       key: const ValueKey<String>('twitch-account'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        const FushiSectionTitle(TwitchText.accountSection),
+        if (!widget.compact) const FushiSectionTitle(TwitchText.accountSection),
         actionNotice(),
-        TwitchGroup(
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: Text(
-                    _headline(status, signedIn),
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                ),
-                if (busy || status == TwitchHubStatus.starting)
-                  const Padding(
-                    padding: EdgeInsets.only(left: 8),
-                    child: TwitchSpinner(),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            if (!_hub.canStart)
-              const TwitchHint(TwitchText.accountNeedsSetup, bottom: 0)
-            else if (signedIn)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: FushiOutlinedButton.icon(
-                  onPressed: busy
-                      ? null
-                      : () => unawaited(runAction(_hub.signOut)),
-                  icon: const FushiIcon(FushiIcons.logout),
-                  label: const Text(TwitchText.signOut),
-                ),
-              )
-            else
-              ..._signedOutChildren(context, status, login, signing),
-          ],
-        ),
+        TwitchGroup(children: body),
       ],
     );
   }
@@ -164,66 +185,36 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
     bool signing,
   ) {
     final bool starting = status == TwitchHubStatus.starting;
+    final bool working = busy || starting;
     return <Widget>[
       if (login != null &&
-          login.state != TwitchDeviceLoginState.idle) ...<Widget>[
+          login.state != TwitchDeviceLoginState.idle &&
+          login.state != TwitchDeviceLoginState.cancelled) ...<Widget>[
         _loginPanel(context, login),
         const SizedBox(height: 12),
       ],
-      if (!signing)
+      if (!signing) ...<Widget>[
         Wrap(
           spacing: 8,
           runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
             FushiFilledButton.icon(
-              onPressed: busy || starting ? null : () => unawaited(_signIn()),
+              onPressed: working ? null : () => unawaited(_signIn()),
               icon: const FushiIcon(FushiIcons.login),
               label: const Text(TwitchText.signIn),
             ),
-            if (status != TwitchHubStatus.ready)
+            if (working) const TwitchSpinner(),
+            if (!widget.compact && status != TwitchHubStatus.ready)
               FushiOutlinedButton.icon(
-                onPressed: busy || starting ? null : () => unawaited(_check()),
+                onPressed: working ? null : () => unawaited(_check()),
                 icon: const FushiIcon(FushiIcons.refresh),
                 label: const Text(TwitchText.accountCheck),
               ),
           ],
         ),
-      const SizedBox(height: 12),
-      const TwitchHint(TwitchText.signInHelp, bottom: 0),
-      if (!signing) ..._advancedChildren(context, status),
-    ];
-  }
-
-  List<Widget> _advancedChildren(BuildContext context, TwitchHubStatus status) {
-    return <Widget>[
-      Align(
-        alignment: Alignment.centerLeft,
-        child: FushiTextButton(
-          onPressed: () => setState(() => _advanced = !_advanced),
-          child: Text(
-            _advanced ? TwitchText.advancedHide : TwitchText.advancedShow,
-          ),
-        ),
-      ),
-      if (_advanced) ...<Widget>[
-        const TwitchHint(TwitchText.signInBrowserHint),
-        Text(
-          TwitchText.redirectAddress,
-          style: Theme.of(context).textTheme.labelLarge,
-        ),
-        const SizedBox(height: 4),
-        const SelectableText(kTwitchRedirectUri),
         const SizedBox(height: 12),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: FushiOutlinedButton.icon(
-            onPressed: busy || status == TwitchHubStatus.starting
-                ? null
-                : () => unawaited(_browserSignIn()),
-            icon: const FushiIcon(FushiIcons.openInNew),
-            label: const Text(TwitchText.signInBrowser),
-          ),
-        ),
+        const TwitchHint(TwitchText.signInHelp, bottom: 0),
       ],
     ];
   }
@@ -256,25 +247,13 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
         TwitchText.errorFor(login.errorCode ?? TwitchText.unexpected),
         FushiNoticeSeverity.error,
       ),
-      TwitchDeviceLoginState.cancelled => const TwitchHint(
-        TwitchText.signInCancelled,
-        bottom: 0,
-      ),
+      TwitchDeviceLoginState.cancelled => const SizedBox.shrink(),
     };
   }
 
-  Widget _retryNotice(String message, FushiNoticeSeverity severity) {
-    return FushiInlineNotice(
-      severity: severity,
-      message: message,
-      actions: <Widget>[
-        FushiTextButton(
-          onPressed: busy ? null : () => unawaited(_signIn()),
-          child: const Text(TwitchText.signInTryAgain),
-        ),
-      ],
-    );
-  }
+  /// The sign-in button below the notice starts a new attempt.
+  Widget _retryNotice(String message, FushiNoticeSeverity severity) =>
+      FushiInlineNotice(severity: severity, message: message);
 
   Widget _codePanel(BuildContext context, TwitchDeviceLogin login) {
     final DeviceAuthChallenge? challenge = login.challenge;
@@ -283,12 +262,12 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        Text(TwitchText.signInCodeLabel, style: theme.textTheme.labelLarge),
-        const SizedBox(height: 4),
-        SelectableText(
-          challenge.userCode,
-          key: const ValueKey<String>('twitch-device-code'),
-          style: theme.textTheme.headlineMedium?.copyWith(letterSpacing: 4),
+        const Row(
+          children: <Widget>[
+            TwitchSpinner(),
+            SizedBox(width: 12),
+            Expanded(child: Text(TwitchText.signInWaiting)),
+          ],
         ),
         const SizedBox(height: 12),
         Wrap(
@@ -300,23 +279,30 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
               icon: const FushiIcon(FushiIcons.openInNew),
               label: const Text(TwitchText.signInOpenPage),
             ),
-            FushiOutlinedButton.icon(
-              onPressed: () => unawaited(_copyCode(challenge.userCode)),
-              icon: const FushiIcon(FushiIcons.copy),
-              label: const Text(TwitchText.signInCopyCode),
-            ),
             FushiTextButton(
               onPressed: login.cancel,
               child: const Text(TwitchText.signInCancel),
             ),
           ],
         ),
-        const SizedBox(height: 12),
-        const Row(
+        const SizedBox(height: 16),
+        Text(TwitchText.signInOtherDevice, style: theme.textTheme.bodySmall),
+        const SizedBox(height: 4),
+        Row(
           children: <Widget>[
-            TwitchSpinner(),
-            SizedBox(width: 12),
-            Expanded(child: Text(TwitchText.signInWaiting)),
+            Expanded(
+              child: SelectableText(
+                challenge.userCode,
+                key: const ValueKey<String>('twitch-device-code'),
+                style: theme.textTheme.headlineSmall?.copyWith(
+                  letterSpacing: 4,
+                ),
+              ),
+            ),
+            FushiTextButton(
+              onPressed: () => unawaited(_copyCode(challenge.userCode)),
+              child: const Text(TwitchText.signInCopyCode),
+            ),
           ],
         ),
       ],

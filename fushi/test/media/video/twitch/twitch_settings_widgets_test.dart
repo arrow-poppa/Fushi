@@ -657,6 +657,12 @@ void main() {
         isNotNull,
       );
       expect(find.text(TwitchText.feedNoAppTitle), findsNothing);
+      // One way in: no settings-style header and no browser sign-in, which
+      // Twitch cannot accept (its redirect addresses must be HTTPS).
+      expect(find.text(TwitchText.accountSection), findsNothing);
+      expect(find.text(TwitchText.signedOut), findsNothing);
+      expect(find.textContaining('fushi://'), findsNothing);
+      expect(find.byType(FushiFilledButton), findsOneWidget);
       // Showing the tab starts nothing; only the sign-in button does.
       expect(rig.clientsCreated, 0);
       expect(rig.credentials.reads, 0);

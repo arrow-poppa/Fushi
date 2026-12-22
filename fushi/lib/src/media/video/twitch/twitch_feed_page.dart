@@ -225,8 +225,6 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
           return ListView(
             padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 12),
             children: [
-              Text('Twitch', style: Theme.of(context).textTheme.headlineSmall),
-              const SizedBox(height: 12),
               if (!_prepared && _error == null)
                 Center(child: adaptiveIndicator(context: context))
               else if (!_prepared)

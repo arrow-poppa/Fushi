@@ -117,8 +117,15 @@ class _TwitchSignInPanelState extends State<TwitchSignInPanel>
             ),
           ],
           _ => <Widget>[
+            Text(TwitchText.feedSignInTitle, style: text.titleLarge),
+            const SizedBox(height: 8),
             const TwitchHint(TwitchText.feedSignInIntro),
-            TwitchAccountSection(hub: _hub),
+            TwitchAccountSection(
+              hub: _hub,
+              compact: true,
+              openExternal: widget.openExternal,
+            ),
+            const SizedBox(height: 8),
             Align(alignment: Alignment.centerLeft, child: _settingsButton()),
           ],
         },

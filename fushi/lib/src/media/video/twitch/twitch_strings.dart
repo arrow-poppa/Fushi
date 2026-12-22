@@ -59,46 +59,37 @@ abstract final class TwitchText {
   static const String signedOut = 'Not signed in';
   static String signedInAs(String login) =>
       login.isEmpty ? 'Signed in' : 'Signed in as $login';
-  static const String signIn = 'Sign in with a code';
+  static const String signIn = 'Sign in with Twitch';
   static const String signInHelp =
-      'Twitch shows a short code. Open its page on any device, enter the code '
-      'and confirm. No redirect address is needed.';
-  static const String signInCodeLabel = 'Your code';
-  static const String signInOpenPage = 'Open the Twitch page';
-  static const String signInWaiting = 'Waiting for you to confirm on Twitch…';
+      'Twitch opens with your code already filled in. Tap Authorize there, '
+      'then come back to Fushi.';
+  static const String signInOpenPage = 'Open Twitch again';
+  static const String signInWaiting = 'Waiting for you to authorize on Twitch…';
+  static const String signInOtherDevice =
+      'On another device, open twitch.tv/activate and enter this code.';
   static const String signInDenied = 'The sign-in was refused on Twitch.';
   static const String signInExpired = 'The code expired. Start again.';
-  static const String signInCancelled = 'Sign-in cancelled.';
   static const String signInCancel = 'Cancel';
   static const String signInSucceeded = 'Signed in to Twitch';
   static const String signInRedirectDenied = 'The Twitch sign-in was refused.';
   static const String signInRedirectInvalid =
       'The Twitch sign-in answer was not valid.';
-  static const String signInBrowser = 'Sign in with the browser';
-  static const String signInBrowserHint =
-      'Advanced. Needs the redirect address below to be registered in your '
-      'Twitch application.';
-  static const String redirectAddress = 'Redirect address';
   static const String signOut = 'Sign out';
   static const String needsSignIn =
       'Sign in to browse live channels. You can still open a channel by name.';
   static const String signInStarting = 'Asking Twitch for a code…';
   static const String signInCopyCode = 'Copy code';
   static const String signInCodeCopied = 'Code copied';
-  static const String signInTryAgain = 'Try again';
   static const String signInOpenFailed =
       'The page could not be opened in a browser.';
-  static const String browserSignInOpened =
-      'The browser was opened. Finish the sign-in there.';
-  static const String advancedShow = 'Show the browser sign-in';
-  static const String advancedHide = 'Hide the browser sign-in';
   static const String accountNotChecked = 'Not checked yet';
   static const String accountCheck = 'Check sign-in';
   // ── Twitch tab, before the catalog ──────────────────────────────────────
 
+  static const String feedSignInTitle = 'Sign in to Twitch';
   static const String feedSignInIntro =
-      'Sign in with your Twitch account to see the channels you follow, browse '
-      'live streams and use chat.';
+      'Use your Twitch account to see the channels you follow, browse live '
+      'streams and chat.';
   static const String feedTurnedOff = 'Twitch is turned off.';
   static const String feedTurnOn = 'Turn on Twitch';
   static const String feedNoAppTitle = 'Sign-in is not set up in this build';

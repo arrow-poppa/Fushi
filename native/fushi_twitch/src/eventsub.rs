@@ -1284,7 +1284,9 @@ mod tests {
             // Reproduce live Twitch EventSub behavior: a Ping control frame
             // arrives immediately before session_welcome.
             ws.send(Message::Ping(Default::default())).await.unwrap();
-            ws.send(Message::Text(welcome(json!(15)).into())).await.unwrap();
+            ws.send(Message::Text(welcome(json!(15)).into()))
+                .await
+                .unwrap();
             let _ = ws.next().await;
         });
 

@@ -123,7 +123,8 @@ pub struct RecoveryMetadata {
     pub resolver: String,
     pub endpoint_id: Option<String>,
     pub attempts: u32,
-    /// `endpointId:code` entries for endpoints that failed before this one succeeded.
+    /// `endpointId:code[:httpStatus]` entries for endpoints that failed before this one
+    /// succeeded (the same shape as the aggregate failure message).
     pub failover_from: Vec<String>,
     pub retryable: bool,
     /// Resolve again before this epoch-ms instant to avoid an expired playlist.
@@ -862,6 +863,43 @@ pub fn system_clock() -> Clock {
     Arc::new(crate::util::mono_ms)
 }
 
+/// One endpoint that did not produce a playlist during a resolve.
+///
+/// The wire form is `endpointId:code`, with `:httpStatus` appended when the endpoint answered
+/// with an HTTP status (`preset.pp_sa:forbidden:403`). This is the only place that renders it,
+/// so [`RecoveryMetadata::failover_from`] and the aggregate error message cannot drift apart.
+/// Dart parses the same shape in `parseTwitchPlaybackFailure`; it carries no URL, header or
+/// credential, only an endpoint id, a stable error code and a three-digit status.
+struct EndpointFailure {
+    endpoint_id: String,
+    code: &'static str,
+    status: Option<u16>,
+}
+
+impl EndpointFailure {
+    fn new(endpoint_id: &str, error: &TwError) -> Self {
+        Self {
+            endpoint_id: endpoint_id.to_string(),
+            code: error.code,
+            status: error.status,
+        }
+    }
+
+    fn circuit_open(endpoint_id: &str) -> Self {
+        Self::new(endpoint_id, &TwError::new(code::CIRCUIT_OPEN))
+    }
+}
+
+impl std::fmt::Display for EndpointFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.endpoint_id, self.code)?;
+        match self.status {
+            Some(status) => write!(f, ":{status}"),
+            None => Ok(()),
+        }
+    }
+}
+
 pub struct CustomEndpointResolver {
     endpoints: Vec<EndpointRuntime>,
     policy: RwLock<Policy>,
@@ -1292,13 +1330,13 @@ impl StreamResolver for CustomEndpointResolver {
             if candidates.is_empty() {
                 return Err(TwError::new(code::NO_ENDPOINT));
             }
-            let mut failed: Vec<String> = Vec::new();
+            let mut failures: Vec<EndpointFailure> = Vec::new();
             let mut last_status: Option<u16> = None;
             let mut attempts: u32 = 0;
             for endpoint in candidates {
                 let now = (self.clock)();
                 if !lock(&endpoint.breaker).allow(now) {
-                    failed.push(format!("{}:{}", endpoint.profile.id, code::CIRCUIT_OPEN));
+                    failures.push(EndpointFailure::circuit_open(&endpoint.profile.id));
                     continue;
                 }
                 match self
@@ -1307,11 +1345,9 @@ impl StreamResolver for CustomEndpointResolver {
                 {
                     Ok(mut source) => {
                         source.recovery_metadata.attempts = attempts;
-                        source.recovery_metadata.failover_from = failed;
+                        source.recovery_metadata.failover_from =
+                            failures.iter().map(ToString::to_string).collect();
                         return Ok(source);
-                    }
-                    Err(error) if error.code == code::BLOCKED => {
-                        failed.push(format!("{}:{}", endpoint.profile.id, error.code));
                     }
                     Err(error)
                         if error.code == code::NOT_FOUND || error.code == code::INVALID_CHANNEL =>
@@ -1319,27 +1355,21 @@ impl StreamResolver for CustomEndpointResolver {
                         return Err(error);
                     }
                     Err(error) => {
-                        if let Some(status) = error.status {
-                            last_status = Some(status);
-                            failed.push(format!(
-                                "{}:{}:{}",
-                                endpoint.profile.id, error.code, status
-                            ));
-                        } else {
-                            failed.push(format!("{}:{}", endpoint.profile.id, error.code));
-                        }
+                        last_status = error.status.or(last_status);
+                        failures.push(EndpointFailure::new(&endpoint.profile.id, &error));
                     }
                 }
             }
-            let only_open = failed
+            let only_open = failures
                 .iter()
-                .all(|entry| entry.ends_with(&format!(":{}", code::CIRCUIT_OPEN)));
+                .all(|failure| failure.code == code::CIRCUIT_OPEN);
             let error_code = if only_open {
                 code::CIRCUIT_OPEN
             } else {
                 code::ENDPOINT_FAILED
             };
-            let mut err = TwError::with_message(error_code, &failed.join(" "));
+            let summary: Vec<String> = failures.iter().map(ToString::to_string).collect();
+            let mut err = TwError::with_message(error_code, &summary.join(" "));
             if let Some(status) = last_status {
                 err = err.status(status);
             }
@@ -2027,7 +2057,8 @@ mod tests {
         assert_eq!(source.recovery_metadata.endpoint_id.as_deref(), Some("mid"));
         assert_eq!(
             source.recovery_metadata.failover_from,
-            vec!["high:server_error".to_string()]
+            vec!["high:server_error:503".to_string()],
+            "an HTTP failure keeps its status after the code"
         );
         assert_eq!(
             source.quality_variants.len(),
@@ -2058,7 +2089,8 @@ mod tests {
         );
         let error = first_only.resolve(&live("abc")).await.unwrap_err();
         assert_eq!(error.code, code::ENDPOINT_FAILED);
-        assert!(error.message.unwrap().contains("high:server_error"));
+        assert_eq!(error.status, Some(503));
+        assert_eq!(error.message.as_deref(), Some("high:server_error:503"));
         strict.selected = Some("mid".to_string());
         let selected_only = resolver(fetcher.clone(), profiles, strict, clock);
         assert!(selected_only.resolve(&live("abc")).await.is_ok());
@@ -2167,7 +2199,7 @@ mod tests {
         let source = resolver.resolve(&live("abc")).await.unwrap();
         assert_eq!(
             source.recovery_metadata.failover_from,
-            vec!["bad:server_error".to_string()]
+            vec!["bad:server_error:500".to_string()]
         );
         let calls_probe = fetcher
             .urls()
@@ -2700,5 +2732,22 @@ https://edge.playlist.example/v1/playlist/{token}_audio.m3u8\n"
         let err = html.resolve(&live("abc")).await.unwrap_err();
         assert_eq!(err.code, code::ENDPOINT_FAILED);
         assert_eq!(err.message.as_deref(), Some("preset.html:playlist_invalid"));
+    }
+
+    #[test]
+    fn endpoint_failures_render_one_wire_shape_with_an_optional_status() {
+        let forbidden = TwError::new(code::FORBIDDEN).status(403);
+        assert_eq!(
+            EndpointFailure::new("preset.pp_sa", &forbidden).to_string(),
+            "preset.pp_sa:forbidden:403"
+        );
+        assert_eq!(
+            EndpointFailure::new("preset.slow", &TwError::new(code::TIMEOUT)).to_string(),
+            "preset.slow:timeout"
+        );
+        assert_eq!(
+            EndpointFailure::circuit_open("bad").to_string(),
+            "bad:circuit_open"
+        );
     }
 }

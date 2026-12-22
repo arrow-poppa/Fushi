@@ -352,6 +352,82 @@ void main() {
     });
   });
 
+  group('the Twitch tab under another page', () {
+    testWidgets('a hub change starts the worker only while the tab is on top', (
+      WidgetTester tester,
+    ) async {
+      _phone(tester);
+      final HubRig rig = hubRig(
+        restored: kStoredSession,
+        prefs: <String, String>{kTwitchActiveKey: encodeTwitchBool(false)},
+      );
+      final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navigator,
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: TwitchFeedPage(
+              database: rig.database,
+              active: true,
+              onPlay: _noPlay,
+              hub: rig.hub,
+              gate: () => rig.gate,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(rig.hub.status, TwitchHubStatus.disabled);
+
+      // A page covers the tab: Twitch is turned on meanwhile (as the settings
+      // page does), and the covered tab leaves the worker alone.
+      unawaited(
+        navigator.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (BuildContext _) => const Scaffold(body: Text('covering')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await rig.hub.setActive(true);
+      await tester.pumpAndSettle();
+      expect(rig.hub.status, TwitchHubStatus.idle);
+      expect(rig.clients, isEmpty, reason: 'the covered tab waits');
+
+      // Back on top, the next change of the hub starts it.
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+      await rig.hub.setActive(false);
+      await rig.hub.setActive(true);
+      await tester.pumpAndSettle();
+      expect(rig.clients, hasLength(1));
+      expect(rig.hub.sessionState, TwitchSessionState.signedIn);
+    });
+
+    test('no hub listener reads the route', () {
+      final String code = maskComments(
+        File(
+          'lib/src/media/video/twitch/twitch_feed_page.dart',
+        ).readAsStringSync(),
+      );
+      final int start = code.indexOf('void _onHubChanged()');
+      expect(start, isNonNegative);
+      final String listener = code.substring(
+        start,
+        code.indexOf('@override', start),
+      );
+      expect(
+        listener,
+        isNot(contains('ModalRoute')),
+        reason:
+            'a listener runs outside any build: the route is read in '
+            'didChangeDependencies',
+      );
+      expect(code, contains('didChangeDependencies'));
+    });
+  });
+
   group('the account views', () {
     Widget account(HubRig rig, {bool compact = false}) => MaterialApp(
       home: Scaffold(

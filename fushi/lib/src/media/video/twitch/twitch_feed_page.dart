@@ -140,6 +140,12 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
   /// leaving [TwitchHubStatus.idle]: it is not tried again until the user asks.
   bool _activationFailed = false;
   bool _foreground = true;
+
+  /// Whether this page is the one on top of its navigator. It is read where the
+  /// framework reports a change ([didChangeDependencies]), never from a hub
+  /// listener: a listener runs at arbitrary times, outside any build, and an
+  /// inherited-widget lookup there registers a dependency at a random moment.
+  bool _onTop = true;
   String? _error;
   bool get _active => widget.active && _foreground;
   @override
@@ -159,10 +165,15 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
   /// by another page (the settings) waits: it activates when that page closes.
   void _onHubChanged() {
     if (!mounted || !_prepared || _busy || _activationFailed) return;
-    final bool onTop = ModalRoute.of(context)?.isCurrent ?? true;
-    if (_active && onTop && _hub.status == TwitchHubStatus.idle) {
+    if (_active && _onTop && _hub.status == TwitchHubStatus.idle) {
       unawaited(_activate());
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _onTop = ModalRoute.of(context)?.isCurrent ?? true;
   }
 
   @override

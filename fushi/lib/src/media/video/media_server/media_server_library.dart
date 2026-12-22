@@ -34,7 +34,7 @@ import 'package:fushi_engine/sync/fushi_library_host_service.dart';
 import 'package:fushi_engine/sync/remote_collection_adoption_service.dart';
 import 'package:path/path.dart' as p;
 
-import 'package:fushi/src/media/media_cover_service.dart';
+import 'package:fushi_engine/media/cover_file_writer.dart';
 import 'package:fushi/src/media/video/media_server/media_server_browser.dart';
 import 'package:fushi/src/media/video/media_server/media_server_config.dart';
 import 'package:fushi/src/media/video/media_server/media_server_metadata.dart';
@@ -413,10 +413,7 @@ class MediaServerVideoLibrary {
       return await VideoCoverMutationGate.runExclusive(() async {
         if (bytes != null) {
           await Directory(p.dirname(workCover)).create(recursive: true);
-          await MediaCoverService.applyCoverBytes(
-            bytes: bytes,
-            destPath: workCover,
-          );
+          await writeCoverBytesAtomically(bytes: bytes, destPath: workCover);
         } else if (!await File(workCover).exists()) {
           return false;
         }
@@ -434,7 +431,7 @@ class MediaServerVideoLibrary {
             collectionCovers.path,
             videoCoverFileName('${collection.id}'),
           );
-          await MediaCoverService.applyCoverFile(
+          await copyCoverFileAtomically(
             source: File(workCover),
             destPath: path,
           );

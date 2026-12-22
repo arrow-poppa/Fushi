@@ -10,6 +10,9 @@ import 'package:fushi/src/media/video/video_settings_actions.dart';
 import 'package:fushi/src/media/video/stremio/stremio_gate.dart';
 import 'package:fushi/src/media/video/stremio/stremio_settings_page.dart';
 import 'package:fushi/src/media/video/stremio/stremio_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/pages/implementations/discovery_source_settings_section.dart';
 import 'package:fushi/src/pages/implementations/alist_site_settings_section.dart';
 import 'package:fushi/src/pages/implementations/bt_site_settings_section.dart';
@@ -1021,6 +1024,30 @@ SettingsSection buildMediaServersSection() {
           sections: const <SettingsSection>[],
           body: (SettingsContext c) =>
               StremioSettingsPage(appModel: c.appModel),
+        ),
+      ),
+      // Twitch (opt-in): Client ID, sign-in, feed languages, live resolver
+      // profiles, routing, health, request filter and diagnostics. Same shape as
+      // the Stremio row: a `.subPage` detail shell whose body is
+      // [TwitchSettingsPage] (`standalone: false`, so it lives in this page's own
+      // scroller). The row is visible only in builds with FUSHI_TWITCH on a
+      // platform that allows online video sources (the check lives in
+      // twitch_gate.dart alone, so iOS never shows it); this file does not touch
+      // the Twitch session or its native package: the page binds the hub itself.
+      SettingsNavigationItem(
+        id: 'services.twitch',
+        title: 'Twitch',
+        subtitle: TwitchText.settingsRowSubtitle,
+        visible: (_) => isTwitchSourcesAvailable,
+        child: () => SettingsDestination(
+          id: SettingsDestinationId.services,
+          title: 'Twitch',
+          icon: FushiIcons.tv,
+          sections: const <SettingsSection>[],
+          body: (SettingsContext c) => TwitchSettingsPage(
+            database: c.appModel.database,
+            standalone: false,
+          ),
         ),
       ),
     ],

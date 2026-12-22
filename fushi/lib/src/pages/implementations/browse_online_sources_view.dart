@@ -16,6 +16,12 @@ import 'package:fushi/src/media/video/online/video_online_sources_gate.dart';
 import 'package:fushi/src/media/video/stremio/stremio_dev_page.dart';
 import 'package:fushi/src/media/video/stremio/stremio_gate.dart';
 import 'package:fushi/src/models/app_model.dart';
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/pages/implementations/video_fushi_page.dart'
+    show playTwitchLive, playTwitchRecording;
+import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
+import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:fushi/src/models/module_id.dart';
 import 'package:fushi/src/models/store_compliance.dart';
 import 'package:fushi/src/pages/implementations/media_library_shell.dart';
@@ -57,7 +63,9 @@ bool isOnlineSourcesDomainAvailable(OnlineSourcesDomain domain) =>
       OnlineSourcesDomain.manga =>
         StoreRestrictedCapability.onlineMangaSource.isAvailable,
       OnlineSourcesDomain.video =>
-        isVideoOnlineSourcesAvailable || isStremioSourcesAvailable,
+        isVideoOnlineSourcesAvailable ||
+            isStremioSourcesAvailable ||
+            isTwitchSourcesAvailable,
     };
 
 /// 在线域 → 所属功能模块（穷尽 switch）：关掉某个库模块，它的在线来源一并不出。
@@ -264,14 +272,38 @@ class _BrowseOnlineSourcesViewState
             MihonExtensionsSection.catalog,
         ],
       ),
-    ..._stremioSlivers(),
+    ..._providerSlivers(),
   ];
 
   // Linux has no Mihon host. Stremio uses its own gated native library.
-  List<Widget> _stremioSlivers() => <Widget>[
+  List<Widget> _providerSlivers() => <Widget>[
     if (widget.section == OnlineSourcesSection.sources &&
         isStremioSourcesAvailable)
       const SliverToBoxAdapter(child: StremioSourcesEntry()),
+    if (widget.section == OnlineSourcesSection.sources &&
+        isTwitchSourcesAvailable)
+      SliverToBoxAdapter(
+        child: FushiListItem(
+          leading: const FushiIcon(FushiIcons.play),
+          title: const Text('Twitch'),
+          trailing: const FushiIcon(FushiIcons.chevronRight),
+          onTap: () => Navigator.of(context).push(
+            adaptivePageRoute<void>(
+              context: context,
+              builder: (BuildContext context) => FushiPageScaffold(
+                title: 'Twitch',
+                extendBodyBehindHeader: false,
+                body: TwitchFeedPage(
+                  onPlay: playTwitchLive,
+                  onPlayRecording: playTwitchRecording,
+                  database: _appModel.database,
+                  active: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
   ];
 
   List<Widget> _novelSlivers(LnReaderManager manager) => <Widget>[
@@ -312,7 +344,7 @@ class _BrowseOnlineSourcesViewState
     final List<Widget> slivers = switch (widget.domain) {
       OnlineSourcesDomain.video => switch (_animeManager) {
         final MihonManager manager => _videoSlivers(manager),
-        null => _stremioSlivers(),
+        null => _providerSlivers(),
       },
       OnlineSourcesDomain.novel => switch (_novelManager) {
         final LnReaderManager manager => _novelSlivers(manager),

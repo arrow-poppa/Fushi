@@ -807,6 +807,7 @@ String subtitleTranscriptLookupTerm(String sentence, int graphemeIndex) =>
   String sentence,
   int graphemeIndex, {
   LookupMatchedUnits? matchedUnits,
+  bool includePhrases = false,
 }) {
   final List<String> graphemes = sentence.characters.toList();
   if (graphemeIndex < 0 || graphemeIndex >= graphemes.length) {
@@ -818,6 +819,7 @@ String subtitleTranscriptLookupTerm(String sentence, int graphemeIndex) =>
     graphemes,
     graphemeIndex,
     matchedUnits: matchedUnits,
+    includePhrases: includePhrases,
   );
   // **起点必须跳过前导空白**：查询串在 `pushNestedPopup` 里先 `trim()` 再送引擎，
   // 而引擎回报的匹配长度（matchedRunes）是相对 **trim 后**那个串数的。起点若停在

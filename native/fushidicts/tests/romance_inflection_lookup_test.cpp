@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
            "mantenere", "prendere", "comprendere", "mettere", "libro", "casa", "amico", "bello", "uomo", "anno",
            "guardare", "cercare", "mangiare", "comporre", "tradurre", "potere", "volere",
            // Spanish / English controls
-           "hablar", "decir", "hacer", "walk"}) {
+           "hablar", "decir", "hacer", "walk", "être", "食べる", "γράφω", "читать", "aufmachen", "look forward to"}) {
     entries.push_back({w, std::string("definition of ") + w});
   }
   ImportResult r = dictionary_importer::write_simple_dict("RomanceSimple", entries, out_dir);
@@ -171,6 +171,22 @@ int main(int argc, char** argv) {
     DictionaryQuery q;
     q.add_term_dict(out_dir + "/" + r.title);
     Lookup lk(q, d);
+
+    // A transcript tap gives Lookup the original suffix. The matched span
+    // must exclude subsequent emotes even when the dictionary form differs.
+    for (const auto& [form, lemma] : std::vector<std::pair<std::string, std::string>>{
+             {"walked", "walk"}, {"êtes", "être"}, {"aufgemacht", "aufmachen"},
+             {"hablaron", "hablar"}, {"parlavano", "parlare"}, {"disse-me", "dizer"},
+             {"читали", "читать"}, {"γράφεις", "γράφω"}, {"食べた", "食べる"}}) {
+      if (!has_whole_deinflected_hit(lk.lookup(form + " Kappa 👩🏽‍💻", 32), form, lemma)) {
+        fail("chat suffix did not preserve the matched surface for " + form);
+      }
+    }
+    bool found_phrase = false;
+    for (const auto& result : lk.lookup("look forward to Kappa", 32)) {
+      if (result.matched == "look forward to" && result.term.expression == result.matched) found_phrase = true;
+    }
+    if (!found_phrase) fail("missing multiword chat expression");
 
     // ---- A) Portuguese ------------------------------------------------------
     expect_lemma(lk, "falamos", "falar", "A1 present");

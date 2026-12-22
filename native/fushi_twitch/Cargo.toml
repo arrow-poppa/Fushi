@@ -1,0 +1,46 @@
+[package]
+name = "fushi_twitch"
+version = "0.1.0"
+publish = false
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Native Twitch core for Fushi: OAuth, Helix, HLS validation, stream resolvers, EventSub chat."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+http = "1"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+url = "2"
+
+[features]
+# Test-only instrumentation: leak counters plus the `__audit_stats` / `__audit_panic` commands.
+# Never a default feature and never enabled for an artifact that ships; build_linux_so.sh,
+# build_android_so.sh and `cargo build --release` do not turn it on, and
+# verify_release_artifact.py fails a library that contains any audit symbol or string.
+ffi-audit = []
+
+# `src/lifecycle.rs` switches its atomics on `cfg(loom)`; the model itself lives in the isolated
+# `loom_check/` crate so that loom never reaches this crate's dependency graph or lockfile.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[profile.quick]
+inherits = "dev"
+debug = 0
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = "thin"
+panic = "unwind"

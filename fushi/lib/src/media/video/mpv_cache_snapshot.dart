@@ -158,3 +158,23 @@ double hrSeekDemuxerOffsetForSeek({
   }
   return kHlsOutOfCacheSeekDemuxerOffsetSeconds;
 }
+
+/// Only known, playable milliseconds can be targeted by live seek actions.
+/// Keep the nearest edge on a gap, including disjoint cache snapshots.
+int? nearestDvrTargetMs(List<MpvSeekableRange> ranges, int targetMs) {
+  int? nearest;
+  for (final MpvSeekableRange range in ranges) {
+    if (!range.start.isFinite || !range.end.isFinite || range.end <= 0) {
+      continue;
+    }
+    final int min = range.start <= 0 ? 0 : (range.start * 1000).ceil();
+    final int max = (range.end * 1000).floor();
+    if (max < min) continue;
+    final int possible = targetMs.clamp(min, max);
+    if (nearest == null ||
+        (targetMs - possible).abs() < (targetMs - nearest).abs()) {
+      nearest = possible;
+    }
+  }
+  return nearest;
+}

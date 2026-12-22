@@ -40,6 +40,7 @@ extension _VideoAppleChrome on _VideoFushiPageState {
       _appleChrome &&
       _isDesktopVideoControls &&
       _controlsDensity.showBottomButtonBar &&
+      _mediaCapabilities?.isLive != true &&
       _controlsDensity.showSeekBar;
 
   /// 进度条两端时间的字样（AVKit：13pt 等宽数字、白色降一级透明度）。
@@ -340,7 +341,8 @@ extension _VideoAppleChrome on _VideoFushiPageState {
   }) {
     final Player? player = controller.videoController?.player;
     final bool times = plan.showPositionIndicator && player != null;
-    final bool lane = _controlsDensity.showSeekBar;
+    final bool lane =
+        _mediaCapabilities?.isLive != true && _controlsDensity.showSeekBar;
     final double height = _videoButtonBarHeight * _controlsDensityScale;
     return VideoGlassSurface(
       enabled: true,
@@ -474,6 +476,7 @@ extension _VideoAppleChrome on _VideoFushiPageState {
     final bool times =
         plan.showPositionIndicator &&
         player != null &&
+        _mediaCapabilities?.isLive != true &&
         _controlsDensity.showSeekBar;
     final double barHeight = _videoButtonBarHeight * _controlsDensityScale;
     // 轨道中线相对按钮行容器上沿的位置：fork 进度条与按钮行都在控制条区底部对齐，

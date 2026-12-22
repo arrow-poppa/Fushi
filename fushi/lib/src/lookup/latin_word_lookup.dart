@@ -12,15 +12,16 @@ library;
 import 'package:fushi_dictionary/fushi_dictionary.dart';
 
 final RegExp _latinWordCharRegExp = RegExp(
-  r'^[\p{Script=Latin}0-9]',
+  // Mirror word_scan.cpp's Greek, Greek Extended and Cyrillic ranges.
+  // Keep existing Latin coverage and alphanumeric tokens such as mp3.
+  r'^[\p{Script=Latin}0-9\u00B5\u0370-\u052F\u1F00-\u1FFF]',
   unicode: true,
 );
 
 /// 组合附加符（NFD 的 é = e + U+0301）：本身不是拉丁脚本，但属于前一个字母。
 final RegExp _combiningMarkRegExp = RegExp(r'^\p{M}', unicode: true);
 
-/// 一个字位簇（或单个 UTF-16 码元）是否是「拉丁单词字符」：拉丁字母（含重音字母）
-/// 或 ASCII 数字。CJK / 空白 / 标点恒为 false。
+/// Spaced-script word grapheme. The historical name is kept for callers.
 bool isLatinWordGrapheme(String grapheme) {
   if (grapheme.isEmpty) return false;
   return _latinWordCharRegExp.hasMatch(grapheme);
@@ -36,6 +37,9 @@ bool _isLatinWordUnit(String text, int i) {
 /// 返回 null。
 ({int start, int end})? latinWordRangeAt(String text, int index) {
   if (index < 0 || index >= text.length) return null;
+  while (index > 0 && _combiningMarkRegExp.hasMatch(text[index])) {
+    index--;
+  }
   if (!_latinWordCharRegExp.hasMatch(text[index])) return null;
   int start = index;
   while (start > 0 && _isLatinWordUnit(text, start - 1)) {
@@ -88,7 +92,8 @@ int _engineMatchedUnits(String text) {
   return results.isEmpty ? 0 : results.first.matched.length;
 }
 
-bool _isHyphenGrapheme(String grapheme) => grapheme == '-' || grapheme == '‐';
+bool _isWordConnector(String grapheme) =>
+    const <String>{'-', '‐', '‑', "'", '’', 'ʼ'}.contains(grapheme);
 
 /// 只把探测串截到这么多个字位：引擎窗口最多 [FushiDicts.maxHyphenatedScanLength]。
 const int _kHyphenProbeGraphemes = 64;
@@ -107,37 +112,48 @@ int latinLookupStartAt(
   List<String> graphemes,
   int index, {
   LookupMatchedUnits? matchedUnits,
+  bool includePhrases = false,
 }) {
   if (index < 0 || index >= graphemes.length) return index;
+  final int tapped = index;
+  if (_isWordConnector(graphemes[index]) &&
+      index > 0 &&
+      index + 1 < graphemes.length &&
+      isLatinWordGrapheme(graphemes[index - 1]) &&
+      isLatinWordGrapheme(graphemes[index + 1])) {
+    index++;
+  }
   if (!isLatinWordGrapheme(graphemes[index])) return index;
   int wordStart = index;
   while (wordStart > 0 && isLatinWordGrapheme(graphemes[wordStart - 1])) {
     wordStart--;
   }
-  // 复合词里更靠前的各段开头，由近到远。
-  final List<int> segmentStarts = <int>[];
+  // Work backwards only for a requested lookup. A candidate must cover
+  // the tap, or a standalone prefix could steal the match (e.g. l’esprit).
+  final List<int> starts = <int>[];
   int cursor = wordStart;
-  while (cursor >= 2 &&
-      _isHyphenGrapheme(graphemes[cursor - 1]) &&
-      isLatinWordGrapheme(graphemes[cursor - 2])) {
-    cursor--;
+  int spaces = 0;
+  while (cursor >= 2 && index - cursor < _kHyphenProbeGraphemes) {
+    final String joiner = graphemes[cursor - 1];
+    if (!_isWordConnector(joiner)) {
+      if (!includePhrases || joiner.trim().isNotEmpty || ++spaces > 3) break;
+    }
+    if (!isLatinWordGrapheme(graphemes[cursor - 2])) break;
+    cursor -= 2;
     while (cursor > 0 && isLatinWordGrapheme(graphemes[cursor - 1])) {
       cursor--;
     }
-    segmentStarts.add(cursor);
+    if (index - cursor >= _kHyphenProbeGraphemes) break;
+    starts.add(cursor);
   }
-  if (segmentStarts.isEmpty) return wordStart;
   final LookupMatchedUnits probe = matchedUnits ?? _engineMatchedUnits;
-  for (final int start in segmentStarts.reversed) {
+  for (final int start in starts.reversed) {
     final String suffix = graphemes
         .skip(start)
         .take(_kHyphenProbeGraphemes)
         .join();
-    final int unitsThroughTapped = graphemes
-        .sublist(start, index + 1)
-        .join()
-        .length;
-    if (probe(suffix) >= unitsThroughTapped) return start;
+    final int throughTap = graphemes.sublist(start, index + 1).join().length;
+    if (probe(suffix) >= throughTap) return start;
   }
-  return wordStart;
+  return tapped == index ? wordStart : index;
 }

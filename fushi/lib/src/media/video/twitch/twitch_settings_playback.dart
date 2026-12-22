@@ -1,0 +1,351 @@
+/// The video source settings for Twitch: Twitch itself in Fushi's player (the
+/// default), a built-in proxy the user picks, the user's own HTTPS endpoints, or
+/// Twitch's official embedded player. Choosing "Proxy" only opens the list:
+/// nothing is saved, configured or contacted until a server is tapped.
+///
+/// Design-system widgets only. Imports Twitch leaves and `src/utils` only.
+library;
+
+import 'dart:async';
+
+import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_proxy_presets.dart';
+import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_common.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/utils/components/fushi_inline_notice.dart';
+import 'package:fushi/src/utils/components/fushi_section_title.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
+import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
+import 'package:fushi/src/utils/components/settings_shared.dart'
+    show AdaptiveSettingsSegmentedRow;
+import 'package:fushi/src/utils/fushi_icons.dart';
+import 'package:material_ui/material_ui.dart';
+
+String _playbackSourceSubtitle(TwitchPlaybackSource source) => switch (source) {
+  TwitchPlaybackSource.twitch => TwitchText.playbackSourceTwitchHint,
+  TwitchPlaybackSource.proxy => TwitchText.playbackSourceProxyHint,
+  TwitchPlaybackSource.customEndpoint => TwitchText.playbackSourceCustomHint,
+  TwitchPlaybackSource.officialPlayer => TwitchText.playbackSourceOfficialHint,
+};
+
+String _playbackSourceLabel(TwitchPlaybackSource source) => switch (source) {
+  TwitchPlaybackSource.twitch => TwitchText.playbackSourceTwitch,
+  TwitchPlaybackSource.proxy => TwitchText.playbackSourceProxy,
+  TwitchPlaybackSource.customEndpoint => TwitchText.playbackSourceCustom,
+  TwitchPlaybackSource.officialPlayer => TwitchText.playbackSourceOfficial,
+};
+
+class TwitchPlaybackSection extends StatefulWidget {
+  const TwitchPlaybackSection({required this.hub, super.key});
+
+  final TwitchSessionHub hub;
+
+  @override
+  State<TwitchPlaybackSection> createState() => _TwitchPlaybackSectionState();
+}
+
+class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
+    with TwitchActionRunner<TwitchPlaybackSection> {
+  TwitchSessionHub get _hub => widget.hub;
+
+  /// The proxy list is open while another source is still the active one.
+  bool _browsingProxies = false;
+
+  Future<void> _applySource(TwitchPlaybackSource value) async {
+    if (!mounted) return;
+    setState(() {
+      errorText = null;
+      infoText = null;
+      _browsingProxies = value == TwitchPlaybackSource.proxy;
+    });
+    // The proxy source is chosen by picking a server from the list.
+    if (value == TwitchPlaybackSource.proxy) return;
+    try {
+      await _hub.setPlaybackSource(value);
+    } on Object catch (e) {
+      if (mounted) setState(() => errorText = describeTwitchError(e));
+    }
+  }
+
+  Future<void> _applyProxy(String choice) async {
+    if (!mounted) return;
+    setState(() {
+      errorText = null;
+      infoText = null;
+    });
+    try {
+      await _hub.selectProxy(choice);
+      if (mounted) setState(() => _browsingProxies = false);
+    } on Object catch (e) {
+      if (mounted) setState(() => errorText = describeTwitchError(e));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _hub,
+      builder: (BuildContext context, Widget? _) => _content(context),
+    );
+  }
+
+  Widget _content(BuildContext context) {
+    final TwitchPrefsStore? prefs = _hub.prefs;
+    if (prefs == null) return const SizedBox.shrink();
+    final ThemeData theme = Theme.of(context);
+    final TwitchPalette palette = TwitchPalette.of(context);
+    final TwitchPlaybackSource source = prefs.playbackSource;
+    final bool proxyActive = source == TwitchPlaybackSource.proxy;
+    final bool browsing = _browsingProxies && !proxyActive;
+    final TwitchPlaybackSource segment = browsing
+        ? TwitchPlaybackSource.proxy
+        : source;
+    final TwitchProxyPreset? selectedPreset = proxyActive
+        ? prefs.selectedProxyPreset
+        : null;
+    final bool automaticActive =
+        proxyActive && prefs.proxyChoice == kTwitchProxyAutomatic;
+    final TwitchProxyPreset? lastWorking = prefs.lastWorkingProxyPreset;
+    return Column(
+      key: const ValueKey<String>('twitch-playback'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        const FushiSectionTitle(TwitchText.playbackSection),
+        actionNotice(),
+        TwitchGroup(
+          padded: false,
+          children: <Widget>[
+            AdaptiveSettingsSegmentedRow<TwitchPlaybackSource>(
+              title: TwitchText.playbackSourceTitle,
+              subtitle: _playbackSourceSubtitle(segment),
+              segments: <ButtonSegment<TwitchPlaybackSource>>[
+                for (final TwitchPlaybackSource option
+                    in TwitchPlaybackSource.values)
+                  ButtonSegment<TwitchPlaybackSource>(
+                    value: option,
+                    label: Text(_playbackSourceLabel(option)),
+                  ),
+              ],
+              selected: segment,
+              onChanged: (TwitchPlaybackSource value) =>
+                  unawaited(_applySource(value)),
+            ),
+          ],
+        ),
+        if (segment == TwitchPlaybackSource.officialPlayer)
+          TwitchGroup(
+            key: const ValueKey<String>('twitch-playback-official-card'),
+            children: <Widget>[
+              Text(
+                TwitchText.officialPlayerCardTitle,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              const TwitchHint(TwitchText.officialPlayerCardBody, bottom: 0),
+            ],
+          ),
+        if (segment == TwitchPlaybackSource.proxy)
+          TwitchGroup(
+            key: const ValueKey<String>('twitch-proxy-presets'),
+            padded: false,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        Text(
+                          TwitchText.proxyPresetTitle,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const TwitchPill(
+                          TwitchText.proxyThirdPartyTag,
+                          tone: TwitchPillTone.warning,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    const TwitchHint(TwitchText.proxyPresetHint, bottom: 4),
+                    if (browsing)
+                      FushiInlineNotice(
+                        key: const ValueKey<String>(
+                          'twitch-proxy-browsing-note',
+                        ),
+                        severity: FushiNoticeSeverity.info,
+                        message: TwitchText.proxyBrowsingNotice(
+                          _playbackSourceLabel(source),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              _ProxyChoiceRow(
+                rowKey: const ValueKey<String>('twitch-proxy-row-auto'),
+                title: TwitchText.proxyPresetAutoTitle,
+                subtitle: lastWorking != null
+                    ? TwitchText.proxyPresetAutoLastWorking(lastWorking.label)
+                    : TwitchText.proxyPresetAutoSubtitle,
+                selected: automaticActive,
+                palette: palette,
+                onTap: () => unawaited(_applyProxy(kTwitchProxyAutomatic)),
+              ),
+              for (final TwitchProxyProvider provider
+                  in TwitchProxyProvider.values) ...<Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+                  child: Text(
+                    provider.label.toUpperCase(),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: palette.accentText,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.8,
+                    ),
+                  ),
+                ),
+                for (final TwitchProxyPreset preset in twitchProxyPresetsFor(
+                  provider,
+                ))
+                  _ProxyChoiceRow(
+                    rowKey: ValueKey<String>('twitch-proxy-row-${preset.id}'),
+                    title: preset.label,
+                    subtitle: twitchRedactEndpointUrl(
+                      preset.baseUrl,
+                    ).replaceFirst('https://', ''),
+                    selected: preset.id == selectedPreset?.id,
+                    palette: palette,
+                    onTap: () => unawaited(_applyProxy(preset.id)),
+                  ),
+              ],
+              if (proxyActive)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+                  child: Text(
+                    selectedPreset != null
+                        ? TwitchText.proxySelectedSummary(
+                            selectedPreset.label,
+                            twitchRedactEndpointUrl(selectedPreset.baseUrl),
+                          )
+                        : lastWorking != null
+                        ? TwitchText.proxyAutoLastWorkingSummary(
+                            lastWorking.label,
+                          )
+                        : TwitchText.proxyAutoSummary,
+                    key: const ValueKey<String>(
+                      'twitch-proxy-selected-summary',
+                    ),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: palette.textSecondary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+      ],
+    );
+  }
+}
+
+/// PurpleTV-style single-choice proxy row with Twitch purple selection state.
+class _ProxyChoiceRow extends StatelessWidget {
+  const _ProxyChoiceRow({
+    required this.rowKey,
+    required this.title,
+    required this.subtitle,
+    required this.selected,
+    required this.palette,
+    required this.onTap,
+  });
+
+  final Key rowKey;
+  final String title;
+  final String subtitle;
+  final bool selected;
+  final TwitchPalette palette;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: selected ? palette.accentSubtle : Colors.transparent,
+        border: Border(top: BorderSide(color: palette.border, width: 0.5)),
+      ),
+      child: Semantics(
+        selected: selected,
+        button: true,
+        label: title,
+        child: FushiPlainButton(
+          key: rowKey,
+          onPressed: onTap,
+          borderRadius: BorderRadius.zero,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        title,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: selected
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: palette.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                SizedBox.square(
+                  dimension: 22,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: selected ? palette.accent : Colors.transparent,
+                      border: Border.all(
+                        color: selected ? palette.accent : palette.border,
+                        width: 2,
+                      ),
+                    ),
+                    child: selected
+                        ? const Center(
+                            child: FushiIcon(
+                              FushiIcons.check,
+                              size: 14,
+                              color: Colors.white,
+                            ),
+                          )
+                        : null,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

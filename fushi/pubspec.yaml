@@ -108,6 +108,9 @@ dependencies:
   # 网页广告 / 跟踪拦截（adblock-rust FFI + 过滤列表管理），WebView 接线在 lib/src/web_adblock/。
   fushi_stremio:
     path: ../packages/fushi_stremio
+  # Native Twitch client (native/fushi_twitch: OAuth, Helix, EventSub chat, playback resolvers); not used by the UI yet.
+  fushi_twitch:
+    path: ../packages/fushi_twitch
   fushi_web_core:
     path: ../packages/fushi_web_core
   fushi_audio:

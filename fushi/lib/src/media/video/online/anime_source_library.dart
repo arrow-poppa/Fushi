@@ -38,7 +38,7 @@ import 'package:path/path.dart' as p;
 import 'package:fushi/src/media/manga/mihon/mihon_manager.dart';
 import 'package:fushi/src/media/manga/mihon/mihon_models.dart';
 import 'package:fushi/src/media/video/online/anime_source_book_spec.dart';
-import 'package:fushi/src/media/media_cover_service.dart';
+import 'package:fushi_engine/media/cover_file_writer.dart';
 import 'package:fushi/src/media/video/online/anime_source_launch.dart';
 import 'package:fushi/src/media/video/online/anime_source_video_client.dart';
 import 'package:fushi/src/storage/app_paths.dart';
@@ -365,10 +365,7 @@ class AnimeSourceLibrary {
       return await VideoCoverMutationGate.runExclusive(() async {
         if (bytes != null) {
           await Directory(p.dirname(workCover)).create(recursive: true);
-          await MediaCoverService.applyCoverBytes(
-            bytes: bytes,
-            destPath: workCover,
-          );
+          await writeCoverBytesAtomically(bytes: bytes, destPath: workCover);
         } else if (!await File(workCover).exists()) {
           return false;
         }
@@ -385,7 +382,7 @@ class AnimeSourceLibrary {
             collectionCovers.path,
             videoCoverFileName('${collection.id}'),
           );
-          await MediaCoverService.applyCoverFile(
+          await copyCoverFileAtomically(
             source: File(workCover),
             destPath: path,
           );

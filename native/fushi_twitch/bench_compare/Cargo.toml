@@ -1,0 +1,56 @@
+# Isolated FFI benchmark workspace (Milestone 1.5b).
+#
+# Nothing here is part of the shipped `fushi_twitch` crate: Criterion, flutter_rust_bridge and
+# every transport experiment live in this standalone workspace with their own dependency graph
+# and their own (CI-generated) `Cargo.lock`, so the production `Cargo.toml` / `Cargo.lock` never
+# see them. The empty-ish `[workspace]` table makes this directory its own workspace root, the
+# same way `fuzz/` and `loom_check/` do.
+#
+# `[profile.release]` mirrors `native/fushi_twitch/Cargo.toml` exactly so size and speed numbers
+# are comparable with the library that ships. Profiles are only honoured at the workspace root,
+# which is why they are repeated here.
+#
+#   cd native/fushi_twitch/bench_compare
+#   cargo bench --bench ffi_hotpath                       # Criterion
+#   cargo run --release --bin rust_microbench -- --out out # exact percentiles + allocation counts
+#   cargo build --release -p transport_a -p transport_b -p transport_b2
+#
+# `transport_c_frb` additionally needs `flutter_rust_bridge_codegen generate` first (see
+# docs/twitch-ffi-benchmarks.md); it is excluded from `default-members` so a plain `cargo build`
+# never depends on generated code.
+[workspace]
+members = [
+    "transport_common",
+    "transport_a",
+    "transport_b",
+    "transport_b2",
+    "transport_c_frb",
+]
+default-members = [".", "transport_common", "transport_a", "transport_b", "transport_b2"]
+resolver = "2"
+
+[package]
+name = "ftw_bench"
+version = "0.1.0"
+publish = false
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Layer 1 microbenchmarks for the fushi_twitch FFI hot path (benchmark only, never shipped)."
+
+[dependencies]
+fushi_twitch = { path = ".." }
+transport_common = { path = "transport_common" }
+serde_json = "1"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "ffi_hotpath"
+harness = false
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = "thin"
+panic = "unwind"

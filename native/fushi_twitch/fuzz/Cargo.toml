@@ -1,0 +1,56 @@
+[package]
+name = "fushi_twitch-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "GPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+serde_json = "1"
+url = "2"
+
+[dependencies.fushi_twitch]
+path = ".."
+
+# An empty workspace table makes this crate its own workspace root, so cargo never merges it
+# into `native/fushi_twitch` and the production Cargo.lock never sees the fuzz dependencies.
+[workspace]
+
+[[bin]]
+name = "fuzz_call_json"
+path = "fuzz_targets/fuzz_call_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_eventsub_frame"
+path = "fuzz_targets/fuzz_eventsub_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hls_playlist"
+path = "fuzz_targets/fuzz_hls_playlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_resolver_input"
+path = "fuzz_targets/fuzz_resolver_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ftb1_codec"
+path = "fuzz_targets/fuzz_ftb1_codec.rs"
+test = false
+doc = false
+bench = false

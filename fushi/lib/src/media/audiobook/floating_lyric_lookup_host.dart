@@ -19,10 +19,21 @@ class FloatingLyricLookupRequest {
     this.cardImage,
     this.sentence = '',
     this.hostModule,
+    this.exactQuery = false,
+    this.explicitBoundary = false,
   });
 
   final String text;
   final int index;
+
+  /// When true, [text] is already the prepared query span (e.g. from
+  /// `LiveChatLookup`) and is passed directly without re-splitting via
+  /// `lookupWordAtIndex`.
+  final bool exactQuery;
+
+  /// Whether the query represents an explicit user-bounded selection (such as
+  /// hold-and-drag in live chat).
+  final bool explicitBoundary;
 
   /// 这次查词替哪个模块弹（拍板台 8ldy3d8XFA）：音乐桌面歌词 = [ModuleId.music]（它会
   /// 因查词暂停音乐）；有声书悬浮字幕（app 级、不暂停）/ 悬浮球 / 截屏识字 / 剪贴板等
@@ -71,6 +82,8 @@ class FloatingLyricLookupNotifier extends ChangeNotifier {
     ScreenOcrCardImage? cardImage,
     String sentence = '',
     ModuleId? hostModule,
+    bool exactQuery = false,
+    bool explicitBoundary = false,
   }) {
     if (text.trim().isEmpty) return;
     _pending = FloatingLyricLookupRequest(
@@ -80,6 +93,8 @@ class FloatingLyricLookupNotifier extends ChangeNotifier {
       cardImage: cardImage,
       sentence: sentence.trim(),
       hostModule: hostModule,
+      exactQuery: exactQuery,
+      explicitBoundary: explicitBoundary,
     );
     notifyListeners();
   }
@@ -258,7 +273,9 @@ class _FloatingLyricLookupHostState
     _cardImage = req.cardImage;
     _hostModule = req.hostModule;
     _ensureWarmPopup();
-    final String word = lookupWordAtIndex(req.text, req.index).trim();
+    final String word = req.exactQuery
+        ? trimmed
+        : lookupWordAtIndex(req.text, req.index).trim();
     final String searchTerm = word.isNotEmpty ? word : trimmed;
     _sourceSentence = req.sentence;
     _sourceQuery = searchTerm;
@@ -274,6 +291,8 @@ class _FloatingLyricLookupHostState
         );
     pushNestedPopup(
       query: searchTerm,
+      contextSentence: req.exactQuery ? req.sentence : '',
+      explicitBoundary: req.explicitBoundary,
       selectionRect: selectionRect,
       controller: _popup,
       replaceStack: true,

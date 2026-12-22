@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:fushi/models.dart';
+import 'package:fushi/src/models/app_model.dart';
 import 'package:fushi/src/ai/ai_fallback_entry.dart';
 import 'package:fushi/src/ai/ai_pref_keys.dart';
 import 'package:fushi/src/models/preferences_repository.dart';

@@ -166,6 +166,15 @@ abstract interface class RemoteVideoStreamHeaders {
   Map<String, String> get httpHeaderFields;
 }
 
+/// A client with something to tell the viewer about a stream it resolved (a
+/// fallback source took over, say). The player asks once the stream is loading
+/// and shows the answer over the video.
+abstract interface class RemoteVideoStreamNotice {
+  /// The notice for the stream [RemoteVideoClient.remoteVideoStreamUrls] last
+  /// returned, or null. Each occasion is told once.
+  String? takeStreamNotice();
+}
+
 /// 一集整集音频的可读地址（[RemoteVideoSubtitleAudioRefresh.freshSubtitleAudio]）。
 class RemoteVideoSubtitleAudio {
   const RemoteVideoSubtitleAudio({
@@ -622,4 +631,16 @@ abstract interface class RemoteVideoPlaybackSync {
   /// host 端逐字段「严格较新时间戳者胜」合并。旧 host 无端点时抛（404 经
   /// checkStatus），调用方 best-effort 捕获——本地 prefs 已持久化，不阻塞播放。
   Future<void> putRemoteVideoPlayback(String id, VideoPlaybackSyncState state);
+}
+
+/// Properties of the currently resolved media. Re-read after each source change.
+/// Missing capabilities preserve the legacy behavior of other remote clients.
+abstract interface class RemoteVideoPlaybackCapabilities {
+  bool get isLive;
+  bool get canSeek;
+  bool get canChangeSpeed;
+  bool get hasLiveEdge;
+  bool get supportsDvr;
+  bool get supportsAudioOnly;
+  String get latencyProfile;
 }

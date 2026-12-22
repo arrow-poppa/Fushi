@@ -1,0 +1,322 @@
+name: Twitch native client
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/twitch-native-client]
+  pull_request:
+    paths:
+      - 'native/fushi_twitch/**'
+      - 'packages/fushi_twitch/**'
+      - 'fushi/lib/src/media/video/twitch/**'
+      - 'fushi/test/media/video/twitch/**'
+      - 'fushi/test/design_preview/twitch_feed_preview.dart'
+      - 'fushi/lib/src/lookup/latin_word_lookup.dart'
+      - 'fushi/lib/src/media/video/*live_chat*.dart'
+      - 'fushi/lib/src/pages/implementations/video_fushi/live_chat.part.dart'
+      - '.github/workflows/native-twitch.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: twitch-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-24.04
+            library: libfushi_twitch.so
+          - platform: android
+            runner: ubuntu-24.04
+          - platform: windows
+            runner: windows-2025
+            library: fushi_twitch.dll
+          - platform: macos
+            runner: macos-latest
+            library: libfushi_twitch.dylib
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+          components: rustfmt, clippy
+          targets: ${{ matrix.platform == 'android' && 'aarch64-linux-android' || '' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: native/fushi_twitch -> target
+          key: twitch-${{ matrix.platform }}
+      - if: matrix.platform == 'android'
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: cargo-ndk@4.1.2
+      - name: Build Android arm64 and verify ABI
+        if: matrix.platform == 'android'
+        working-directory: native/fushi_twitch
+        run: |
+          bash build_android_so.sh "$ANDROID_NDK_LATEST_HOME" arm64-v8a
+          so=prebuilt/android/arm64-v8a/libfushi_twitch.so
+          readelf -h "$so" | grep AArch64
+          bash verify_abi.sh "$so"
+          # Static only: exactly the 10 ABI v2 ftw_* exports and no audit string. Executing the library
+          # needs an arm64 Android device, which this workflow does not have (physical hardware
+          # validation is still pending, see docs/twitch-ffi-safety.md).
+          python3 verify_release_artifact.py "$so"
+      - name: Check Rust formatting
+        if: matrix.platform == 'linux'
+        working-directory: native/fushi_twitch
+        run: cargo fmt --check
+      # The first clippy gate for this crate. `ffi-audit` is checked in twitch-validation.yml; it is
+      # never enabled for an artifact that ships.
+      - name: Lint Rust (default features, warnings are errors)
+        if: matrix.platform == 'linux'
+        working-directory: native/fushi_twitch
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test Rust and build Linux shared library
+        if: matrix.platform == 'linux'
+        working-directory: native/fushi_twitch
+        run: |
+          cargo test --profile quick --locked --lib
+          cargo test --profile quick --locked --test abi_safety
+          cargo test --profile quick --locked --test miri_abi
+          bash build_linux_so.sh
+          bash verify_abi.sh prebuilt/linux-x64/libfushi_twitch.so
+          python3 verify_release_artifact.py --execute prebuilt/linux-x64/libfushi_twitch.so
+      # Explicit bash on every desktop runner: GitHub's bash runs with `-eo pipefail`, so a failing
+      # `cargo test` always fails the job. The Windows default (PowerShell) only checks the last
+      # command's status and silently swallowed the earlier `cargo test` exit code 101.
+      - name: Test Rust and build desktop library
+        if: matrix.platform == 'macos' || matrix.platform == 'windows'
+        shell: bash
+        working-directory: native/fushi_twitch
+        run: |
+          cargo test --profile quick --locked --lib
+          cargo test --profile quick --locked --test abi_safety
+          cargo build --release --locked
+      - name: Verify and execute the macOS release library
+        if: matrix.platform == 'macos'
+        shell: bash
+        working-directory: native/fushi_twitch
+        run: python3 verify_release_artifact.py --execute target/release/libfushi_twitch.dylib
+      - name: Verify and execute the Windows release library
+        if: matrix.platform == 'windows'
+        shell: bash
+        working-directory: native/fushi_twitch
+        run: |
+          # Probe by running: `command -v python3` can find the WindowsApps Store alias, which
+          # exists on PATH but fails when executed.
+          for candidate in python3 python py; do
+            if "$candidate" -c 'import sys' >/dev/null 2>&1; then
+              py=$candidate
+              break
+            fi
+          done
+          [ -n "${py:-}" ] || { echo "::error::no working python interpreter on the runner"; exit 1; }
+          "$py" verify_release_artifact.py --execute target/release/fushi_twitch.dll
+      - name: Ensure the Flutter action can extract its Windows SDK
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip.exe -ErrorAction SilentlyContinue)) {
+            choco install unzip --version=6.0.0.20250209 -y --no-progress
+          }
+          Get-Command unzip.exe -ErrorAction Stop
+      - if: matrix.platform != 'android'
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - name: Run package tests against the release ABI
+        if: matrix.platform != 'android'
+        shell: bash
+        working-directory: packages/fushi_twitch
+        env:
+          FUSHI_TWITCH_LIBRARY: ${{ github.workspace }}/native/fushi_twitch/target/release/${{ matrix.library }}
+        run: |
+          flutter pub get --enforce-lockfile
+          dart analyze lib test
+          dart test -r expanded
+      - name: Prepare the Flutter app for the release-library tests
+        if: matrix.platform == 'linux'
+        run: |
+          flutter pub get --enforce-lockfile
+          bash ci/apply-patches.sh
+      - uses: ./.github/actions/gen-i18n
+        if: matrix.platform == 'linux'
+      - name: Exercise Flutter session recovery with release B2 and JSON transports
+        if: matrix.platform == 'linux'
+        working-directory: fushi
+        env:
+          FUSHI_TWITCH_LIBRARY: ${{ github.workspace }}/native/fushi_twitch/target/release/libfushi_twitch.so
+        run: >
+          flutter test --no-pub --reporter expanded --dart-define=FUSHI_TWITCH=true
+          test/media/video/twitch/twitch_session_hub_test.dart
+
+  # Twitch-scoped guard check: preserves strict isolation from `native/fushi_stremio/src/lib.rs`
+  # on the base branch while enforcing Fushi's worktree-fingerprint, workspace, and import rules
+  # for `native/fushi_twitch` and `packages/fushi_twitch`.
+  guards:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify Twitch crate and package wiring guards
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          def strip_hash_comments(text: str) -> str:
+              return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+
+          def strip_rust_comments(text: str) -> str:
+              text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+              return re.sub(r"//[^\n]*", "", text)
+
+          errors: list[str] = []
+
+          cargo_cfg = strip_hash_comments(pathlib.Path(".cargo/config.toml").read_text(encoding="utf-8"))
+          if "[env]" not in cargo_cfg:
+              errors.append(".cargo/config.toml is missing [env]")
+          if not re.search(
+              r'^FUSHI_WORKTREE_ROOT\s*=\s*\{\s*value\s*=\s*""\s*,\s*relative\s*=\s*true\s*\}\s*$',
+              cargo_cfg,
+              re.M,
+          ):
+              errors.append('.cargo/config.toml is missing FUSHI_WORKTREE_ROOT = { value = "", relative = true }')
+
+          lib_rs = strip_rust_comments(
+              pathlib.Path("native/fushi_twitch/src/lib.rs").read_text(encoding="utf-8")
+          )
+          if 'option_env!("FUSHI_WORKTREE_ROOT")' not in lib_rs:
+              errors.append('native/fushi_twitch/src/lib.rs is missing option_env!("FUSHI_WORKTREE_ROOT")')
+
+          local_cargo = pathlib.Path("native/fushi_twitch/.cargo/config.toml")
+          if local_cargo.exists():
+              if "FUSHI_WORKTREE_ROOT" in strip_hash_comments(local_cargo.read_text(encoding="utf-8")):
+                  errors.append("native/fushi_twitch/.cargo/config.toml overrides FUSHI_WORKTREE_ROOT")
+
+          root_pubspec = strip_hash_comments(pathlib.Path("pubspec.yaml").read_text(encoding="utf-8"))
+          if not re.search(r"^\s*-\s*packages/fushi_twitch\s*$", root_pubspec, re.M):
+              errors.append("pubspec.yaml workspace does not list packages/fushi_twitch")
+
+          app_pubspec = strip_hash_comments(pathlib.Path("fushi/pubspec.yaml").read_text(encoding="utf-8"))
+          if not re.search(
+              r"^\s*fushi_twitch:\s*\n\s*path:\s*\.\./packages/fushi_twitch\b",
+              app_pubspec,
+              re.M,
+          ):
+              errors.append("fushi/pubspec.yaml does not declare dependency fushi_twitch -> ../packages/fushi_twitch")
+
+          forbidden = (
+              "package:flutter/material.dart",
+              "package:flutter/cupertino.dart",
+              "flutter_rust_bridge",
+          )
+          for dart_file in sorted(pathlib.Path("packages/fushi_twitch/lib").rglob("*.dart")):
+              content = dart_file.read_text(encoding="utf-8")
+              for marker in forbidden:
+                  if marker in content:
+                      errors.append(f"{dart_file} contains forbidden import/reference: {marker}")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}", file=sys.stderr)
+              sys.exit(1)
+          print("All Twitch-scoped native fingerprint, workspace, and import guards passed.")
+          PY
+
+  flutter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - name: Resolve pinned Flutter workspace
+        run: |
+          flutter pub get --enforce-lockfile
+          bash ci/apply-patches.sh
+      - uses: ./.github/actions/gen-i18n
+      - name: Analyze player, chat and feed
+        working-directory: fushi
+        run: >
+          dart analyze lib/src/media/video/twitch lib/src/lookup/latin_word_lookup.dart
+          lib/src/media/video/subtitle_transcript_text.dart lib/src/media/video/live_chat_lookup.dart
+          lib/src/media/video/video_live_chat_{controller,panel,replay}.dart
+          lib/src/media/video/{mpv_cache_snapshot,video_player_controller,video_watch_tracker}.dart lib/src/sync/remote_video_client.dart
+          lib/src/pages/implementations/video_fushi_page.dart lib/src/pages/implementations/video_library_shell.dart
+          lib/src/pages/implementations/media_library_shell.dart lib/src/pages/implementations/browse_online_sources_view.dart
+          lib/src/pages/implementations/game_shared.dart lib/src/pages/implementations/library_layout/apple/apple_library_layout.dart
+          lib/src/pages/implementations/music/music_library_page.dart lib/src/media/video/video_library_section.dart
+          lib/src/settings/settings_schema_services.dart lib/main.dart test/media/video/twitch test/design_preview/twitch_feed_preview.dart
+      - name: Test multilingual lookup, moderation, replay and shell
+        working-directory: fushi
+        run: >
+          flutter test --no-pub --reporter expanded test/media/video/twitch
+          test/lookup/{latin_word_lookup,hyphenated_compound_lookup}_test.dart
+          test/media/video/{strm_stream_launch,subtitle_lookup_term,subtitle_transcript_text,video_live_chat_panel,youtube_live_chat_replay}_test.dart
+          test/pages/video_library_shell_test.dart
+          test/ai/app_model_ai_fallback_test.dart
+          test/media/{media_cover_write_guard,cover_write_sink_bug_2496_guard}_test.dart
+          test/media/video/{online/anime_source_library,media_server/media_server_library,scraper/cover_scraper_service}_test.dart
+      - name: Verify store, design, FFI and dependency guards
+        if: ${{ !cancelled() }}
+        working-directory: fushi
+        run: >
+          flutter test --no-pub --reporter expanded
+          test/build/{ios_store_compliance,design_widgets_import,fushi_icons,list_card_m3e,m3e_raw_component_ratchet,segmented_button_m3e,motion_type_token,ffi_typed_list_view,import_cycle}_guard_test.dart
+      - name: Read the approved M2 card for visual comparison
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 735103c2cb13ef859135898885923901c5355481
+          path: .m2-baseline
+          sparse-checkout: fushi/lib/src/media/video/twitch/twitch_stream_card.dart
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Render the live feed in light and dark themes
+        working-directory: fushi
+        run: |
+          cp ../.m2-baseline/fushi/lib/src/media/video/twitch/twitch_stream_card.dart test/design_preview/m2_card.dart
+          cat > test/design_preview/feed_comparison_test.dart <<'DART'
+          import 'm2_card.dart' as old;
+          import 'twitch_feed_preview.dart';
+          void main() => registerTwitchFeedPreview((stream) => old.TwitchStreamCard(
+            stream: stream, onPlay: () {}, onProfile: () {},
+          ));
+          DART
+          flutter test --no-pub --reporter expanded --dart-define=FUSHI_TWITCH=true test/design_preview/feed_comparison_test.dart
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: twitch-feed-comparison-${{ github.sha }}
+          path: fushi/build/twitch-feed/*.png
+          if-no-files-found: error
+          retention-days: 7
+  dictionary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: gcc-14
+      CXX: g++-14
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify word boundaries and real Yomitan transformations
+        run: |
+          cmake -S native/fushidicts/tests -B "$RUNNER_TEMP/dicts" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/dicts" --target word_scan_test en_inflection_lookup_test european_inflection_lookup_test romance_inflection_lookup_test ja_kansai_ta_boundary_test
+          ctest --test-dir "$RUNNER_TEMP/dicts" --output-on-failure --no-tests=error -R '^(word_scan_test|(en|european|romance)_inflection_lookup_test|ja_kansai_ta_boundary_test)$'

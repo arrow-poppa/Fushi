@@ -8,7 +8,7 @@ library;
 
 import 'dart:io';
 
-import 'package:fushi/src/media/media_cover_service.dart';
+import 'package:fushi_engine/media/cover_file_writer.dart';
 import 'package:fushi_engine/media/video/metadata/video_scrape_operation_gate.dart';
 import 'package:fushi_engine/media/video/scraper/cover_meta_store.dart';
 import 'package:fushi_engine/media/video/scraper/scraper_types.dart';
@@ -201,7 +201,7 @@ class CoverScraperService {
     final Directory covers = _coversDirectory ?? await VideoStorage.coversDir();
     await covers.create(recursive: true);
     final String finalPath = p.join(covers.path, videoCoverFileName(bookUid));
-    await MediaCoverService.applyCoverFile(source: poster, destPath: finalPath);
+    await copyCoverFileAtomically(source: poster, destPath: finalPath);
     return finalPath;
   }
 

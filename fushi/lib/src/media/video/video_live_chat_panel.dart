@@ -4,7 +4,7 @@ import 'package:flutter/rendering.dart';
 import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/focus/fushi_focus_scroll.dart';
 import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
-import 'package:fushi/src/media/video/video_live_chat_replay.dart';
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_sidebar_gamepad_host.dart';
 import 'package:fushi/src/media/video/video_subtitle_jump_panel.dart'
     show VideoSubtitleJumpPanel, formatCueTimestamp;
@@ -17,7 +17,7 @@ import 'package:fushi/src/utils/components/glass/fushi_glass_feedback.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_lists.dart';
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/fushi_icons.dart';
-import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_inputs.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// 播放头之前这么久以内发出的消息算「当前时刻」，整行高亮。
@@ -28,7 +28,7 @@ const double _kFollowBreakPx = 48;
 
 /// 命中聊天栏某条消息的某个字符（查词浮层 dismiss barrier 用，同字幕列表 BUG-874）。
 typedef LiveChatHit = ({
-  YoutubeChatMessage message,
+  LiveChatEntry message,
   int graphemeIndex,
   Rect charRect,
   Rect anchorRect,
@@ -66,7 +66,7 @@ int videoLiveChatShownUntilMs({
 }
 
 /// [message] 是否落在「当前时刻」高亮窗口里。
-bool videoLiveChatIsCurrent(YoutubeChatMessage message, int positionMs) =>
+bool videoLiveChatIsCurrent(LiveChatEntry message, int positionMs) =>
     message.offsetMs <= positionMs &&
     message.offsetMs > positionMs - kVideoLiveChatCurrentWindowMs;
 
@@ -90,6 +90,8 @@ class VideoLiveChatPanel extends StatefulWidget {
     this.onClose,
     this.hitTester,
     this.lookupHighlightOf,
+    this.onSelection,
+    this.headerBanner,
     this.fontSize = 14,
     this.fontFamily,
     this.gamepadController,
@@ -98,14 +100,15 @@ class VideoLiveChatPanel extends StatefulWidget {
 
   final VideoSidebarGamepadController? gamepadController;
 
-  final VideoLiveChatReplay chat;
+  final VideoLiveChatController chat;
+  final void Function(LiveChatEntry, int, int, Rect)? onSelection;
+
+  /// Optional compact header widget placed above the chat stream (used by
+  /// Twitch to display the tappable channel bar without altering YouTube chat).
+  final Widget? headerBanner;
 
   /// 点消息第 [graphemeIndex] 个字位查词；[charRect] 是被点字符的全局矩形。
-  final void Function(
-    YoutubeChatMessage message,
-    int graphemeIndex,
-    Rect charRect,
-  )
+  final void Function(LiveChatEntry message, int graphemeIndex, Rect charRect)
   onLookup;
 
   final ColorScheme colorScheme;
@@ -123,7 +126,7 @@ class VideoLiveChatPanel extends StatefulWidget {
   final VideoLiveChatHitTester? hitTester;
 
   /// 这条消息上正在查的词（主题色底色带），null = 不高亮。
-  final SubtitleTranscriptHighlightRange? Function(YoutubeChatMessage message)?
+  final SubtitleTranscriptHighlightRange? Function(LiveChatEntry message)?
   lookupHighlightOf;
 
   final double fontSize;
@@ -134,15 +137,106 @@ class VideoLiveChatPanel extends StatefulWidget {
 }
 
 class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
+  final TextEditingController _draft = TextEditingController();
+  bool _sending = false, _sendFailed = false;
+  final Set<int> _pointers = {};
+  LiveChatHit? _first, _last;
+
+  void _syncFreeze() => widget.chat.freeze(
+    this,
+    !_following || _pointers.isNotEmpty || _first != null,
+  );
+
+  Future<void> _send() async {
+    final String text = _draft.text;
+    if (_sending || text.trim().isEmpty) return;
+    final VideoLiveChatController chat = widget.chat;
+    setState(() => _sending = true);
+    final bool sent = await chat.send(text);
+    if (!mounted || chat != widget.chat) return;
+    if (sent && _draft.text == text) _draft.clear();
+    setState(() {
+      _sending = false;
+      _sendFailed = !sent;
+    });
+  }
+
+  Widget _realtimeBody(Widget child) => Listener(
+    onPointerDown: (e) {
+      _pointers.add(e.pointer);
+      _syncFreeze();
+    },
+    onPointerCancel: (e) {
+      _pointers.remove(e.pointer);
+      _syncFreeze();
+    },
+    onPointerUp: (e) {
+      _pointers.remove(e.pointer);
+      _syncFreeze();
+    },
+    child: GestureDetector(
+      onLongPressStart: (e) {
+        setState(() => _first = _last = _hitTest(e.globalPosition));
+        _syncFreeze();
+      },
+      onLongPressMoveUpdate: (e) {
+        final LiveChatHit? hit = _hitTest(e.globalPosition);
+        if (hit != null && hit.message.id == _first?.message.id) {
+          setState(() => _last = hit);
+        }
+      },
+      onLongPressCancel: _endSelection,
+      onLongPressEnd: (_) {
+        final LiveChatHit? a = _first, b = _last;
+        if (a != null &&
+            b != null &&
+            widget.chat.messages.contains(a.message)) {
+          if (a.graphemeIndex == b.graphemeIndex) {
+            widget.onLookup(a.message, a.graphemeIndex, a.anchorRect);
+          } else {
+            widget.onSelection?.call(
+              a.message,
+              math.min(a.graphemeIndex, b.graphemeIndex),
+              math.max(a.graphemeIndex, b.graphemeIndex) + 1,
+              a.charRect.expandToInclude(b.charRect),
+            );
+          }
+        }
+        _endSelection();
+      },
+      child: child,
+    ),
+  );
+
+  void _endSelection() {
+    if (_first == null) return;
+    setState(() => _first = _last = null);
+    _syncFreeze();
+  }
+
   final ScrollController _scroll = ScrollController();
   final Map<String, GlobalKey> _textKeys = <String, GlobalKey>{};
-  final Map<String, YoutubeChatMessage> _keyedMessages =
-      <String, YoutubeChatMessage>{};
+  final Map<String, LiveChatEntry> _keyedMessages = <String, LiveChatEntry>{};
 
   bool _following = true;
   int? _frozenAtMs;
-  int? _gamepadSelectedIndex;
-  final Map<String, GlobalKey> _rowKeys = <String, GlobalKey>{};
+
+  // Gamepad row cursor. While it is on, a null [_gamepadSelectedId] means it
+  // rides the newest message. Any older message is pinned by id and the list is
+  // held, so an arriving batch cannot move what the reader is on.
+  bool _gamepadSelecting = false;
+  String? _gamepadSelectedId;
+
+  /// Rows between the pinned message and the newest one, used when moderation
+  /// removes the pinned message.
+  int _gamepadSelectedIndex = 0;
+
+  /// The row under the cursor as last built, for scrolling it into view.
+  BuildContext? _gamepadRow;
+
+  /// Message id of each row as last built. A controller hit reports a row index,
+  /// and a batch may have arrived since that row was drawn.
+  final Map<int, String> _rowIds = <int, String>{};
 
   late final VideoSidebarGamepadDelegate _gamepadDelegate =
       VideoSidebarGamepadDelegate(
@@ -200,7 +294,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     if (!identical(oldWidget.chat, widget.chat)) {
       oldWidget.chat.removeListener(_onChatChanged);
       oldWidget.chat.position.removeListener(_onPosition);
+      oldWidget.chat.freeze(this, false);
       oldWidget.chat.detachViewer();
+      _draft.clear();
+      _sending = _sendFailed = false;
+      _first = _last = null;
+      _pointers.clear();
       widget.chat.addListener(_onChatChanged);
       widget.chat.position.addListener(_onPosition);
       widget.chat.attachViewer();
@@ -218,7 +317,9 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     _attachedGamepadController = null;
     widget.chat.removeListener(_onChatChanged);
     widget.chat.position.removeListener(_onPosition);
+    widget.chat.freeze(this, false);
     widget.chat.detachViewer();
+    _draft.dispose();
     widget.hitTester?.unbind(_hitTest);
     _scroll.dispose();
     super.dispose();
@@ -236,30 +337,49 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       p.maxScrollExtent,
     );
     if (next == p.pixels) return false;
-    if (_following && next > 0) {
-      setState(() {
-        _following = false;
-        _frozenAtMs = widget.chat.position.value;
-      });
+    if (next > p.minScrollExtent) {
+      if (_following) setState(_holdList);
+    } else if (!_following) {
+      setState(_resumeFollow);
     }
     p.jumpTo(next);
     return true;
   }
 
+  /// Stops following: a replay keeps showing up to this moment and a realtime
+  /// chat holds new messages back until [_resumeFollow].
+  void _holdList() {
+    if (!_following) return;
+    _following = false;
+    _frozenAtMs = widget.chat.positionMs;
+    _syncFreeze();
+  }
+
+  void _resumeFollow() {
+    _gamepadSelectedId = null;
+    if (_following) return;
+    _following = true;
+    _frozenAtMs = null;
+    _syncFreeze();
+  }
+
   void _resetFollow() {
     _following = true;
     _frozenAtMs = null;
+    _gamepadSelectedId = null;
     _textKeys.clear();
     _keyedMessages.clear();
+    _rowIds.clear();
   }
 
   void _onChatChanged() {
     if (!mounted) return;
     // 会话跳转换了窗口（列表清空）：之前冻结的位置已不在新窗口里，回到跟随。
-    if (widget.chat.messages.isEmpty) {
+    if (widget.chat.messages.isEmpty && !widget.chat.realtime) {
       _resetFollow();
     } else {
       _pruneTextKeys();
+      _keepGamepadSelection();
     }
     setState(() {});
   }
@@ -270,11 +390,11 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   void _pruneTextKeys() {
     if (_textKeys.isEmpty) return;
     final Set<String> live = <String>{
-      for (final YoutubeChatMessage m in widget.chat.messages) m.id,
+      for (final LiveChatEntry m in widget.chat.messages) m.id,
     };
     _textKeys.removeWhere((String id, GlobalKey _) => !live.contains(id));
     _keyedMessages.removeWhere(
-      (String id, YoutubeChatMessage _) => !live.contains(id),
+      (String id, LiveChatEntry _) => !live.contains(id),
     );
   }
 
@@ -285,6 +405,8 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
         next.currentStart == _lastCurrentStart) {
       return;
     }
+    // A replay seek can drop the pinned message out of what is shown.
+    _keepGamepadSelection();
     setState(() {});
   }
 
@@ -295,11 +417,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   );
 
   ({int shown, int currentStart}) _layoutKey() {
-    final List<YoutubeChatMessage> messages = widget.chat.messages;
+    final List<LiveChatEntry> messages = widget.chat.messages;
+    if (widget.chat.realtime) return (shown: messages.length, currentStart: 0);
     final int pos = widget.chat.positionMs;
     return (
-      shown: youtubeChatVisibleCount(messages, _shownUntilMs),
-      currentStart: youtubeChatVisibleCount(
+      shown: liveChatVisibleCount(messages, _shownUntilMs),
+      currentStart: liveChatVisibleCount(
         messages,
         pos - kVideoLiveChatCurrentWindowMs,
       ),
@@ -322,16 +445,15 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       setState(() {
         _following = true;
         _frozenAtMs = null;
+        _gamepadSelectedId = null;
       });
     }
+    _syncFreeze();
     return false;
   }
 
   void _jumpToNow() {
-    setState(() {
-      _following = true;
-      _frozenAtMs = null;
-    });
+    setState(_resumeFollow);
     if (_scroll.hasClients) {
       _scroll.animateTo(
         0,
@@ -343,7 +465,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
 
   LiveChatHit? _hitTest(Offset globalPos, {bool exactOnly = false}) {
     for (final MapEntry<String, GlobalKey> entry in _textKeys.entries) {
-      final YoutubeChatMessage? message = _keyedMessages[entry.key];
+      final LiveChatEntry? message = _keyedMessages[entry.key];
       if (message == null) continue;
       final RenderObject? ro = entry.value.currentContext?.findRenderObject();
       if (ro is! RenderParagraph || !ro.attached) continue;
@@ -370,7 +492,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   @override
   Widget build(BuildContext context) {
     final ColorScheme cs = widget.colorScheme;
-    final List<YoutubeChatMessage> messages = widget.chat.messages;
+    final List<LiveChatEntry> messages = widget.chat.messages;
     final ({int shown, int currentStart}) key = _layoutKey();
     _lastShownCount = key.shown;
     _lastCurrentStart = key.currentStart;
@@ -390,17 +512,46 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             _buildHeader(context, cs),
+            if (widget.headerBanner != null) widget.headerBanner!,
+            if (widget.chat.gap)
+              const Text(
+                '… Some chat messages may be missing …',
+                textAlign: TextAlign.center,
+              ),
             const FushiDividerControl(height: 1),
             Expanded(
               child: Stack(
                 children: <Widget>[
                   Positioned.fill(
-                    child: _buildBody(context, cs, messages, key.shown),
+                    child: widget.chat.realtime
+                        ? _realtimeBody(
+                            _buildBody(context, cs, messages, key.shown),
+                          )
+                        : _buildBody(context, cs, messages, key.shown),
                   ),
                   _buildJumpToNow(context),
                 ],
               ),
             ),
+            if (widget.chat.canSend)
+              SafeArea(
+                top: false,
+                child: FushiTextFieldControl(
+                  controller: _draft,
+                  enabled: !_sending,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => _send(),
+                  decoration: InputDecoration(
+                    hintText: 'Chat',
+                    errorText: _sendFailed ? 'Message not sent' : null,
+                    suffixIcon: FushiIconButtonControl(
+                      tooltip: 'Send',
+                      icon: const FushiIcon(FushiIcons.arrowUp),
+                      onPressed: _send,
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -415,7 +566,9 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
         children: <Widget>[
           Expanded(
             child: Text(
-              t.video_live_chat_title,
+              widget.chat.realtime
+                  ? widget.chat.contextTitle ?? 'Chat'
+                  : t.video_live_chat_title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -449,22 +602,22 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   Widget _buildBody(
     BuildContext context,
     ColorScheme cs,
-    List<YoutubeChatMessage> messages,
+    List<LiveChatEntry> messages,
     int shown,
   ) {
-    final YoutubeChatReplayStatus status = widget.chat.status;
-    if (status == YoutubeChatReplayStatus.failed && shown == 0) {
+    final LiveChatStatus status = widget.chat.status;
+    if (status == LiveChatStatus.failed && shown == 0) {
       return _buildFailed(cs);
     }
     if (shown == 0) {
       final bool loading =
-          status == YoutubeChatReplayStatus.loading ||
-          status == YoutubeChatReplayStatus.idle;
-      return _buildHint(
-        cs,
-        loading ? t.video_live_chat_loading : t.video_live_chat_empty,
-        loading: loading,
-      );
+          status == LiveChatStatus.loading || status == LiveChatStatus.idle;
+      final String message = widget.chat.realtime
+          ? (loading
+                ? _noticeText(widget.chat.notice ?? LiveChatNotice.connecting)
+                : t.video_live_chat_waiting)
+          : (loading ? t.video_live_chat_loading : t.video_live_chat_empty);
+      return _buildHint(cs, message, loading: loading);
     }
     final int pos = widget.chat.positionMs;
     final TextStyle textStyle = TextStyle(
@@ -485,7 +638,8 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           padding: EdgeInsets.only(bottom: widget.safeAreaInsets.bottom),
           itemCount: shown,
           itemBuilder: fushiStaggeredItemBuilder((BuildContext context, int i) {
-            final YoutubeChatMessage m = messages[shown - 1 - i];
+            final LiveChatEntry m = messages[shown - 1 - i];
+            _rowIds[i] = m.id;
             return MetaData(
               behavior: HitTestBehavior.translucent,
               metaData: VideoSidebarRowHitTag(owner: this, index: i),
@@ -494,15 +648,20 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                 cs,
                 m,
                 textStyle,
-                current: videoLiveChatIsCurrent(m, pos),
-                gamepadSelected: i == _gamepadSelectedIndex,
+                current:
+                    !widget.chat.realtime && videoLiveChatIsCurrent(m, pos),
+                gamepadSelected:
+                    _gamepadSelecting &&
+                    (_gamepadSelectedId == null
+                        ? i == 0
+                        : m.id == _gamepadSelectedId),
               ),
             );
           }),
         ),
       ),
     );
-    if (status != YoutubeChatReplayStatus.failed) return list;
+    if (status != LiveChatStatus.failed) return list;
     // 已有消息但后续页取失败：列表照常显示，顶上给一条可重试的提示。
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -513,42 +672,88 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     );
   }
 
+  /// The shown message [index] rows above the newest one.
+  LiveChatEntry _rowAt(int index, int shown) =>
+      widget.chat.messages[shown - 1 - index];
+
+  /// Where [id] is now, counted from the newest of [shown] messages.
+  int? _indexOfRow(String id, int shown) {
+    for (int i = 0; i < shown; i++) {
+      if (_rowAt(i, shown).id == id) return i;
+    }
+    return null;
+  }
+
+  /// Where the gamepad cursor is. A pinned message that moderation removed
+  /// leaves the cursor at its old place.
+  int _gamepadIndex(int shown) {
+    final String? id = _gamepadSelectedId;
+    if (id == null) return 0;
+    return _indexOfRow(id, shown) ?? math.min(_gamepadSelectedIndex, shown - 1);
+  }
+
+  /// Puts the cursor [index] rows above the newest message: on the newest one
+  /// the list follows again, anywhere else it is held.
+  void _selectRow(int index, int shown) {
+    // The rebuild that follows sets this again if the new row is built; a row
+    // left over from the previous cursor must not be scrolled to.
+    _gamepadRow = null;
+    if (index <= 0) {
+      _gamepadSelectedIndex = 0;
+      _resumeFollow();
+      return;
+    }
+    _gamepadSelectedIndex = index;
+    _gamepadSelectedId = _rowAt(index, shown).id;
+    _holdList();
+  }
+
+  /// Keeps a pinned cursor on a message that still exists.
+  void _keepGamepadSelection() {
+    if (_gamepadSelectedId == null) return;
+    final int shown = _layoutKey().shown;
+    if (shown <= 0) {
+      _resumeFollow();
+      return;
+    }
+    _selectRow(_gamepadIndex(shown), shown);
+  }
+
   void _onGamepadEnter() {
     if (!mounted) return;
-    final int shown = _layoutKey().shown;
-    if (shown <= 0) return;
+    // The cursor starts on the newest message, which needs no row yet: in a
+    // chat that is still empty it lands on the first one to arrive.
     setState(() {
-      _gamepadSelectedIndex = 0;
+      _gamepadSelecting = true;
+      _selectRow(0, _layoutKey().shown);
     });
-    _revealGamepadRow(0);
+    _revealGamepadRow();
   }
 
   void _onGamepadExit() {
-    if (!mounted || _gamepadSelectedIndex == null) return;
-    setState(() => _gamepadSelectedIndex = null);
+    if (!mounted || !_gamepadSelecting) return;
+    setState(() {
+      _gamepadSelecting = false;
+      _gamepadSelectedId = null;
+    });
   }
 
   bool _onGamepadSelectAtGlobalPosition(Offset globalPos) {
     if (!mounted) return false;
     final int shown = _layoutKey().shown;
     if (shown <= 0) return false;
-    final int? hitIndex = hitTestVideoSidebarRowIndex(
+    final int? hitRow = hitTestVideoSidebarRowIndex(
       owner: this,
       globalPos: globalPos,
       viewId: View.maybeOf(context)?.viewId,
     );
-    if (hitIndex == null || hitIndex < 0 || hitIndex >= shown) {
-      return false;
-    }
-    if (_gamepadSelectedIndex == hitIndex) {
-      return false;
-    }
+    final String? id = hitRow == null ? null : _rowIds[hitRow];
+    final int? index = id == null ? null : _indexOfRow(id, shown);
+    if (index == null) return false;
+    if (_gamepadSelecting && index == _gamepadIndex(shown)) return false;
     setState(() {
-      _gamepadSelectedIndex = hitIndex;
-      if (_following && hitIndex > 0) {
-        _following = false;
-        _frozenAtMs = widget.chat.positionMs;
-      }
+      _gamepadSelecting = true;
+      _selectRow(index, shown);
     });
     return true;
   }
@@ -559,16 +764,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     if (shown <= 0) return false;
     // The list is reversed (index 0 = newest/bottom), so D-pad Up moves
     // toward older messages (higher index) and Down toward newer messages.
-    final int current = _gamepadSelectedIndex ?? 0;
-    final int next = (current - delta).clamp(0, shown - 1);
+    final int next = (_gamepadIndex(shown) - delta).clamp(0, shown - 1);
     setState(() {
-      _gamepadSelectedIndex = next;
-      if (_following && next > 0) {
-        _following = false;
-        _frozenAtMs = widget.chat.positionMs;
-      }
+      _gamepadSelecting = true;
+      _selectRow(next, shown);
     });
-    _revealGamepadRow(next);
+    _revealGamepadRow();
     return true;
   }
 
@@ -578,11 +779,9 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
 
   bool _onGamepadSecondaryAction() {
     if (!mounted) return false;
-    final List<YoutubeChatMessage> messages = widget.chat.messages;
     final int shown = _layoutKey().shown;
     if (shown <= 0) return false;
-    final int idx = (_gamepadSelectedIndex ?? 0).clamp(0, shown - 1);
-    final YoutubeChatMessage m = messages[shown - 1 - idx];
+    final LiveChatEntry m = _rowAt(_gamepadIndex(shown), shown);
     if (m.text.trim().isEmpty) return false;
     final RenderObject? ro = _textKeys[m.id]?.currentContext
         ?.findRenderObject();
@@ -596,17 +795,25 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     return true;
   }
 
-  void _revealGamepadRow(int index) {
-    final List<YoutubeChatMessage> messages = widget.chat.messages;
-    final int shown = _layoutKey().shown;
-    if (index < 0 || index >= shown) return;
-    final YoutubeChatMessage m = messages[shown - 1 - index];
+  /// Brings the cursor's row into view. The newest row is where the list rests
+  /// while following, so the list goes there even if that row is not built yet.
+  void _revealGamepadRow() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final BuildContext? ctx = _rowKeys[m.id]?.currentContext;
-      if (ctx != null) {
+      if (!mounted || !_gamepadSelecting) return;
+      if (_gamepadSelectedId == null) {
+        if (_scroll.hasClients && _scroll.offset > 0) {
+          _scroll.animateTo(
+            0,
+            duration: fushiMotionDuration(context, FushiMotion.short),
+            curve: FushiMotion.standard,
+          );
+        }
+        return;
+      }
+      final BuildContext? row = _gamepadRow;
+      if (row != null && row.mounted) {
         FushiFocusScroll.ensureVisible(
-          ctx,
+          row,
           duration: fushiMotionDuration(context, FushiMotion.short),
           alignment: 0.5,
         );
@@ -617,13 +824,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   Widget _buildRow(
     BuildContext context,
     ColorScheme cs,
-    YoutubeChatMessage m,
+    LiveChatEntry m,
     TextStyle baseStyle, {
     required bool current,
     bool gamepadSelected = false,
   }) {
     final GlobalKey textKey = _textKeys.putIfAbsent(m.id, GlobalKey.new);
-    final GlobalKey rowKey = _rowKeys.putIfAbsent(m.id, GlobalKey.new);
     _keyedMessages[m.id] = m;
     final Color textColor = SubtitleTranscriptRow.textColorOf(
       context,
@@ -635,80 +841,126 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       cs,
       selected: current,
     );
+    final RichLiveChatEntry? rich = m is RichLiveChatEntry ? m : null;
     final String? amount = m.paidAmount;
     final bool showMeta =
         (widget.showAuthor && m.author.isNotEmpty) || amount != null;
     return KeyedSubtree(
       key: ValueKey<String>('video-live-chat-row-${m.id}'),
-      child: DecoratedBox(
-        key: rowKey,
-        position: DecorationPosition.foreground,
-        decoration: gamepadSelected
-            ? BoxDecoration(
-                border: Border.all(
-                  color: current ? cs.onPrimaryContainer : cs.primary,
-                  width: 2,
+      child: Builder(
+        builder: (BuildContext row) {
+          if (gamepadSelected) _gamepadRow = row;
+          return DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: gamepadSelected
+                ? BoxDecoration(
+                    border: Border.all(
+                      color: current ? cs.onPrimaryContainer : cs.primary,
+                      width: 2,
+                    ),
+                    borderRadius: BorderRadius.circular(8),
+                  )
+                : const BoxDecoration(),
+            child: SubtitleTranscriptRow(
+              colorScheme: cs,
+              selected: current,
+              leading: Text(
+                formatCueTimestamp(m.offsetMs),
+                maxLines: 1,
+                softWrap: false,
+                style: TextStyle(
+                  color: secondary,
+                  fontSize: widget.fontSize - 2,
+                  fontFeatures: const <FontFeature>[
+                    FontFeature.tabularFigures(),
+                  ],
                 ),
-                borderRadius: BorderRadius.circular(8),
-              )
-            : const BoxDecoration(),
-        child: SubtitleTranscriptRow(
-          colorScheme: cs,
-          selected: current,
-          leading: Text(
-            formatCueTimestamp(m.offsetMs),
-            maxLines: 1,
-            softWrap: false,
-            style: TextStyle(
-              color: secondary,
-              fontSize: widget.fontSize - 2,
-              fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+              ),
+              text: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  if (showMeta)
+                    Text.rich(
+                      TextSpan(
+                        children: <InlineSpan>[
+                          if (widget.showAuthor && m.author.isNotEmpty)
+                            TextSpan(
+                              text: '${rich?.prefix ?? ''}${m.author}',
+                              style: rich?.authorArgb == null
+                                  ? null
+                                  : TextStyle(color: Color(rich!.authorArgb!)),
+                            ),
+                          if (widget.showAuthor &&
+                              m.author.isNotEmpty &&
+                              amount != null)
+                            const TextSpan(text: '  '),
+                          if (amount != null)
+                            TextSpan(
+                              text: amount,
+                              style: TextStyle(
+                                color: cs.tertiary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: secondary,
+                        fontSize: widget.fontSize - 2,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  if (rich != null && rich.reply.isNotEmpty)
+                    Text(
+                      rich.reply,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  if (m.text.isNotEmpty)
+                    SubtitleTranscriptText(
+                      text: m.text,
+                      style: baseStyle.copyWith(color: textColor),
+                      textKey: textKey,
+                      richSpan: rich == null
+                          ? null
+                          : TextSpan(
+                              children: [
+                                for (final run in rich.runs)
+                                  TextSpan(
+                                    text: run.text,
+                                    style: run.emphasized
+                                        ? TextStyle(
+                                            color: cs.primary,
+                                            fontWeight: FontWeight.w600,
+                                          )
+                                        : null,
+                                  ),
+                              ],
+                            ),
+                      lookupHighlight:
+                          _first?.message.id == m.id && _last != null
+                          ? (
+                              start: math.min(
+                                _first!.graphemeIndex,
+                                _last!.graphemeIndex,
+                              ),
+                              count:
+                                  (_first!.graphemeIndex - _last!.graphemeIndex)
+                                      .abs() +
+                                  1,
+                            )
+                          : widget.lookupHighlightOf?.call(m),
+                      onLookup: (int index, Rect rect) =>
+                          widget.onLookup(m, index, rect),
+                    ),
+                ],
+              ),
             ),
-          ),
-          text: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              if (showMeta)
-                Text.rich(
-                  TextSpan(
-                    children: <InlineSpan>[
-                      if (widget.showAuthor && m.author.isNotEmpty)
-                        TextSpan(text: m.author),
-                      if (widget.showAuthor &&
-                          m.author.isNotEmpty &&
-                          amount != null)
-                        const TextSpan(text: '  '),
-                      if (amount != null)
-                        TextSpan(
-                          text: amount,
-                          style: TextStyle(
-                            color: cs.tertiary,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                    ],
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: secondary,
-                    fontSize: widget.fontSize - 2,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              if (m.text.isNotEmpty)
-                SubtitleTranscriptText(
-                  text: m.text,
-                  style: baseStyle.copyWith(color: textColor),
-                  textKey: textKey,
-                  lookupHighlight: widget.lookupHighlightOf?.call(m),
-                  onLookup: (int index, Rect rect) =>
-                      widget.onLookup(m, index, rect),
-                ),
-            ],
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -770,7 +1022,25 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     );
   }
 
+  /// The wording of a [LiveChatNotice]. The switch is exhaustive: a notice added without its
+  /// text does not compile.
+  String _noticeText(LiveChatNotice notice) => switch (notice) {
+    LiveChatNotice.connecting => t.video_live_chat_connecting,
+    LiveChatNotice.reconnecting => t.video_live_chat_reconnecting,
+    LiveChatNotice.failed => t.video_live_chat_connect_failed,
+    LiveChatNotice.timedOut => t.video_live_chat_timed_out,
+    LiveChatNotice.connectionStopped => t.video_live_chat_stopped,
+    LiveChatNotice.accessRejected => t.video_live_chat_access_rejected,
+    LiveChatNotice.scopeMissing => t.video_live_chat_scope_missing,
+  };
+
   Widget _buildFailed(ColorScheme cs) {
+    final String message = widget.chat.realtime
+        ? _noticeText(widget.chat.notice ?? LiveChatNotice.failed)
+        : t.video_live_chat_failed;
+    final VoidCallback? onReSignIn = widget.chat.needsReSignIn
+        ? widget.chat.onReSignIn
+        : null;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -778,7 +1048,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             Text(
-              t.video_live_chat_failed,
+              message,
               textAlign: TextAlign.center,
               style: TextStyle(
                 color: cs.onSurfaceVariant,
@@ -786,12 +1056,28 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
               ),
             ),
             const SizedBox(height: 12),
-            FushiPressScale(
-              child: FushiFilledButton.tonal(
-                key: const ValueKey<String>('video-live-chat-retry'),
-                onPressed: widget.chat.retry,
-                child: Text(t.retry),
-              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: <Widget>[
+                if (onReSignIn != null)
+                  FushiPressScale(
+                    child: FushiFilledButton(
+                      key: const ValueKey<String>('video-live-chat-resign-in'),
+                      onPressed: onReSignIn,
+                      child: Text(t.video_live_chat_sign_in_again),
+                    ),
+                  ),
+                if (!widget.chat.needsReSignIn)
+                  FushiPressScale(
+                    child: FushiFilledButton.tonal(
+                      key: const ValueKey<String>('video-live-chat-retry'),
+                      onPressed: widget.chat.retry,
+                      child: Text(t.retry),
+                    ),
+                  ),
+              ],
             ),
           ],
         ),
@@ -800,24 +1086,37 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   }
 
   Widget _buildFailedBanner(ColorScheme cs) {
+    final String message = widget.chat.realtime
+        ? _noticeText(widget.chat.notice ?? LiveChatNotice.failed)
+        : t.video_live_chat_failed;
+    final VoidCallback? onReSignIn = widget.chat.needsReSignIn
+        ? widget.chat.onReSignIn
+        : null;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
       child: Row(
         children: <Widget>[
           Expanded(
             child: Text(
-              t.video_live_chat_failed,
+              message,
               style: TextStyle(
                 color: cs.onSurfaceVariant,
                 fontSize: widget.fontSize - 1,
               ),
             ),
           ),
-          FushiTextButton(
-            key: const ValueKey<String>('video-live-chat-retry'),
-            onPressed: widget.chat.retry,
-            child: Text(t.retry),
-          ),
+          if (onReSignIn != null)
+            FushiTextButton(
+              key: const ValueKey<String>('video-live-chat-resign-in'),
+              onPressed: onReSignIn,
+              child: Text(t.video_live_chat_sign_in_again),
+            )
+          else
+            FushiTextButton(
+              key: const ValueKey<String>('video-live-chat-retry'),
+              onPressed: widget.chat.retry,
+              child: Text(t.retry),
+            ),
         ],
       ),
     );

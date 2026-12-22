@@ -560,6 +560,7 @@ class _MusicLibraryPageState extends ConsumerState<MusicLibraryPage> {
         case LibrarySectionGroup.library:
           _lastLibrarySection = initial;
         case LibrarySectionGroup.stremio:
+        case LibrarySectionGroup.twitch:
           break;
         case LibrarySectionGroup.online:
           _lastOnlineSection = initial;
@@ -619,6 +620,7 @@ class _MusicLibraryPageState extends ConsumerState<MusicLibraryPage> {
       case LibrarySectionGroup.library:
         _lastLibrarySection = target;
       case LibrarySectionGroup.stremio:
+      case LibrarySectionGroup.twitch:
         break;
       case LibrarySectionGroup.online:
         _lastOnlineSection = target;
@@ -1115,6 +1117,7 @@ class _MusicLibraryPageState extends ConsumerState<MusicLibraryPage> {
         case LibrarySectionGroup.library:
           _lastLibrarySection = v;
         case LibrarySectionGroup.stremio:
+        case LibrarySectionGroup.twitch:
           break;
         case LibrarySectionGroup.online:
           _lastOnlineSection = v;

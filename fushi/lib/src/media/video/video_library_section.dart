@@ -8,6 +8,7 @@ enum VideoLibrarySection {
 
   /// Stremio discovery & playback view (flag-gated, lazily initialized on tap).
   stremio,
+  twitch,
 
   /// 视频在线发现（与「浏览 › 发现 › 视频」同一个生产发现页）。
   discover,

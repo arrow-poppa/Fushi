@@ -143,6 +143,12 @@ install(FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/../../native/fushi_stremio/prebuilt/linux-x64/libfushi_stremio.so"
   DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime OPTIONAL)
 
+# Native Twitch client (optional): native/fushi_twitch/build_linux_so.sh writes
+# prebuilt/linux-x64/libfushi_twitch.so; it is bundled when present.
+install(FILES
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../native/fushi_twitch/prebuilt/linux-x64/libfushi_twitch.so"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime OPTIONAL)
+
 set(FUSHI_P2P_SO
   "${CMAKE_CURRENT_SOURCE_DIR}/../../native/fushi_p2p/prebuilt/linux-x64/libfushi_p2p.so")
 if(EXISTS "${FUSHI_P2P_SO}")

@@ -221,6 +221,9 @@ android {
         // （见下面的 checkFushiWebCoreNative），Debug 构建不挡、运行时用到时如实报错。
         main.jniLibs.srcDirs += '../../../native/fushi_web_core/prebuilt/android'
         main.jniLibs.srcDirs += '../../../native/fushi_stremio/prebuilt/android'
+        // Native Twitch client (copy-if-present): native/fushi_twitch/build_android_so.sh
+        // writes prebuilt/android/<abi>/libfushi_twitch.so; a missing library is not a build error.
+        main.jniLibs.srcDirs += '../../../native/fushi_twitch/prebuilt/android'
         // 计算内核（哈希 / 图像 / 文本，**硬依赖**）：native/fushi_compute/build_android_so.*
         // 产出 prebuilt/android/<abi>/libfushi_compute.so 随包；本次要出的任一 ABI 缺库时
         // 下面的 checkFushiComputeNative 让构建失败（不像上面几个 copy-if-present 静默跳过）。

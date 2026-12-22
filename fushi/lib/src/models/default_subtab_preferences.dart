@@ -366,6 +366,7 @@ VideoLibrarySection? _firstVideoInGroup(
       VideoLibrarySection.allVideos ||
       VideoLibrarySection.mediaServers => LibrarySectionGroup.library,
       VideoLibrarySection.stremio => LibrarySectionGroup.stremio,
+      VideoLibrarySection.twitch => LibrarySectionGroup.twitch,
       VideoLibrarySection.discover ||
       VideoLibrarySection.onlineSources ||
       VideoLibrarySection.extensions => LibrarySectionGroup.online,

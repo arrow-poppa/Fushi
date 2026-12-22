@@ -192,6 +192,11 @@ install(FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/../../native/fushi_stremio/prebuilt/windows-x64/fushi_stremio.dll"
   DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime OPTIONAL)
 
+# Native Twitch client (optional): bundled when prebuilt/windows-x64/fushi_twitch.dll exists.
+install(FILES
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../native/fushi_twitch/prebuilt/windows-x64/fushi_twitch.dll"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime OPTIONAL)
+
 set(FUSHI_P2P_DLL
   "${CMAKE_CURRENT_SOURCE_DIR}/../../native/fushi_p2p/prebuilt/windows-x64/fushi_p2p.dll")
 if(EXISTS "${FUSHI_P2P_DLL}")

@@ -1,5 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart' show ProviderScope;
+import 'package:fushi/src/models/app_model.dart' show appProvider;
+import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/pages/implementations/video_fushi_page.dart'
+    show playTwitchLive, playTwitchRecording;
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:fushi/src/media/drag_drop/drop_surface_scope.dart';
 import 'package:fushi_engine/media/source_library/source_library_row.dart';
@@ -161,6 +168,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
   VideoLibrarySection _beforeImport = VideoLibrarySection.home;
   bool _mediaServersVisited = false;
   bool _stremioVisited = false;
+  bool _twitchVisited = false;
   bool _sourcesVisited = false;
 
   /// 发现 / 在线来源 / 扩展三个分区的已访问集合（惰性构建 + 保活）。
@@ -225,6 +233,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
       VideoLibrarySection.allVideos ||
       VideoLibrarySection.mediaServers => true,
       VideoLibrarySection.stremio => isStremioSourcesAvailable,
+      VideoLibrarySection.twitch => isTwitchSourcesAvailable,
       VideoLibrarySection.discover =>
         StoreRestrictedCapability.externalDiscovery.isAvailable,
       VideoLibrarySection.onlineSources ||
@@ -257,6 +266,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
       case LibrarySectionGroup.library:
         _librarySection = value;
       case LibrarySectionGroup.stremio:
+      case LibrarySectionGroup.twitch:
         break;
       case LibrarySectionGroup.online:
         _onlineSection = value;
@@ -272,6 +282,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
       _mediaServersVisited = true;
     }
     if (value == VideoLibrarySection.stremio) _stremioVisited = true;
+    if (value == VideoLibrarySection.twitch) _twitchVisited = true;
     if (value == VideoLibrarySection.discover ||
         value == VideoLibrarySection.onlineSources ||
         value == VideoLibrarySection.extensions) {
@@ -333,6 +344,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
         case LibrarySectionGroup.library:
           _librarySection = value;
         case LibrarySectionGroup.stremio:
+        case LibrarySectionGroup.twitch:
           break;
         case LibrarySectionGroup.online:
           _onlineSection = value;
@@ -349,6 +361,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
         _mediaServersVisited = true;
       }
       if (value == VideoLibrarySection.stremio) _stremioVisited = true;
+      if (value == VideoLibrarySection.twitch) _twitchVisited = true;
       if (value == VideoLibrarySection.sources) _sourcesVisited = true;
       if (value == VideoLibrarySection.discover ||
           value == VideoLibrarySection.onlineSources ||
@@ -370,6 +383,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
     final VideoLibrarySection? last = switch (group) {
       LibrarySectionGroup.library => _librarySection,
       LibrarySectionGroup.stremio => VideoLibrarySection.stremio,
+      LibrarySectionGroup.twitch => VideoLibrarySection.twitch,
       LibrarySectionGroup.online => _onlineSection,
     };
     return members.any(
@@ -385,6 +399,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
   ) => switch (group) {
     LibrarySectionGroup.library => t.library_view_media,
     LibrarySectionGroup.stremio => 'Stremio',
+    LibrarySectionGroup.twitch => 'Twitch',
     LibrarySectionGroup.online =>
       members.length == 1 ? members.single.label : t.library_view_online,
   };
@@ -402,6 +417,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
     VideoLibrarySection.allVideos => true,
     VideoLibrarySection.mediaServers ||
     VideoLibrarySection.stremio ||
+    VideoLibrarySection.twitch ||
     VideoLibrarySection.discover ||
     VideoLibrarySection.onlineSources ||
     VideoLibrarySection.extensions ||
@@ -464,6 +480,11 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
             const LibrarySectionTab<VideoLibrarySection>(
               value: VideoLibrarySection.stremio,
               label: 'Stremio',
+            ),
+          if (isTwitchSourcesAvailable)
+            const LibrarySectionTab<VideoLibrarySection>(
+              value: VideoLibrarySection.twitch,
+              label: 'Twitch',
             ),
           if (StoreRestrictedCapability.externalDiscovery.isAvailable)
             LibrarySectionTab<VideoLibrarySection>(
@@ -581,6 +602,7 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
     VideoLibrarySection.allVideos => FushiIcons.video,
     VideoLibrarySection.mediaServers => FushiIcons.server,
     VideoLibrarySection.stremio => FushiIcons.play,
+    VideoLibrarySection.twitch => FushiIcons.play,
     VideoLibrarySection.discover => FushiIcons.globe,
     VideoLibrarySection.onlineSources => FushiIcons.cloud,
     VideoLibrarySection.extensions => FushiIcons.apps,
@@ -700,6 +722,33 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
               ),
             ),
           ),
+        if (_twitchVisited && isTwitchSourcesAvailable)
+          Offstage(
+            offstage: _section != VideoLibrarySection.twitch,
+            child: SectionVisibilityScope(
+              visible: _section == VideoLibrarySection.twitch,
+              child: TickerMode(
+                enabled: _section == VideoLibrarySection.twitch,
+                child: _dropScoped(
+                  () => _section == VideoLibrarySection.twitch,
+                  _chromeFeed(
+                    _VideoShellPage.twitch,
+                    TwitchFeedPage(
+                      onPlay: playTwitchLive,
+                      onPlayRecording: playTwitchRecording,
+                      database: ProviderScope.containerOf(
+                        context,
+                        listen: false,
+                      ).read(appProvider).database,
+                      active:
+                          widget.systemBackActive &&
+                          _section == VideoLibrarySection.twitch,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
         for (final VideoLibrarySection section in <VideoLibrarySection>[
           VideoLibrarySection.discover,
           VideoLibrarySection.onlineSources,
@@ -803,6 +852,7 @@ LibrarySectionGroup? _groupOf(VideoLibrarySection section) => switch (section) {
   VideoLibrarySection.allVideos ||
   VideoLibrarySection.mediaServers => LibrarySectionGroup.library,
   VideoLibrarySection.stremio => LibrarySectionGroup.stremio,
+  VideoLibrarySection.twitch => LibrarySectionGroup.twitch,
   VideoLibrarySection.discover ||
   VideoLibrarySection.onlineSources ||
   VideoLibrarySection.extensions => LibrarySectionGroup.online,
@@ -815,6 +865,7 @@ enum _VideoShellPage {
   local,
   mediaServers,
   stremio,
+  twitch,
   discover,
   onlineSources,
   extensions,
@@ -826,6 +877,7 @@ enum _VideoShellPage {
     VideoLibrarySection.allVideos => local,
     VideoLibrarySection.mediaServers => mediaServers,
     VideoLibrarySection.stremio => stremio,
+    VideoLibrarySection.twitch => twitch,
     VideoLibrarySection.discover => discover,
     VideoLibrarySection.onlineSources => onlineSources,
     VideoLibrarySection.extensions => extensions,

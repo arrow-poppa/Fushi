@@ -1,0 +1,10 @@
+# Own options: this package is outside the repository's pub workspace and must not depend on a
+# config (or packages) that only resolve inside it.
+analyzer:
+  exclude:
+    - lib/src/rust/**
+linter:
+  rules:
+    - avoid_print
+    - prefer_final_locals
+    - unawaited_futures

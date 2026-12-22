@@ -1,0 +1,11 @@
+/target/
+/prebuilt/
+/fuzz/target/
+/fuzz/artifacts/
+/loom_check/target/
+# bench_compare (Milestone 1.5b): build outputs and CI-generated files are never committed.
+/bench_compare/target/
+/bench_compare/transport_c_frb/src/frb_generated.rs
+/bench_compare/dart/lib/src/rust/
+/bench_compare/dart/.dart_tool/
+/bench_compare/dart/build/

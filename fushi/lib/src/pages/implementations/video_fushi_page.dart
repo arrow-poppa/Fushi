@@ -353,12 +353,27 @@ import 'package:fushi_engine/media/video/youtube_source_resolver.dart'
         YoutubeManifestException;
 import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart'
     show
-        YoutubeChatMessage,
         YoutubeChatReplayAbsent,
         YoutubeChatReplayAvailable,
         YoutubeChatReplayProbe,
         YoutubeChatReplayProbeFailed,
         probeYoutubeChatReplay;
+import 'package:fushi/src/media/audiobook/floating_lyric_lookup_host.dart'
+    show FloatingLyricLookupNotifier;
+import 'package:fushi/src/media/video/live_chat_lookup.dart';
+import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
+import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
+import 'package:fushi_twitch/fushi_twitch.dart'
+    show ResolvedPlaybackSource, TwitchClient;
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
 import 'package:fushi/src/media/video/video_resource_check.dart';
@@ -1036,6 +1051,257 @@ class _PlaylistEpisodeRef {
   /// 卡片角标集号的显式值：播放列表是列表顺位（标题里的数字不是集号）。null = 按
   /// [path] / [title] 解析（BUG-1544）。
   final int? episodeNumber;
+}
+
+Future<void> playTwitchLive(
+  BuildContext context, {
+  required TwitchClient client,
+  required String channel,
+  required String title,
+  String? broadcasterId,
+  String? thumbnail,
+  required String latencyProfile,
+  TwitchPlayerChannelInfo? channelInfo,
+  VoidCallback? onOpenChannel,
+}) async {
+  if (!isTwitchSourcesAvailable) return;
+  final NavigatorState navigator = Navigator.of(context);
+  // The asking page's route, read before anything waits: a popped route stays
+  // mounted while it animates away, and nothing may open over what is below it.
+  final ModalRoute<Object?>? route = ModalRoute.of(context);
+  final AppModel app = ProviderScope.containerOf(
+    context,
+    listen: false,
+  ).read(appProvider);
+  final TwitchSessionHub hub = TwitchSessionHub.instance;
+  // A chat uses nothing of the resolver configuration: a proxy profile the core
+  // rejected must not keep it from joining.
+  Future<void> ensureChatSession() =>
+      hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+  final bool signedIn = client.authenticated;
+  final bool canReadChat =
+      signedIn && client.auth.scopes.contains('user:read:chat');
+  void openReSignIn() {
+    if (!navigator.mounted) return;
+    unawaited(
+      navigator.push(
+        adaptivePageRoute<void>(
+          context: navigator.context,
+          builder: (_) => TwitchSettingsPage(database: app.database),
+        ),
+      ),
+    );
+  }
+
+  final TwitchPlayerChannelInfo resolvedInfo =
+      channelInfo ??
+      TwitchPlayerChannelInfo(
+        login: channel,
+        displayName: channel,
+        title: title,
+      );
+
+  TwitchLiveChatController buildLiveChat(ValueListenable<int?> position) =>
+      TwitchLiveChatController(
+        transport: ClientChatTransport(
+          client,
+          ensureSession: ensureChatSession,
+        ),
+        channel: channel,
+        position: position,
+        channelInfo: resolvedInfo,
+        onOpenChannel: onOpenChannel,
+        missingChatScope: !canReadChat,
+        onReSignIn: openReSignIn,
+      );
+
+  bool retryRequested = true;
+  while (retryRequested && context.mounted) {
+    retryRequested = false;
+    final TwitchPlaybackSource activeSource = hub.playbackSource;
+    // The latest tap decides: a second tap on this channel asks nothing more,
+    // and a tap on something else replaces this launch.
+    final TwitchPlaybackPlan? plan = await twitchLaunchGate.run(
+      twitchLiveLaunchKey(channel),
+      () => planTwitchPlayback(
+        source: activeSource,
+        asksProxiesFirst: hub.hasActiveResolverEndpoints,
+        resolve: () => hub.resolveLive(client, channel),
+      ),
+      wanted: () => context.mounted && (route?.isActive ?? true),
+    );
+    if (plan == null || !context.mounted || !(route?.isActive ?? true)) return;
+
+    switch (plan) {
+      case TwitchLibmpvPlaybackPlan(:final initialSource):
+        hub.recordPlaybackFailure(null);
+        final TwitchTakeoverWatch takeover = TwitchTakeoverWatch();
+        final TwitchVideoClient video = TwitchVideoClient(
+          channel: channel,
+          title: title,
+          thumbnail: thumbnail,
+          latencyProfile: latencyProfile,
+          initialSource: initialSource,
+          resolve: () => hub.resolveLive(client, channel),
+          noticeFor: (ResolvedPlaybackSource resolved) =>
+              takeover.observe(
+                resolved,
+                asksProxiesFirst: hub.hasActiveResolverEndpoints,
+              )
+              ? TwitchText.takeoverNotice(
+                  customEndpoint:
+                      hub.playbackSource == TwitchPlaybackSource.customEndpoint,
+                )
+              : null,
+          probe: client.fetchPlaylist,
+          chat: signedIn ? buildLiveChat : null,
+        );
+        await navigator.push(
+          adaptivePageRoute<void>(
+            context: context,
+            builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
+              info: video.info,
+              client: video,
+              repo: VideoBookRepository(app.database),
+              ownsRemoteClient: true,
+            ),
+          ),
+        );
+      case TwitchOfficialEmbedPlaybackPlan(
+        :final fallbackErrorCode,
+        :final fallbackHttpStatus,
+        :final fallbackDetail,
+        :final fallbackFromTwitch,
+      ):
+        if (plan.isFallback) {
+          hub.recordPlaybackFailure(fallbackDetail ?? fallbackErrorCode);
+        }
+        final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
+        final TwitchLiveChatController? chat = signedIn
+            ? buildLiveChat(livePosition)
+            : null;
+        final String? notice = plan.isFallback
+            ? TwitchText.fallbackNotice(
+                customEndpoint:
+                    activeSource == TwitchPlaybackSource.customEndpoint,
+                errorCode: fallbackErrorCode,
+                httpStatus: fallbackHttpStatus,
+                fromTwitch: fallbackFromTwitch,
+              )
+            : null;
+        try {
+          final bool? shouldRetry = await navigator.push<bool>(
+            adaptivePageRoute<bool>(
+              context: context,
+              builder: (BuildContext pageContext) => TwitchEmbedPlayerPage(
+                channel: channel,
+                title: title,
+                chat: chat,
+                ownsChat: true,
+                fallbackNotice: notice,
+                onRetry: plan.isFallback
+                    ? () => Navigator.of(pageContext).pop(true)
+                    : null,
+                channelInfo: resolvedInfo,
+                onOpenChannel: onOpenChannel,
+                onChatLookup: (LiveChatLookup lookup, Rect charRect) {
+                  FloatingLyricLookupNotifier.instance.requestLookup(
+                    lookup.term,
+                    0,
+                    selectionRect: charRect,
+                    sentence: lookup.sentence,
+                    hostModule: ModuleId.video,
+                    exactQuery: true,
+                    explicitBoundary: lookup.explicitBoundary,
+                  );
+                },
+                lookupClosed: FloatingLyricLookupNotifier.instance.lookupClosed,
+              ),
+            ),
+          );
+          retryRequested = shouldRetry == true;
+        } finally {
+          livePosition.dispose();
+        }
+    }
+  }
+}
+
+/// Plays a Twitch video or clip in Fushi's player, straight from Twitch, and
+/// returns once the player is pushed, not when it closes. When that is not
+/// possible (the official player is the video source, or Twitch gave no playable
+/// file) nothing is opened and the caller is told what to say in the official
+/// embed. When the page that asked has been popped, or the session closed under
+/// the call, the result is [TwitchRecordingAbandoned]: the caller opens nothing.
+Future<TwitchRecordingOutcome> playTwitchRecording(
+  BuildContext context, {
+  required TwitchClient client,
+  required TwitchVideoKind kind,
+  required String id,
+  required String title,
+  String? thumbnail,
+}) async {
+  if (!isTwitchSourcesAvailable || kind == TwitchVideoKind.live) {
+    return const TwitchRecordingEmbed(TwitchOfficialEmbedPlaybackPlan());
+  }
+  final TwitchSessionHub hub = TwitchSessionHub.instance;
+  final NavigatorState navigator = Navigator.of(context);
+  final ModalRoute<Object?>? route = ModalRoute.of(context);
+  final AppModel app = ProviderScope.containerOf(
+    context,
+    listen: false,
+  ).read(appProvider);
+  final Set<String> mediaTypes = kind == TwitchVideoKind.clip
+      ? const <String>{'mp4'}
+      : const <String>{'hls'};
+  Future<ResolvedPlaybackSource> resolve() => hub.resolveRecording(
+    client,
+    videoId: kind == TwitchVideoKind.vod ? id : null,
+    clipId: kind == TwitchVideoKind.clip ? id : null,
+  );
+
+  final TwitchPlaybackPlan? plan = await planTwitchRecording(
+    source: hub.playbackSource,
+    mediaTypes: mediaTypes,
+    resolve: resolve,
+  );
+  if (plan == null || !context.mounted || !(route?.isActive ?? true)) {
+    return const TwitchRecordingAbandoned();
+  }
+  switch (plan) {
+    case TwitchOfficialEmbedPlaybackPlan():
+      if (plan.isFallback) {
+        hub.recordPlaybackFailure(
+          plan.fallbackDetail ?? plan.fallbackErrorCode,
+        );
+      }
+      return TwitchRecordingEmbed(plan);
+    case TwitchLibmpvPlaybackPlan(:final initialSource):
+      hub.recordPlaybackFailure(null);
+      final TwitchVideoClient video = TwitchVideoClient.recording(
+        kind: kind,
+        mediaId: id,
+        title: title,
+        thumbnail: thumbnail,
+        latencyProfile: hub.prefs?.latencyProfile ?? kTwitchLatencyStandard,
+        initialSource: initialSource,
+        resolve: resolve,
+      );
+      unawaited(
+        navigator.push(
+          adaptivePageRoute<void>(
+            context: context,
+            builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
+              info: video.info,
+              client: video,
+              repo: VideoBookRepository(app.database),
+              ownsRemoteClient: true,
+            ),
+          ),
+        ),
+      );
+      return const TwitchRecordingPlayed();
+  }
 }
 
 class VideoFushiPage extends ConsumerStatefulWidget {
@@ -2641,7 +2907,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
 
   /// 当前 YouTube 视频的聊天回放；没有聊天回放 / 不是 YouTube 流时为 null
   /// （见 live_chat.part.dart）。
-  VideoLiveChatReplay? _liveChat;
+  VideoLiveChatController? _liveChat;
+  int _chatLookupSequence = 0;
 
   /// [_liveChat] 绑定的播放器（位置推送源）；换了播放器就重建会话。
   VideoPlayerController? _liveChatController;
@@ -4414,6 +4681,10 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// 远端播放代际：每次远端换集递增，用来抑制同一播放实例的重复 Stopped 请求，
   /// 同时允许用户再次打开同一集时重新上报。
   int _remotePlaybackGeneration = 0;
+
+  /// The [_remotePlaybackGeneration] whose source said over the picture that it
+  /// had to fall back ([RemoteVideoStreamNotice]).
+  int? _streamNoticeGeneration;
   final Set<int> _remotePlaybackStopGenerations = <int>{};
 
   /// 已释放服务端资源的远端播放 generation（[_releaseRemotePlayback]，BUG-4461）。
@@ -4424,6 +4695,11 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// _resolvedStream*。二者互斥、至多一个非空。
   RemoteVideoInfo? get _effectiveRemoteInfo =>
       _activeRemoteMember ?? widget.remoteInfo ?? _resolvedStreamInfo;
+  RemoteVideoPlaybackCapabilities? get _mediaCapabilities {
+    final Object? client = _effectiveRemoteClient;
+    return client is RemoteVideoPlaybackCapabilities ? client : null;
+  }
+
   RemoteVideoClient? get _effectiveRemoteClient =>
       widget.remoteClient ?? _resolvedStreamClient;
 
@@ -6043,6 +6319,14 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
       );
       if (seq == _episodeLoadSeq && mounted && !_failed) {
         _startRemotePlaybackSession(client, info, initialPositionMs);
+        // A source that had to fall back to get this stream says so over it.
+        if (client case final RemoteVideoStreamNotice noticing) {
+          final String? notice = noticing.takeStreamNotice();
+          if (notice != null) {
+            _streamNoticeGeneration = _remotePlaybackGeneration;
+            _showOsd(notice, severity: ToastSeverity.warning);
+          }
+        }
         // 互联「自动」画质档：新的一条流，重新开始观察网况（换集与换档都经这里）。
         _restartAdaptiveQuality();
         if (backendDefaultPlan == RemoteBackendDefaultSubtitlePlan.listOnly) {
@@ -6438,6 +6722,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     // 其它远端（互联转码 / Jellyfin 渐进式 …）mpv 暂时报不出时长也照常写与上报。
     // 见 [shouldPersistStreamPosition]。
     if (!shouldPersistStreamPosition(
+      confirmedLive: _mediaCapabilities?.isLive == true,
       isLiveChannel:
           isIptvChannelBookUid(keyUid) || isIptvChannelBookUid(_activeBookUid),
       durationMs: _controller?.durationMs,
@@ -7398,6 +7683,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     final bool isInitialVideoOpen = _controller == null;
     final VideoPlayerController controller =
         _controller ?? VideoPlayerController();
+    controller.mediaCapabilities = _mediaCapabilities;
+    if (_mediaCapabilities?.canChangeSpeed == false) _playbackSpeed = 1.0;
     // HDR 输出模式交给控制器。
     controller.configureHdrOutput(mode: _videoHdrOutputMode);
     controller.setSourceDolbyVisionHint(
@@ -7420,9 +7707,14 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
         _startPrimarySubtitleAlignmentCheck(
           externalSubtitlePath ?? _currentSubtitleSource,
         );
-    final VideoMpvConfig mpvConfig = VideoMpvConfig.decode(
-      appModel.videoMpvConfig,
-    );
+    VideoMpvConfig mpvConfig = VideoMpvConfig.decode(appModel.videoMpvConfig);
+    // Apply defaults before user options, so explicit mpv.conf values win.
+    if (_mediaCapabilities?.isLive == true &&
+        _mediaCapabilities?.latencyProfile == 'low_latency') {
+      mpvConfig = mpvConfig.copyWith(
+        rawConf: 'cache-secs=3\ncache-pause-wait=0.15\n${mpvConfig.rawConf}',
+      );
+    }
     // 解析启用的 mpv 着色器为绝对路径（桌面 libmpv 生效，移动端最终静默）。
     // 「画质增强」主开关关闭时保留持久化勾选，但运行时旁路所有 shader。
     final List<String> shaderPaths = mpvConfig.highQuality
@@ -9627,6 +9919,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     }
     setState(() => _popup.dismissAt(index));
     final bool stackEmpty = !_hasVisiblePopup;
+    if (stackEmpty) _liveChat?.freeze(_liveChatHitTester, false);
     // videoEnterCaret：光标跟随弹窗栈——还有可见层则跟到新顶层；全关且光标在弹窗
     // 面上则回落字幕主面（环留在原字符上，保持暂停继续选词）。
     if (_videoCaret.active) {
@@ -11935,6 +12228,26 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   }
 
   bool _shouldRenderControlItem(VideoControlItem item) {
+    final RemoteVideoPlaybackCapabilities? media = _mediaCapabilities;
+    if (media != null) {
+      if (!media.canChangeSpeed && item == VideoControlItem.speed) return false;
+      if (!media.canSeek &&
+          const {
+            VideoControlItem.previousCue,
+            VideoControlItem.nextCue,
+            VideoControlItem.replayCue,
+            VideoControlItem.seekBackward,
+            VideoControlItem.seekForward,
+            VideoControlItem.longSeekBackward,
+            VideoControlItem.longSeekForward,
+            VideoControlItem.previousChapter,
+            VideoControlItem.nextChapter,
+            VideoControlItem.frameBackward,
+            VideoControlItem.frameForward,
+          }.contains(item)) {
+        return false;
+      }
+    }
     // 自定义「快捷键」按钮：**已绑的照常显示，未绑的只露一个加号**（用户拍板改口，
     // 此前是 4 个空槽全摆——一排一模一样的图标既占地方又看不出差别）。
     //

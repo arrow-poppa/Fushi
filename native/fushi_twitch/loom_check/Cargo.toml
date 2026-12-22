@@ -1,0 +1,21 @@
+# Isolated model-checking crate for the worker lifecycle gate.
+#
+# It is deliberately NOT a member of the `fushi_twitch` package: loom and its transitive
+# dependencies must never enter the production dependency graph or `Cargo.lock`. The empty
+# `[workspace]` table keeps cargo from treating the parent directory as the workspace root.
+#
+#   cd native/fushi_twitch/loom_check
+#   RUSTFLAGS="--cfg loom" cargo test --release --locked --test loom_lifecycle -- --nocapture
+[workspace]
+
+[package]
+name = "loom_check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+loom = "0.7.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

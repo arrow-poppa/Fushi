@@ -1187,30 +1187,56 @@ class FushiDicts {
 
   /// 当前生效的扫描窗口长度（已夹到合法区间）。
   static int get scanLength => clampScanLength(scanLengthReader());
+
   /// 连字符复合词（`state-of-the-art`、`jack-of-all-trades`）能把扫描窗口撑到多长。
   static const int maxHyphenatedScanLength = 48;
 
   /// 串首的连字符复合词：至少两段字母 / 数字（段内允许撇号），段间是单个 `-` / `‐`。
   static final RegExp _leadingHyphenatedCompound = RegExp(
     r"^[\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*"
-    r"(?:[-‐][\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*)+",
+    r"(?:[-‐‑][\p{L}\p{M}\p{N}]+(?:['’][\p{L}\p{M}\p{N}]+)*)+",
     unicode: true,
   );
 
-  /// 查询串 [text] 该用的扫描窗口（码点数）。
-  ///
-  /// 引擎只在前 [scanLength] 个码点里找最长匹配（用户设置的窗口）。串首是
-  /// 一个比它长的连字符复合词时把窗口撑到恰好装下整个复合词（上限
-  /// [maxHyphenatedScanLength]）——否则 `jack-of-all-trades`（18 码点）这类词条
-  /// 永远查不到整词。引擎的候选前缀不会切在两个字母之间，窗口截在复合词中间时
-  /// 只能退回更短的那几段。别的查询（日文、普通单词）窗口不变。
+  // A dictionary cannot match a closed compound if the scan stops between
+  // two letters. Extend the same bounded window for spaced scripts. A short
+  // complete phrase (e.g. a manually selected expression) keeps its end too.
+  // Do not enlarge CJK windows or start scanning arbitrary sentence tails.
+  static final RegExp _leadingSpacedWord = RegExp(
+    r"^[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{M}]+"
+    r"(?:['’ʼ][\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{M}]+)*"
+    r"(?=$|[\s.,!?…])",
+    unicode: true,
+  );
+
+  /// Code point limit shared by synchronous probes, popup lookups and caches.
   static int scanLengthFor(String text) {
     final int base = scanLength;
-    final RegExpMatch? match = _leadingHyphenatedCompound.firstMatch(text);
+    if (text.length <= base) return base;
+    final match =
+        _leadingHyphenatedCompound.firstMatch(text) ??
+        _leadingSpacedWord.firstMatch(text);
     if (match == null) return base;
-    final int runes = match.group(0)!.runes.length;
-    if (runes <= base) return base;
-    return runes > maxHyphenatedScanLength ? maxHyphenatedScanLength : runes;
+    int end = match.end;
+    if (text.length <= maxHyphenatedScanLength &&
+        end < text.length &&
+        text.codeUnitAt(end) == 0x20) {
+      final words = text.split(' ');
+      if (words.length <= 4 &&
+          words.every(
+            (word) =>
+                word.isNotEmpty &&
+                _leadingSpacedWord.firstMatch(word)?.end == word.length,
+          )) {
+        end = text.length;
+      }
+    }
+    if (end <= base) return base;
+    return text
+        .substring(0, end)
+        .runes
+        .length
+        .clamp(base, maxHyphenatedScanLength);
   }
 
   // ── lookup (with deinflection) ──────────────────────────────────

@@ -586,6 +586,8 @@ extension _VideoQuality on _VideoFushiPageState {
     )) {
       return;
     }
+    // A stream that had to fall back has just said so: that stays on screen.
+    if (_streamNoticeGeneration == _remotePlaybackGeneration) return;
     _showOsd(t.video_quality_switched(label: label), icon: Icons.high_quality);
   }
 

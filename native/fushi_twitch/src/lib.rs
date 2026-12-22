@@ -25,7 +25,9 @@
 //! Envelope: `{"data": ...}` or `{"error": code, "message"?, "status"?, "retryAfterMs"?}`. Whenever
 //! credentials were created, rotated or cleared during the call the envelope also carries
 //! `"auth": <record>` or `"auth": null`; the Dart side persists it in its vault. Tokens and the
-//! PKCE verifier never leave Rust any other way.
+//! PKCE verifier never leave Rust any other way. A reply in which the core let go of the user's
+//! web session (`web_session.rs`) carries `"webSessionDropped": "rejected" | "account" |
+//! "removed"`, and the host deletes its stored copy; that token only ever comes in.
 //!
 //! # Safety contract
 //!
@@ -89,6 +91,7 @@ pub mod resolver;
 #[cfg(test)]
 pub(crate) mod test_server;
 pub mod util;
+pub mod web_session;
 
 use auth::AuthManager;
 use chat::{EventHub, run_virtual};
@@ -524,10 +527,9 @@ impl Core {
         ));
         // The provider exists from the start; it is called only while the host holds the gate
         // open (`directPlaybackEnabled`, closed until the host opens it).
-        resolvers.set_direct_provider(Arc::new(gql::DirectPlayback::new(
-            shared.clone(),
-            filter.clone(),
-        )));
+        resolvers.set_direct_provider(Arc::new(
+            gql::DirectPlayback::new(shared.clone(), filter.clone()).with_account(auth.clone()),
+        ));
         let chat = ChatController::new(shared.clone(), helix.clone(), hub.clone());
         Ok(Self {
             shared,
@@ -643,6 +645,18 @@ impl Core {
             "oauth_validate" => self.auth.validate(ctx).await,
             "oauth_refresh" => self.auth.refresh_if_stale(ctx, None).await,
             "logout" => Ok(self.auth.logout(ctx).await),
+            // ---- the opted-in web session (web_session.rs)
+            "web_session_link" => {
+                let token = get_str(req, "token");
+                web_session::link(&self.auth, ctx, token.as_deref()).await
+            }
+            "web_session_restore" => {
+                web_session::restore(&self.auth, req.get("record").unwrap_or(&Value::Null))
+            }
+            "web_session_clear" => {
+                self.auth.remove_web_session();
+                Ok(json!({}))
+            }
             // Test hook: proves the C ABI contains a panic raised while a command runs.
             #[cfg(test)]
             "__test_panic" => panic!("simulated command failure"),
@@ -932,6 +946,11 @@ impl Worker {
         };
         if let Some(auth) = auth {
             envelope["auth"] = auth;
+        }
+        // Only replies to commands say this: whatever drops the web session without a command
+        // also clears the account record, which the polls do report.
+        if let Some(why) = self.core.auth.take_web_dropped() {
+            envelope["webSessionDropped"] = json!(why.as_str());
         }
         envelope
     }
@@ -1850,6 +1869,183 @@ mod tests {
             mock.count(),
             2,
             "closing it again stops the requests at once"
+        );
+    }
+
+    /// The opted-in web session through the C ABI: it reaches Twitch's validation and the
+    /// playback-token request, and no other request, reply or record.
+    #[test]
+    fn the_web_session_reaches_validation_and_playback_tokens_and_nothing_else() {
+        use crate::gql::fake_service::{CLAIMS, answer_from};
+        use crate::test_server::{Mock, Recorded, Reply};
+        const WEB_TOKEN: &str = "websessiontoken0123456789abcde";
+
+        let media = Mock::start(|_: &Recorded| {
+            Reply::text(
+                200,
+                "application/vnd.apple.mpegurl",
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n0.ts\n",
+            )
+        });
+        let media_host = media.base().replace("http://", "");
+        let twitch = Mock::start(move |request: &Recorded| {
+            // The token requests of one channel refuse the session they carry.
+            if request.header("authorization").is_some() && request.body.contains("refusing") {
+                Reply::json(401, &json!({"message": "invalid token"}))
+            } else {
+                answer_from(request, CLAIMS, &media_host)
+            }
+        });
+        let oauth = Mock::start(|request: &Recorded| match request.path() {
+            "/oauth2/validate" => Reply::json(
+                200,
+                &json!({"client_id": "abc123", "user_id": "42", "login": "someone"}),
+            ),
+            _ => Reply::json(200, &json!({})),
+        });
+        let helix = Mock::start(|_: &Recorded| {
+            Reply::json(200, &json!({"data": [{"id": "42", "login": "someone"}]}))
+        });
+        let proxy = Mock::start(|_: &Recorded| Reply::json(500, &json!({"message": "down"})));
+
+        let worker = Handle::open();
+        let mut replies: Vec<Value> = Vec::new();
+        let mut call = |request: Value| {
+            let reply = worker.call(request);
+            replies.push(reply.clone());
+            reply
+        };
+        let direct = |channel: &str| json!({"op": "resolve", "resolver": "direct", "channel": channel, "generation": 0});
+        let stored = json!({"v": 1, "token": WEB_TOKEN, "userId": "42"});
+        let restore_web = json!({"op": "web_session_restore", "record": stored});
+
+        let configured = call(json!({
+            "op": "configure",
+            "clientId": "abc123",
+            "allowLocalOverrides": true,
+            "directPlaybackEnabled": true,
+            "oauthBaseUrl": format!("{}/oauth2", oauth.base()),
+            "helixBaseUrl": format!("{}/helix", helix.base()),
+            "gqlUrl": format!("{}/gql", twitch.base()),
+            "usherBaseUrl": format!("{}/usher", twitch.base()),
+        }));
+        assert!(configured["data"].is_object(), "{configured}");
+        let account =
+            json!({"v": 1, "clientId": "abc123", "accessToken": "account-access", "userId": "42"});
+        let restored = call(json!({"op": "restore", "record": account}));
+        assert_eq!(restored["data"]["validated"], true, "{restored}");
+        let linked = call(json!({"op": "web_session_link", "token": WEB_TOKEN}));
+        assert_eq!(
+            linked["data"],
+            json!({"userId": "42", "login": "someone"}),
+            "{linked}"
+        );
+
+        // A live channel behind a proxy that fails, then a video, a clip, the media itself,
+        // a Helix read and the account record.
+        let endpoints = json!([{"id": "p", "url": proxy.base()}]);
+        call(json!({"op": "resolver_configure", "endpoints": endpoints}));
+        let live = call(json!({"op": "resolve", "channel": "somechannel", "generation": 0}));
+        assert_eq!(
+            live["data"]["recoveryMetadata"]["resolver"], "direct",
+            "{live}"
+        );
+        assert!(proxy.count() >= 1, "the proxy was asked first");
+        for mut request in [json!({"videoId": "55"}), json!({"clipId": "SomeClip-abc"})] {
+            request["op"] = json!("resolve");
+            request["generation"] = json!(0);
+            let reply = call(request);
+            assert!(reply["data"].is_object(), "{reply}");
+        }
+        let variant = live["data"]["qualityVariants"][0]["uri"].clone();
+        let fetched = call(json!({"op": "hls_fetch", "url": variant, "generation": 0}));
+        assert!(fetched["data"].is_object(), "{fetched}");
+        assert_eq!(media.count(), 1);
+        let user = call(json!({"op": "current_user", "generation": 0}));
+        assert_eq!(user["data"]["id"], "42", "{user}");
+        let snapshot = call(json!({"op": "auth_snapshot"}));
+        assert_eq!(snapshot["auth"]["userId"], "42", "{snapshot}");
+        for reply in [&live, &snapshot] {
+            assert!(reply.get("webSessionDropped").is_none(), "{reply}");
+        }
+
+        // Refused: the reply says so, and playback goes on without it.
+        let refused = call(direct("refusingchannel"));
+        assert_eq!(
+            refused["data"]["recoveryMetadata"]["warnings"],
+            json!(["web_session_rejected"]),
+            "{refused}"
+        );
+        assert_eq!(refused["webSessionDropped"], "rejected", "{refused}");
+
+        // With direct playback closed nothing carries it, its own validation included.
+        let back = call(restore_web.clone());
+        assert!(back["data"].is_object(), "{back}");
+        call(json!({"op": "configure", "directPlaybackEnabled": false}));
+        let before = twitch.count();
+        let closed = call(direct("somechannel"));
+        assert_eq!(closed["error"], "authorization_required", "{closed}");
+        assert_eq!(twitch.count(), before);
+        let link = call(json!({"op": "web_session_link", "token": WEB_TOKEN}));
+        assert_eq!(link["error"], "authorization_required", "{link}");
+        call(json!({"op": "configure", "directPlaybackEnabled": true}));
+
+        // Switched off, then put back and signed out.
+        let cleared = call(json!({"op": "web_session_clear"}));
+        assert_eq!(cleared["webSessionDropped"], "removed", "{cleared}");
+        call(restore_web.clone());
+        let out = call(json!({"op": "logout"}));
+        assert_eq!(out["webSessionDropped"], "account", "{out}");
+        assert_eq!(out["auth"], Value::Null, "{out}");
+        let signed_out = call(restore_web);
+        assert_eq!(
+            signed_out["error"], "authorization_required",
+            "{signed_out}"
+        );
+        let after = call(direct("somechannel"));
+        assert!(after["data"].is_object(), "{after}");
+        let last = twitch.requests();
+        assert!(
+            last[last.len() - 2].header("authorization").is_none(),
+            "signed out: the token request is anonymous"
+        );
+
+        for reply in &replies {
+            assert!(!reply.to_string().contains(WEB_TOKEN), "{reply}");
+        }
+        for (mock, allowed) in [
+            (&oauth, "/oauth2/validate"),
+            (&twitch, "/gql"),
+            (&helix, ""),
+            (&proxy, ""),
+            (&media, ""),
+        ] {
+            for recorded in mock.requests() {
+                let path = recorded.path();
+                assert!(!recorded.target.contains(WEB_TOKEN), "{path}");
+                assert!(!recorded.body.contains(WEB_TOKEN), "{path}");
+                for (name, value) in &recorded.headers {
+                    if value.contains(WEB_TOKEN) {
+                        assert_eq!((path, name.as_str()), (allowed, "authorization"));
+                    }
+                }
+            }
+        }
+        let carrying = |mock: &Mock| {
+            mock.requests()
+                .iter()
+                .filter(|recorded| {
+                    recorded
+                        .header("authorization")
+                        .is_some_and(|value| value.contains(WEB_TOKEN))
+                })
+                .count()
+        };
+        assert_eq!(carrying(&oauth), 1, "one validation of the web session");
+        assert_eq!(
+            carrying(&twitch),
+            4,
+            "live, video, clip and the refused one"
         );
     }
 

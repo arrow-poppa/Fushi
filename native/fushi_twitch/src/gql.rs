@@ -13,8 +13,10 @@
 //!
 //! The requests are the anonymous ones the web player itself makes:
 //!
-//! * No OAuth token, cookie or user identifier is attached to any of them. The crate's own honest
-//!   user agent is kept.
+//! * No cookie or user identifier is attached to any of them, and no OAuth token but one: the
+//!   web session the user can opt into (`web_session.rs`), on the playback-token request alone.
+//!   When a resolve with it fails, one more is made without it, inside the same bound. The
+//!   crate's own honest user agent is kept.
 //! * The playback token Twitch hands back is opaque here: only its verdict and expiry are read.
 //!   It goes to the usher service and nowhere else, and a redirect is never followed, so a
 //!   misbehaving host cannot receive it either.
@@ -23,6 +25,7 @@
 //!
 //! Twitch plays its advertisements inside the stream on this path; nothing here touches them.
 
+use crate::auth::{AuthManager, Secret};
 use crate::config::{Config, MAX_PLAYLIST_BYTES, Shared};
 use crate::error::{TwError, TwResult, code, malformed};
 use crate::filter::RequestFilter;
@@ -36,6 +39,7 @@ use crate::resolver::{
     ResolvedPlaybackSource, build_source, fresh_metadata,
 };
 use crate::util::{random_bytes, random_hex, valid_login};
+use crate::web_session::{self, WARNING_FAILED, WARNING_REJECTED};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -82,14 +86,14 @@ struct PlaybackToken {
     expires_ms: Option<u64>,
 }
 
-struct Reply {
-    status: u16,
-    body: Vec<u8>,
-    retry_after_ms: Option<u64>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
+    pub(crate) retry_after_ms: Option<u64>,
 }
 
 /// An HTTP client that never follows a redirect and keeps the crate's honest user agent.
-fn build_client(cfg: &Config) -> TwResult<reqwest::Client> {
+pub(crate) fn build_client(cfg: &Config) -> TwResult<reqwest::Client> {
     reqwest::Client::builder()
         .use_rustls_tls()
         .user_agent(concat!("fushi_twitch/", env!("CARGO_PKG_VERSION")))
@@ -101,7 +105,7 @@ fn build_client(cfg: &Config) -> TwResult<reqwest::Client> {
         .map_err(|_| TwError::with_message(code::INTERNAL, "http client could not be built"))
 }
 
-async fn send(request: reqwest::RequestBuilder, limit: usize) -> TwResult<Reply> {
+pub(crate) async fn send(request: reqwest::RequestBuilder, limit: usize) -> TwResult<Reply> {
     let mut response = request
         .send()
         .await
@@ -186,17 +190,26 @@ fn graphql_failure(json: &Value) -> Option<TwError> {
     )
 }
 
-/// One GraphQL request. An answer that is not a success never reaches the caller.
-async fn graphql(client: &reqwest::Client, endpoint: &Url, body: &Value) -> TwResult<Value> {
-    let reply = send(
-        client
-            .post(endpoint.clone())
-            .header("Client-ID", WEB_CLIENT_ID)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(body),
-        MAX_GQL_BYTES,
-    )
-    .await?;
+/// One GraphQL request, with the user's web session when `session` is given. An answer that is
+/// not a success never reaches the caller.
+async fn graphql(
+    client: &reqwest::Client,
+    endpoint: &Url,
+    body: &Value,
+    session: Option<&Secret>,
+) -> TwResult<Value> {
+    let mut request = client
+        .post(endpoint.clone())
+        .header("Client-ID", WEB_CLIENT_ID)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(body);
+    if let Some(token) = session {
+        request = request.header(
+            reqwest::header::AUTHORIZATION,
+            web_session::authorization(token)?,
+        );
+    }
+    let reply = send(request, MAX_GQL_BYTES).await?;
     // An error body is not always JSON; what cannot be parsed simply carries no detail.
     let json = parse_json_body(&reply.body).unwrap_or(Value::Null);
     if mentions_integrity(&json) {
@@ -495,15 +508,31 @@ fn clip_source(
     })
 }
 
+fn timed_out() -> TwError {
+    TwError::with_message(code::TIMEOUT, "direct playback took too long")
+}
+
 /// The direct playback provider the resolver hub calls while direct playback is allowed.
 pub struct DirectPlayback {
     shared: Arc<Shared>,
     filter: Arc<RequestFilter>,
+    /// Holds the user's web session when they opted into it.
+    account: Option<Arc<AuthManager>>,
 }
 
 impl DirectPlayback {
     pub fn new(shared: Arc<Shared>, filter: Arc<RequestFilter>) -> Self {
-        Self { shared, filter }
+        Self {
+            shared,
+            filter,
+            account: None,
+        }
+    }
+
+    /// Makes the playback-token request with the web session `account` holds, when it holds one.
+    pub fn with_account(mut self, account: Arc<AuthManager>) -> Self {
+        self.account = Some(account);
+        self
     }
 
     /// A configured base, validated the way every base URL is, and passed through the user's
@@ -517,6 +546,28 @@ impl DirectPlayback {
         }
     }
 
+    /// One playback-token request: `data.<field>`. An answer that refuses the web session it
+    /// carries drops that session; nothing else does, the usher service included.
+    async fn token_node(
+        &self,
+        client: &reqwest::Client,
+        gql: &Url,
+        body: &Value,
+        field: &str,
+        missing: &str,
+        session: Option<&Secret>,
+    ) -> TwResult<Value> {
+        let node = graphql(client, gql, body, session)
+            .await
+            .and_then(|answer| data_object(&answer, field, missing).cloned());
+        if let (Err(error), Some(token), Some(account)) = (&node, session, &self.account) {
+            if error.code == code::UNAUTHORIZED {
+                account.reject_web_session(token);
+            }
+        }
+        node
+    }
+
     async fn stream(
         &self,
         client: &reqwest::Client,
@@ -524,6 +575,7 @@ impl DirectPlayback {
         cfg: &Config,
         subject: Subject<'_>,
         request: &ResolveRequest,
+        session: Option<&Secret>,
     ) -> TwResult<ResolvedPlaybackSource> {
         // Both addresses are checked before the first request leaves.
         let usher = self.endpoint(&cfg.usher_base_url, cfg.allow_local_overrides)?;
@@ -539,14 +591,21 @@ impl DirectPlayback {
                 false,
             ),
         };
-        let answer = graphql(client, gql, &token_request(subject)).await?;
-        let token = parse_token(data_object(&answer, field, missing)?)?;
+        let body = token_request(subject);
+        let node = self
+            .token_node(client, gql, &body, field, missing, session)
+            .await?;
+        let token = parse_token(&node)?;
         let url = usher_url(&usher, subject, &token)?;
         let info = master_playlist(client, &url, subject).await?;
         Ok(stream_source(&url, info, &token, request, live))
     }
 
-    async fn resolve_target(&self, request: &ResolveRequest) -> TwResult<ResolvedPlaybackSource> {
+    async fn resolve_target(
+        &self,
+        request: &ResolveRequest,
+        session: Option<&Secret>,
+    ) -> TwResult<ResolvedPlaybackSource> {
         let ctx = self.shared.ctx();
         let gql = self.endpoint(&ctx.cfg.gql_url, ctx.allow_local())?;
         let client = build_client(&ctx.cfg)?;
@@ -556,19 +615,63 @@ impl DirectPlayback {
                     return Err(TwError::new(code::INVALID_CHANNEL));
                 }
                 let login = login.to_ascii_lowercase();
-                self.stream(&client, &gql, &ctx.cfg, Subject::Live(&login), request)
+                let subject = Subject::Live(&login);
+                self.stream(&client, &gql, &ctx.cfg, subject, request, session)
                     .await
             }
             ResolveTarget::Vod(id) => {
-                self.stream(&client, &gql, &ctx.cfg, Subject::Vod(id), request)
+                let subject = Subject::Vod(id);
+                self.stream(&client, &gql, &ctx.cfg, subject, request, session)
                     .await
             }
             ResolveTarget::Clip(slug) => {
-                let answer = graphql(&client, &gql, &clip_request(slug)).await?;
-                let clip = data_object(&answer, "clip", "the clip does not exist")?;
-                clip_source(clip, request, ctx.allow_local())
+                let body = clip_request(slug);
+                let missing = "the clip does not exist";
+                let clip = self
+                    .token_node(&client, &gql, &body, "clip", missing, session)
+                    .await?;
+                clip_source(&clip, request, ctx.allow_local())
             }
         }
+    }
+
+    /// With the user's web session when there is one, and once more without it when that does
+    /// not work. The attempt with the session gets half of `limit`, so the other half is left
+    /// for the anonymous one.
+    async fn resolve_within(
+        &self,
+        request: &ResolveRequest,
+        limit: Duration,
+    ) -> TwResult<ResolvedPlaybackSource> {
+        let linked = self
+            .account
+            .as_ref()
+            .and_then(|account| account.web_session_token().map(|token| (account, token)));
+        let Some((account, token)) = linked else {
+            return self.resolve_target(request, None).await;
+        };
+        let attempt = self.resolve_target(request, Some(&token));
+        let error = match tokio::time::timeout(limit / 2, attempt).await {
+            Ok(Ok(source)) => return Ok(source),
+            Ok(Err(error)) => error,
+            Err(_) => timed_out(),
+        };
+        // What says something about the target itself would not change without the session.
+        if matches!(
+            error.code,
+            code::NOT_FOUND | code::INVALID_CHANNEL | code::BLOCKED
+        ) {
+            return Err(error);
+        }
+        let warning = if account.web_session_token().is_some() {
+            format!("{WARNING_FAILED}:{}", error.code)
+        } else {
+            WARNING_REJECTED.to_string()
+        };
+        let mut source = self.resolve_target(request, None).await?;
+        source.recovery_metadata.attempts += 1;
+        source.recovery_metadata.warnings.push(warning);
+        Ok(source)
     }
 }
 
@@ -581,12 +684,9 @@ impl DirectPlaybackProvider for DirectPlayback {
             let limit = DIRECT_DEADLINE.min(Duration::from_millis(
                 self.shared.ctx().cfg.request_timeout_ms,
             ));
-            match tokio::time::timeout(limit, self.resolve_target(request)).await {
+            match tokio::time::timeout(limit, self.resolve_within(request, limit)).await {
                 Ok(result) => result,
-                Err(_) => Err(TwError::with_message(
-                    code::TIMEOUT,
-                    "direct playback took too long",
-                )),
+                Err(_) => Err(timed_out()),
             }
         })
     }
@@ -630,46 +730,54 @@ http://{host}/media/audio_only.m3u8\n"
 
     /// A stand-in for the whole service: token requests, usher playlists and clip tokens.
     pub(crate) fn twitch(claims: &'static str) -> Mock {
-        Mock::start(move |request: &Recorded| {
-            let host = request.header("host").unwrap_or("").to_string();
-            match (request.method.as_str(), request.path()) {
-                ("POST", "/gql") => {
-                    let body = request.json();
-                    match body["operationName"].as_str() {
-                        Some("PlaybackAccessToken") => {
-                            token_answer(body["variables"]["isVod"] == true, claims)
-                        }
-                        Some("VideoAccessToken_Clip") => {
-                            let data = json!({"clip": {
-                                "playbackAccessToken": {"value": claims, "signature": "signature-abc"},
-                                "videoQualities": [
-                                    {"frameRate": 30, "quality": "480", "sourceURL": format!("http://{host}/clips/a-480.mp4")},
-                                    {"frameRate": 60, "quality": "720", "sourceURL": format!("http://{host}/clips/a-720.mp4")},
-                                    {"frameRate": 0, "quality": "360", "sourceURL": ""},
-                                ],
-                            }});
-                            Answer::json(200, &json!({"data": data}))
-                        }
-                        _ => Answer::json(400, &json!({"error": "Bad Request"})),
+        Mock::start(move |request: &Recorded| answer(request, claims))
+    }
+
+    /// What the service answers to `request`, naming its media on the host that was asked.
+    pub(crate) fn answer(request: &Recorded, claims: &str) -> Answer {
+        answer_from(request, claims, request.header("host").unwrap_or(""))
+    }
+
+    /// [`answer`], with the media on `media` (`host:port`).
+    pub(crate) fn answer_from(request: &Recorded, claims: &str, media: &str) -> Answer {
+        match (request.method.as_str(), request.path()) {
+            ("POST", "/gql") => {
+                let body = request.json();
+                match body["operationName"].as_str() {
+                    Some("PlaybackAccessToken") => {
+                        token_answer(body["variables"]["isVod"] == true, claims)
                     }
+                    Some("VideoAccessToken_Clip") => {
+                        let data = json!({"clip": {
+                            "playbackAccessToken": {"value": claims, "signature": "signature-abc"},
+                            "videoQualities": [
+                                {"frameRate": 30, "quality": "480", "sourceURL": format!("http://{media}/clips/a-480.mp4")},
+                                {"frameRate": 60, "quality": "720", "sourceURL": format!("http://{media}/clips/a-720.mp4")},
+                                {"frameRate": 0, "quality": "360", "sourceURL": ""},
+                            ],
+                        }});
+                        Answer::json(200, &json!({"data": data}))
+                    }
+                    _ => Answer::json(400, &json!({"error": "Bad Request"})),
                 }
-                ("GET", path)
-                    if path.starts_with("/usher/api/v2/channel/hls/")
-                        || path.starts_with("/usher/vod/v2/") =>
-                {
-                    Answer::text(200, "application/vnd.apple.mpegurl", &master(&host))
-                }
-                _ => Answer::text(404, "text/plain", ""),
             }
-        })
+            ("GET", path)
+                if path.starts_with("/usher/api/v2/channel/hls/")
+                    || path.starts_with("/usher/vod/v2/") =>
+            {
+                Answer::text(200, "application/vnd.apple.mpegurl", &master(media))
+            }
+            _ => Answer::text(404, "text/plain", ""),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fake_service::{CLAIMS, SESSION_ADDRESS, token_answer, twitch};
+    use super::fake_service::{CLAIMS, SESSION_ADDRESS, answer, token_answer, twitch};
     use super::*;
     use crate::test_server::{Mock, Recorded, Reply as Answer};
+    use crate::web_session::Dropped;
 
     const EXPIRES_MS: u64 = 4_102_444_800_000;
 
@@ -1066,5 +1174,314 @@ mod tests {
         let error = blocked.resolve(&live("some")).await.unwrap_err();
         assert_eq!(error.code, code::BLOCKED);
         assert_eq!(mock.count(), 0, "a blocked host is never contacted");
+    }
+
+    /// Shaped like a real web session token (30 letters and digits), and not one.
+    const WEB_TOKEN: &str = "websessiontoken0123456789abcde";
+
+    /// An account signed in as 42 that holds [`WEB_TOKEN`].
+    fn linked_account() -> Arc<AuthManager> {
+        let account = AuthManager::new();
+        let record =
+            json!({"v": 1, "clientId": "abc123", "accessToken": "account-access", "userId": "42"});
+        assert!(account.import_record(&record, "abc123"));
+        let stored = json!({"v": 1, "token": WEB_TOKEN, "userId": "42"});
+        web_session::restore(&account, &stored).unwrap();
+        account
+    }
+
+    /// [`twitch`], except that a request carrying a session is answered by `with_session`.
+    fn twitch_but(with_session: impl Fn(&Recorded) -> Answer + Send + 'static) -> Mock {
+        Mock::start(move |request: &Recorded| {
+            if request.header("authorization").is_some() {
+                with_session(request)
+            } else {
+                answer(request, CLAIMS)
+            }
+        })
+    }
+
+    fn session_warnings(source: &ResolvedPlaybackSource) -> Vec<&str> {
+        source
+            .recovery_metadata
+            .warnings
+            .iter()
+            .map(String::as_str)
+            .filter(|warning| warning.starts_with("web_session"))
+            .collect()
+    }
+
+    /// The token is nowhere in what the service received but the `Authorization` header of the
+    /// requests to the GraphQL path.
+    fn assert_token_only_on_the_token_requests(requests: &[Recorded]) {
+        for recorded in requests {
+            let path = recorded.path();
+            assert!(!recorded.target.contains(WEB_TOKEN), "{path}");
+            assert!(!recorded.body.contains(WEB_TOKEN), "{path}");
+            for (name, value) in &recorded.headers {
+                if value.contains(WEB_TOKEN) {
+                    assert_eq!((path, name.as_str()), ("/gql", "authorization"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_web_session_goes_on_the_token_request_and_nowhere_else() {
+        let mock = twitch(CLAIMS);
+        let shared = shared_for(&mock);
+        let account = linked_account();
+        let provider = provider(&shared).with_account(account.clone());
+        for target in [
+            ResolveTarget::Live("somechannel".to_string()),
+            ResolveTarget::Vod("55".to_string()),
+            ResolveTarget::Clip("SlugName-1".to_string()),
+        ] {
+            let source = provider.resolve(&request(target)).await.unwrap();
+            assert!(session_warnings(&source).is_empty());
+            assert_eq!(source.recovery_metadata.attempts, 1);
+            assert!(!serde_json::to_string(&source).unwrap().contains(WEB_TOKEN));
+        }
+        let seen = mock.requests();
+        assert_eq!(seen.len(), 5);
+        let expected = format!("OAuth {WEB_TOKEN}");
+        for recorded in &seen {
+            let sent = recorded.header("authorization");
+            match recorded.path() {
+                "/gql" => assert_eq!(sent, Some(expected.as_str())),
+                path => assert_eq!(sent, None, "{path}"),
+            }
+        }
+        assert_token_only_on_the_token_requests(&seen);
+        assert!(account.take_web_dropped().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_web_session_is_dropped_and_playback_goes_on_without_it() {
+        for (status, body) in [
+            (
+                401,
+                json!({"error": "Unauthorized", "message": "The \"Authorization\" token is invalid."}),
+            ),
+            (200, json!({"errors": [{"message": "unauthenticated"}]})),
+        ] {
+            let mock = twitch_but(move |_| Answer::json(status, &body));
+            let shared = shared_for(&mock);
+            let account = linked_account();
+            let provider = provider(&shared).with_account(account.clone());
+            let source = provider.resolve(&live("somechannel")).await.unwrap();
+            assert_eq!(session_warnings(&source), ["web_session_rejected"]);
+            assert_eq!(source.recovery_metadata.attempts, 2);
+            assert!(account.web_session_token().is_none(), "{status}");
+            assert_eq!(account.take_web_dropped(), Some(Dropped::Rejected));
+            let seen = mock.requests();
+            assert_eq!(
+                seen.len(),
+                3,
+                "refused, then the anonymous token and playlist"
+            );
+            assert!(seen[0].header("authorization").is_some());
+            assert_anonymous(&seen[1..]);
+            assert_token_only_on_the_token_requests(&seen);
+            // Gone for good: the next resolve is anonymous from the start.
+            let source = provider.resolve(&live("somechannel")).await.unwrap();
+            assert!(session_warnings(&source).is_empty());
+            assert_anonymous(&mock.requests()[3..]);
+        }
+    }
+
+    #[tokio::test]
+    async fn other_failures_with_the_web_session_fall_back_once_and_keep_it() {
+        let region = r#"{"expires":4102444800,"geoblock_reason":"region"}"#;
+        for (status, body, failed) in [
+            (
+                200,
+                json!({"errors": [{"message": "failed integrity check"}]}),
+                code::INTEGRITY_REQUIRED,
+            ),
+            (
+                401,
+                json!({"message": "failed integrity check"}),
+                code::INTEGRITY_REQUIRED,
+            ),
+            (403, json!({"message": "no"}), code::FORBIDDEN),
+            (429, json!({"message": "slow down"}), code::RATE_LIMITED),
+            (500, json!({"message": "boom"}), code::SERVER_ERROR),
+            (
+                200,
+                json!({"data": {"streamPlaybackAccessToken": {"value": "x"}}}),
+                code::MALFORMED,
+            ),
+            (
+                200,
+                json!({"data": {"streamPlaybackAccessToken": {"value": region, "signature": "s"}}}),
+                code::FORBIDDEN,
+            ),
+        ] {
+            let mock = twitch_but(move |_| Answer::json(status, &body));
+            let shared = shared_for(&mock);
+            let account = linked_account();
+            let source = provider(&shared)
+                .with_account(account.clone())
+                .resolve(&live("somechannel"))
+                .await
+                .unwrap();
+            assert_eq!(
+                session_warnings(&source),
+                [format!("web_session_failed:{failed}")]
+            );
+            assert!(account.web_session_token().is_some(), "{failed}");
+            assert!(account.take_web_dropped().is_none());
+            assert_eq!(mock.count(), 3, "{failed}: once with it, once without");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_usher_service_refusing_does_not_drop_the_web_session() {
+        const LINKED_CLAIMS: &str = r#"{"expires":4102444800,"channel":"linked"}"#;
+        let mock = Mock::start(|request: &Recorded| {
+            if request.header("authorization").is_some() {
+                token_answer(false, LINKED_CLAIMS)
+            } else if request.query_value("token").as_deref() == Some(LINKED_CLAIMS) {
+                Answer::json(401, &json!([{"error": "unauthorized"}]))
+            } else {
+                answer(request, CLAIMS)
+            }
+        });
+        let shared = shared_for(&mock);
+        let account = linked_account();
+        let source = provider(&shared)
+            .with_account(account.clone())
+            .resolve(&live("somechannel"))
+            .await
+            .unwrap();
+        assert_eq!(
+            session_warnings(&source),
+            ["web_session_failed:unauthorized"]
+        );
+        assert!(account.web_session_token().is_some());
+        assert!(account.take_web_dropped().is_none());
+        assert_eq!(mock.count(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_answer_about_the_target_is_not_asked_again_without_the_web_session() {
+        let unknown = Mock::start(|_: &Recorded| {
+            Answer::json(200, &json!({"data": {"streamPlaybackAccessToken": null}}))
+        });
+        let offline = Mock::start(|request: &Recorded| {
+            if request.method == "POST" {
+                token_answer(false, CLAIMS)
+            } else {
+                Answer::json(404, &json!([{"error": "Can not find channel"}]))
+            }
+        });
+        for (mock, requests) in [(&unknown, 1), (&offline, 2)] {
+            let shared = shared_for(mock);
+            let account = linked_account();
+            let error = provider(&shared)
+                .with_account(account.clone())
+                .resolve(&live("quiet"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, code::NOT_FOUND);
+            assert_eq!(mock.count(), requests);
+            assert!(account.web_session_token().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn when_both_attempts_fail_the_answer_is_the_anonymous_ones() {
+        let mock = Mock::start(|request: &Recorded| {
+            if request.header("authorization").is_some() {
+                Answer::json(403, &json!({"message": "no"}))
+            } else {
+                Answer::json(500, &json!({"message": "boom"}))
+            }
+        });
+        let shared = shared_for(&mock);
+        let error = provider(&shared)
+            .with_account(linked_account())
+            .resolve(&live("somechannel"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code::SERVER_ERROR);
+        assert!(!error.to_json().to_string().contains(WEB_TOKEN));
+        assert_eq!(mock.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_hung_attempt_with_the_web_session_leaves_time_for_the_anonymous_one() {
+        // The server takes one request at a time, so the anonymous request is served only after
+        // the hung one: past the half the session attempt gets, inside the whole limit.
+        let mock = twitch_but(|_| {
+            std::thread::sleep(Duration::from_millis(1_300));
+            Answer::json(200, &json!({}))
+        });
+        let shared = shared_for(&mock);
+        shared
+            .configure(&json!({"requestTimeoutMs": 2_000}))
+            .unwrap();
+        let account = linked_account();
+        let source = provider(&shared)
+            .with_account(account.clone())
+            .resolve(&live("somechannel"))
+            .await
+            .unwrap();
+        assert_eq!(session_warnings(&source), ["web_session_failed:timeout"]);
+        assert!(account.web_session_token().is_some());
+    }
+
+    /// What the service received, with the usher request's random cache buster masked.
+    fn received(requests: &[Recorded]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|recorded| {
+                let query: Vec<(String, String)> = recorded
+                    .query()
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let value = if key == "p" { "*".to_string() } else { value };
+                        (key, value)
+                    })
+                    .collect();
+                format!(
+                    "{} {} {query:?} {:?} {}",
+                    recorded.method,
+                    recorded.path(),
+                    recorded.headers,
+                    recorded.body
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn with_the_option_off_the_requests_are_exactly_the_anonymous_ones() {
+        let mock = twitch(CLAIMS);
+        let shared = shared_for(&mock);
+        let targets = || {
+            [
+                ResolveTarget::Live("somechannel".to_string()),
+                ResolveTarget::Vod("55".to_string()),
+                ResolveTarget::Clip("SlugName-1".to_string()),
+            ]
+        };
+        // A provider that knows no account, and one whose account let go of its web session.
+        let without = provider(&shared);
+        for target in targets() {
+            without.resolve(&request(target)).await.unwrap();
+        }
+        let count = mock.count();
+        let account = linked_account();
+        account.remove_web_session();
+        let off = provider(&shared).with_account(account);
+        for target in targets() {
+            off.resolve(&request(target)).await.unwrap();
+        }
+        let seen = mock.requests();
+        let (first, second) = seen.split_at(count);
+        assert_eq!(received(first), received(second));
+        assert_anonymous(&seen);
     }
 }

@@ -14,6 +14,7 @@ use crate::error::{TwError, TwResult, code, malformed};
 use crate::net::{join_base, map_reqwest_error, parse_json_body, read_limited, status_error};
 use crate::notifier::EventNotifier;
 use crate::util::{ct_eq, lock, now_ms, random_bytes};
+use crate::web_session::{Dropped, WebSession, not_signed_in};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
@@ -89,6 +90,28 @@ struct Inner {
     device: Option<DeviceFlow>,
     pkce: Option<PkceFlow>,
     dirty: Dirty,
+    /// The twitch.tv web session the user opted into (`web_session.rs`).
+    web: Option<WebSession>,
+    /// Why the last web session was dropped, until the host was told.
+    web_dropped: Option<Dropped>,
+}
+
+impl Inner {
+    fn drop_web(&mut self, why: Dropped) {
+        if self.web.take().is_some() {
+            self.web_dropped = Some(why);
+        }
+    }
+
+    /// A web session never outlives the account it was linked for.
+    fn drop_foreign_web(&mut self) {
+        let user_id = &self.session.user_id;
+        let foreign =
+            !user_id.is_empty() && self.web.as_ref().is_some_and(|web| web.user_id != *user_id);
+        if foreign {
+            self.drop_web(Dropped::AccountChanged);
+        }
+    }
 }
 
 pub struct AuthManager {
@@ -353,11 +376,30 @@ impl AuthManager {
             scopes: record.get("scopes").map(scopes_from).unwrap_or_default(),
             client_id: client_id.to_string(),
         };
-        lock(&self.inner).session = session;
+        let mut inner = lock(&self.inner);
+        inner.session = session;
+        inner.drop_foreign_web();
         true
     }
 
+    /// The tokens of a refresh: the account stays the one it was.
     fn set_tokens(&self, body: &Value, client_id: &str, now: u64) -> TwResult<()> {
+        self.store_tokens(body, client_id, now, false)
+    }
+
+    /// The tokens of a new sign-in. Whose they are is unknown until they are validated, so
+    /// nothing of the previous account stays beside them.
+    fn set_login_tokens(&self, body: &Value, client_id: &str, now: u64) -> TwResult<()> {
+        self.store_tokens(body, client_id, now, true)
+    }
+
+    fn store_tokens(
+        &self,
+        body: &Value,
+        client_id: &str,
+        now: u64,
+        new_login: bool,
+    ) -> TwResult<()> {
         let access = body
             .get("access_token")
             .and_then(Value::as_str)
@@ -370,6 +412,9 @@ impl AuthManager {
         let expires_in = body.get("expires_in").and_then(Value::as_u64);
         let scopes = body.get("scope").map(scopes_from).unwrap_or_default();
         let mut inner = lock(&self.inner);
+        if new_login {
+            inner.session = Session::default();
+        }
         {
             let session = &mut inner.session;
             session.access = Some(Secret::new(access));
@@ -395,9 +440,60 @@ impl AuthManager {
         inner.session = Session::default();
         inner.device = None;
         inner.pkce = None;
+        inner.drop_web(Dropped::AccountChanged);
         inner.dirty = Dirty::Cleared;
         drop(inner);
         self.notify();
+    }
+
+    // -------------------------------------------------------------------- web session
+
+    /// The web session token, only while the account it was linked for is the signed-in one.
+    pub(crate) fn web_session_token(&self) -> Option<Secret> {
+        let inner = lock(&self.inner);
+        let web = inner.web.as_ref()?;
+        (inner.session.access.is_some() && inner.session.user_id == web.user_id)
+            .then(|| web.token.clone())
+    }
+
+    /// Keeps `web` for the signed-in account, and refuses it when there is none or when it
+    /// belongs to another one.
+    pub(crate) fn keep_web_session(&self, web: WebSession) -> TwResult<()> {
+        let mut inner = lock(&self.inner);
+        if inner.session.access.is_none() || inner.session.user_id.is_empty() {
+            return Err(not_signed_in());
+        }
+        if inner.session.user_id != web.user_id {
+            return Err(TwError::with_message(
+                code::ACCOUNT_MISMATCH,
+                "that is not the account signed in to Fushi",
+            ));
+        }
+        inner.web = Some(web);
+        inner.web_dropped = None;
+        Ok(())
+    }
+
+    /// Lets go of the web session because the user switched it off.
+    pub(crate) fn remove_web_session(&self) {
+        lock(&self.inner).drop_web(Dropped::Removed);
+    }
+
+    /// Lets go of the web session Twitch refused, unless another one replaced it meanwhile.
+    pub(crate) fn reject_web_session(&self, refused: &Secret) {
+        let mut inner = lock(&self.inner);
+        let held = inner
+            .web
+            .as_ref()
+            .is_some_and(|web| web.token.expose() == refused.expose());
+        if held {
+            inner.drop_web(Dropped::Rejected);
+        }
+    }
+
+    /// Why a web session was dropped since the last call, if one was.
+    pub(crate) fn take_web_dropped(&self) -> Option<Dropped> {
+        lock(&self.inner).web_dropped.take()
     }
 
     // ---------------------------------------------------------------- device code flow
@@ -577,7 +673,7 @@ impl AuthManager {
 
     async fn finish_login(&self, ctx: &Ctx, tokens: &Value) -> TwResult<Value> {
         let client_id = ctx.client_id()?.to_string();
-        self.set_tokens(tokens, &client_id, now_ms())?;
+        self.set_login_tokens(tokens, &client_id, now_ms())?;
         match self.validate(ctx).await {
             Ok(status) => {
                 lock(&self.inner).dirty = Dirty::Updated;
@@ -643,6 +739,7 @@ impl AuthManager {
             if let Some(seconds) = body.get("expires_in").and_then(Value::as_u64) {
                 session.expires_at_ms = now_ms().saturating_add(seconds.saturating_mul(1000));
             }
+            inner.drop_foreign_web();
         }
         Ok(self.status())
     }
@@ -1059,6 +1156,113 @@ mod tests {
         let manager = AuthManager::new();
         let error = manager.device_poll(&ctx()).await.unwrap_err();
         assert_eq!(error.code, code::NO_PENDING_FLOW);
+    }
+
+    /// A signed-in manager whose account is `user_id`, with a web session of the same account.
+    fn with_web_session(user_id: &str) -> Arc<AuthManager> {
+        let manager = AuthManager::new();
+        let record = json!({
+            "v": RECORD_VERSION,
+            "clientId": "c",
+            "accessToken": "a",
+            "userId": user_id,
+        });
+        assert!(manager.import_record(&record, "c"));
+        manager.keep_web_session(web_session_of(user_id)).unwrap();
+        manager
+    }
+
+    fn web_session_of(user_id: &str) -> WebSession {
+        WebSession {
+            token: Secret::new(format!("web-token-{user_id}")),
+            user_id: user_id.to_string(),
+            login: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_web_session_is_kept_only_for_the_signed_in_account() {
+        let manager = AuthManager::new();
+        let refused = manager.keep_web_session(web_session_of("42")).unwrap_err();
+        assert_eq!(refused.code, code::AUTHORIZATION_REQUIRED);
+        let manager = with_web_session("42");
+        let refused = manager.keep_web_session(web_session_of("43")).unwrap_err();
+        assert_eq!(refused.code, code::ACCOUNT_MISMATCH);
+        assert_eq!(
+            manager.web_session_token().unwrap().expose(),
+            "web-token-42",
+            "a refused one does not replace the one held"
+        );
+        assert!(manager.take_web_dropped().is_none());
+    }
+
+    #[test]
+    fn a_web_session_goes_with_its_account() {
+        // Signing out.
+        let manager = with_web_session("42");
+        manager.clear_session();
+        assert!(manager.web_session_token().is_none());
+        assert_eq!(manager.take_web_dropped(), Some(Dropped::AccountChanged));
+        assert!(manager.take_web_dropped().is_none(), "reported once");
+
+        // Another account's record replaces this one.
+        let manager = with_web_session("42");
+        let record =
+            json!({"v": RECORD_VERSION, "clientId": "c", "accessToken": "b", "userId": "43"});
+        assert!(manager.import_record(&record, "c"));
+        assert!(manager.web_session_token().is_none());
+        assert_eq!(manager.take_web_dropped(), Some(Dropped::AccountChanged));
+
+        // The same account's record keeps it.
+        let manager = with_web_session("42");
+        let record =
+            json!({"v": RECORD_VERSION, "clientId": "c", "accessToken": "b", "userId": "42"});
+        assert!(manager.import_record(&record, "c"));
+        assert!(manager.web_session_token().is_some());
+        assert!(manager.take_web_dropped().is_none());
+
+        // Switching it off.
+        manager.remove_web_session();
+        assert!(manager.web_session_token().is_none());
+        assert_eq!(manager.take_web_dropped(), Some(Dropped::Removed));
+        manager.remove_web_session();
+        assert!(manager.take_web_dropped().is_none(), "there was none left");
+    }
+
+    #[test]
+    fn a_new_sign_in_never_stands_beside_the_previous_account() {
+        let manager = with_web_session("42");
+        manager
+            .set_login_tokens(&json!({"access_token": "new"}), "c", 1)
+            .unwrap();
+        let record = manager.export_record().unwrap();
+        assert_eq!(record["userId"], "", "unknown until validated");
+        assert_eq!(record["refreshToken"], Value::Null);
+        assert!(manager.web_session_token().is_none());
+
+        // A token answer that is not one leaves the session as it was.
+        let manager = with_web_session("42");
+        manager.set_login_tokens(&json!({}), "c", 1).unwrap_err();
+        assert_eq!(manager.user_id().as_deref(), Some("42"));
+        assert!(manager.web_session_token().is_some());
+
+        // A refresh keeps the account, and the web session with it.
+        manager
+            .set_tokens(&json!({"access_token": "b"}), "c", 2)
+            .unwrap();
+        assert!(manager.web_session_token().is_some());
+    }
+
+    #[test]
+    fn only_the_refused_web_session_is_dropped() {
+        let manager = with_web_session("42");
+        manager.reject_web_session(&Secret::new("an-older-token"));
+        assert!(manager.web_session_token().is_some());
+        let held = manager.web_session_token().unwrap();
+        manager.reject_web_session(&held);
+        assert!(manager.web_session_token().is_none());
+        assert_eq!(manager.take_web_dropped(), Some(Dropped::Rejected));
+        assert!(!format!("{held:?}").contains("web-token"));
     }
 
     #[tokio::test]

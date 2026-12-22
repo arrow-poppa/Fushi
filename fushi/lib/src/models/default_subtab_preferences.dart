@@ -131,6 +131,11 @@ VideoLibrarySection resolveVideoInitialSection({
         ? VideoLibrarySection.stremio
         : fallback;
   }
+  if (mode == kSubtabGroupTwitch) {
+    return selectable.contains(VideoLibrarySection.twitch)
+        ? VideoLibrarySection.twitch
+        : fallback;
+  }
   if (mode == kSubtabGroupOnline) {
     return _firstVideoInGroup(selectable, LibrarySectionGroup.online) ??
         fallback;

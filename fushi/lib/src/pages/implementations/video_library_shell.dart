@@ -248,6 +248,11 @@ class _VideoLibraryShellState extends State<VideoLibraryShell> {
           ? VideoLibrarySection.stremio
           : VideoLibrarySection.home;
     }
+    if (token == kSubtabGroupTwitch) {
+      return isTwitchSourcesAvailable
+          ? VideoLibrarySection.twitch
+          : VideoLibrarySection.home;
+    }
     if (token == kSubtabGroupOnline) {
       if (StoreRestrictedCapability.externalDiscovery.isAvailable) {
         return VideoLibrarySection.discover;

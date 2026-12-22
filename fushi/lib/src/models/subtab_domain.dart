@@ -18,6 +18,7 @@ enum SubtabDomain {
 const String kSubtabModeLastUsed = 'last_used';
 const String kSubtabGroupLibrary = 'library';
 const String kSubtabGroupStremio = 'stremio';
+const String kSubtabGroupTwitch = 'twitch';
 const String kSubtabGroupOnline = 'online';
 
 const String kSubtabBrowseDiscover = 'discover';

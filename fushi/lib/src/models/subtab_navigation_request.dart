@@ -16,7 +16,7 @@ class SubtabNavigationRequest {
   final SubtabDomain domain;
 
   /// Domain token such as [kSubtabGroupLibrary], [kSubtabGroupStremio],
-  /// [kSubtabGroupOnline], or [kSubtabWebBrowse].
+  /// [kSubtabGroupTwitch], [kSubtabGroupOnline], or [kSubtabWebBrowse].
   final String subtab;
 
   /// Monotonically increasing sequence number so repeated requests remain

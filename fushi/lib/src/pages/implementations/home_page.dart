@@ -83,6 +83,8 @@ import 'package:fushi_engine/media/video/acquisition/video_acquisition_service.d
 import 'package:fushi_engine/media/video/download/video_discovery_submit.dart';
 import 'package:fushi/src/media/video/stremio/stremio_gate.dart'
     show isStremioSourcesAvailable;
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart'
+    show isTwitchSourcesAvailable;
 import 'package:fushi/src/media/video/video_library_section.dart';
 import 'package:fushi/src/models/default_subtab_preferences.dart';
 import 'package:fushi/src/models/store_compliance.dart';
@@ -4610,6 +4612,7 @@ class _HomePageState extends BasePageState<HomePage>
       VideoLibrarySection.allVideos,
       VideoLibrarySection.mediaServers,
       if (isStremioSourcesAvailable) VideoLibrarySection.stremio,
+      if (isTwitchSourcesAvailable) VideoLibrarySection.twitch,
       if (StoreRestrictedCapability.externalDiscovery.isAvailable)
         VideoLibrarySection.discover,
       if (online) VideoLibrarySection.onlineSources,

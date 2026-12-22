@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/media/discovery/user_server_discovery_view.dart';
 import 'package:fushi/src/media/video/stremio/stremio_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/models/app_model.dart';
 import 'package:fushi/src/models/default_subtab_preferences.dart';
 import 'package:fushi/src/models/home_tab.dart';
@@ -109,6 +110,10 @@ SettingsSection buildDefaultSubtabsSection() {
           const SettingsSegmentOption<String>(
             value: kSubtabGroupStremio,
             label: 'Stremio',
+          ),
+          const SettingsSegmentOption<String>(
+            value: kSubtabGroupTwitch,
+            label: 'Twitch',
           ),
           SettingsSegmentOption<String>(
             value: kSubtabGroupOnline,
@@ -294,6 +299,11 @@ List<SettingsSegmentOption<String>> _videoSubtabOptions(AppModel appModel) {
       const SettingsSegmentOption<String>(
         value: kSubtabGroupStremio,
         label: 'Stremio',
+      ),
+    if (isTwitchSourcesAvailable)
+      const SettingsSegmentOption<String>(
+        value: kSubtabGroupTwitch,
+        label: 'Twitch',
       ),
     if (hasOnline)
       SettingsSegmentOption<String>(

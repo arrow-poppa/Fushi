@@ -263,16 +263,25 @@ jobs:
           lib/src/pages/implementations/game_shared.dart lib/src/pages/implementations/library_layout/apple/apple_library_layout.dart
           lib/src/pages/implementations/music/music_library_page.dart lib/src/media/video/video_library_section.dart
           lib/src/settings/settings_schema_services.dart lib/main.dart test/media/video/twitch test/design_preview/twitch_feed_preview.dart
+          lib/src/models/default_subtab_preferences.dart lib/src/settings/settings_schema_navigation.dart
+          lib/src/pages/implementations/home_page.dart test/pages/video_library_shell_twitch_test.dart
       - name: Test multilingual lookup, moderation, replay and shell
         working-directory: fushi
         run: >
           flutter test --no-pub --reporter expanded test/media/video/twitch
           test/lookup/{latin_word_lookup,hyphenated_compound_lookup}_test.dart
           test/media/video/{strm_stream_launch,subtitle_lookup_term,subtitle_transcript_text,video_live_chat_panel,youtube_live_chat_replay}_test.dart
-          test/pages/video_library_shell_test.dart
+          test/pages/video_library_shell_test.dart test/pages/video_library_shell_twitch_test.dart
+          test/pages/default_subtab_shells_test.dart test/models/default_subtab_preferences_test.dart
           test/ai/app_model_ai_fallback_test.dart
           test/media/{media_cover_write_guard,cover_write_sink_bug_2496_guard}_test.dart
           test/media/video/{online/anime_source_library,media_server/media_server_library,scraper/cover_scraper_service}_test.dart
+      - name: Test the Twitch section in a build that has Twitch
+        if: ${{ !cancelled() }}
+        working-directory: fushi
+        run: >
+          flutter test --no-pub --reporter expanded --dart-define=FUSHI_TWITCH=true
+          test/pages/video_library_shell_twitch_test.dart
       - name: Verify store, design, FFI and dependency guards
         if: ${{ !cancelled() }}
         working-directory: fushi

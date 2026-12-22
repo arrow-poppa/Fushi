@@ -47,18 +47,32 @@ const String kTwitchStartTabKey = 'twitch.start_tab.v1';
 
 /// How live Twitch streams are played.
 ///
-/// [officialPlayer] is the default: streams play inside Twitch's official
-/// embedded player without contacting any third-party proxy. [proxyPreset] and
-/// [customEndpoint] are opt-in and resolve HLS in the native Rust core for
-/// playback in Fushi's libmpv player, falling back to [officialPlayer] when
-/// resolution fails.
-enum TwitchPlaybackSource { officialPlayer, proxyPreset, customEndpoint }
+/// [automatic] is the default: streams play in Fushi's libmpv player via the
+/// native Rust `CustomEndpointResolver` trying the user's preferred preset (or
+/// last working preset) first and failing over quickly through built-in proxy
+/// presets, falling back to Twitch's official embedded player only when every
+/// proxy fails. [proxyPreset] is preserved for stored Round 1 preferences and
+/// behaves like [automatic] with the chosen preset first. [customEndpoint]
+/// plays through user-configured HTTPS profiles in libmpv. [officialPlayer]
+/// opens Twitch's official embedded player directly without contacting a proxy.
+enum TwitchPlaybackSource {
+  automatic,
+  proxyPreset,
+  customEndpoint,
+  officialPlayer,
+}
 
 /// `String`, one of [TwitchPlaybackSource.values] by name.
 const String kTwitchPlaybackSourceKey = 'twitch.playback_source.v1';
 
-/// `String`, selected built-in proxy preset id (`kTwitchProxyPresets`).
+/// `String`, optional preferred built-in proxy preset id (`kTwitchProxyPresets`),
+/// or empty string (`kTwitchProxyPresetAutoId`) for automatic order.
 const String kTwitchProxyPresetKey = 'twitch.proxy_preset.v1';
+
+/// `String`, last built-in proxy preset id that resolved cleanly in automatic
+/// failover, tried first on subsequent launches when no preset is pinned.
+const String kTwitchLastWorkingProxyPresetKey =
+    'twitch.last_working_proxy_preset.v1';
 
 /// `String`, one of [kTwitchLatencyProfiles].
 const String kTwitchLatencyProfileKey = 'twitch.latency_profile.v1';
@@ -103,6 +117,7 @@ const List<String> kTwitchPrefKeys = <String>[
   kTwitchStartTabKey,
   kTwitchPlaybackSourceKey,
   kTwitchProxyPresetKey,
+  kTwitchLastWorkingProxyPresetKey,
   kTwitchLatencyProfileKey,
   kTwitchEventTransportKey,
   kTwitchPolicyKey,
@@ -131,8 +146,9 @@ final class TwitchPrefsData {
     this.active = kTwitchActiveDefault,
     this.startTab = TwitchFeedTab.live,
     this.feedLanguages = const <String>[],
-    this.playbackSource = TwitchPlaybackSource.officialPlayer,
-    this.proxyPresetId = kDefaultTwitchProxyPresetId,
+    this.playbackSource = TwitchPlaybackSource.automatic,
+    this.proxyPresetId = kTwitchProxyPresetAutoId,
+    this.lastWorkingProxyPresetId = '',
     this.latencyProfile = kTwitchLatencyStandard,
     this.eventTransport = kTwitchTransportAuto,
     this.policy = const TwitchEndpointPolicy(),
@@ -145,6 +161,7 @@ final class TwitchPrefsData {
   final List<String> feedLanguages;
   final TwitchPlaybackSource playbackSource;
   final String proxyPresetId;
+  final String lastWorkingProxyPresetId;
   final String latencyProfile;
   final String eventTransport;
   final TwitchEndpointPolicy policy;
@@ -233,11 +250,17 @@ TwitchPrefsData decodeTwitchPrefs(
           raw[kTwitchPlaybackSourceKey],
           fallback: '',
         )] ??
-        TwitchPlaybackSource.officialPlayer,
-    proxyPresetId: sanitizeTwitchProxyPresetId(
+        TwitchPlaybackSource.automatic,
+    proxyPresetId: sanitizeOptionalTwitchProxyPresetId(
       decodeTwitchString(
         raw[kTwitchProxyPresetKey],
-        fallback: kDefaultTwitchProxyPresetId,
+        fallback: kTwitchProxyPresetAutoId,
+      ),
+    ),
+    lastWorkingProxyPresetId: sanitizeOptionalTwitchProxyPresetId(
+      decodeTwitchString(
+        raw[kTwitchLastWorkingProxyPresetKey],
+        fallback: '',
       ),
     ),
     latencyProfile: sanitizeTwitchLatencyProfile(
@@ -265,6 +288,9 @@ Map<String, String> encodeTwitchPrefs(TwitchPrefsData data) => <String, String>{
   kTwitchFeedLanguagesKey: encodeTwitchLanguages(data.feedLanguages),
   kTwitchPlaybackSourceKey: encodeTwitchString(data.playbackSource.name),
   kTwitchProxyPresetKey: encodeTwitchString(data.proxyPresetId),
+  kTwitchLastWorkingProxyPresetKey: encodeTwitchString(
+    data.lastWorkingProxyPresetId,
+  ),
   kTwitchLatencyProfileKey: encodeTwitchString(data.latencyProfile),
   kTwitchEventTransportKey: encodeTwitchString(data.eventTransport),
   kTwitchPolicyKey: data.policy.encode(),
@@ -332,15 +358,23 @@ class TwitchPrefsStore extends ChangeNotifier {
   /// every language.**
   List<String> get feedLanguages => _data.feedLanguages;
 
-  /// How live channels are played (default: official Twitch player).
+  /// How live channels are played (default: automatic libmpv via proxy).
   TwitchPlaybackSource get playbackSource => _data.playbackSource;
 
-  /// Selected built-in third-party proxy preset identifier.
+  /// Optional preferred built-in third-party proxy preset identifier (empty =
+  /// automatic order).
   String get proxyPresetId => _data.proxyPresetId;
 
-  /// Selected built-in proxy preset metadata.
-  TwitchProxyPreset get selectedProxyPreset =>
-      twitchProxyPresetById(_data.proxyPresetId) ?? kTwitchProxyPresets.first;
+  /// Preferred built-in proxy preset metadata, or null for automatic order.
+  TwitchProxyPreset? get selectedProxyPreset =>
+      twitchProxyPresetById(_data.proxyPresetId);
+
+  /// Last built-in proxy preset id that succeeded, or empty string if none yet.
+  String get lastWorkingProxyPresetId => _data.lastWorkingProxyPresetId;
+
+  /// Metadata for the last working proxy preset, or null.
+  TwitchProxyPreset? get lastWorkingProxyPreset =>
+      twitchProxyPresetById(_data.lastWorkingProxyPresetId);
 
   /// `standard`, `low_latency` or `low_bandwidth`.
   String get latencyProfile => _data.latencyProfile;
@@ -443,11 +477,22 @@ class TwitchPrefsStore extends ChangeNotifier {
   }
 
   Future<void> setProxyPresetId(String id) {
-    final String next = sanitizeTwitchProxyPresetId(id);
+    final String next = sanitizeOptionalTwitchProxyPresetId(id);
     if (!_loaded) return load().then((_) => setProxyPresetId(next));
     if (next == _data.proxyPresetId) return Future<void>.value();
     _data = _copy(proxyPresetId: next);
     return _changed(kTwitchProxyPresetKey, encodeTwitchString(next));
+  }
+
+  Future<void> setLastWorkingProxyPresetId(String id) {
+    final String next = sanitizeOptionalTwitchProxyPresetId(id);
+    if (!_loaded) return load().then((_) => setLastWorkingProxyPresetId(next));
+    if (next == _data.lastWorkingProxyPresetId) return Future<void>.value();
+    _data = _copy(lastWorkingProxyPresetId: next);
+    return _changed(
+      kTwitchLastWorkingProxyPresetKey,
+      encodeTwitchString(next),
+    );
   }
 
   Future<void> setLatencyProfile(String value) {
@@ -490,6 +535,7 @@ class TwitchPrefsStore extends ChangeNotifier {
     List<String>? feedLanguages,
     TwitchPlaybackSource? playbackSource,
     String? proxyPresetId,
+    String? lastWorkingProxyPresetId,
     String? latencyProfile,
     String? eventTransport,
     TwitchEndpointPolicy? policy,
@@ -501,6 +547,8 @@ class TwitchPrefsStore extends ChangeNotifier {
     feedLanguages: feedLanguages ?? _data.feedLanguages,
     playbackSource: playbackSource ?? _data.playbackSource,
     proxyPresetId: proxyPresetId ?? _data.proxyPresetId,
+    lastWorkingProxyPresetId:
+        lastWorkingProxyPresetId ?? _data.lastWorkingProxyPresetId,
     latencyProfile: latencyProfile ?? _data.latencyProfile,
     eventTransport: eventTransport ?? _data.eventTransport,
     policy: policy ?? _data.policy,

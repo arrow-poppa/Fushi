@@ -1,7 +1,7 @@
 /// Playback source settings for Twitch, styled after Twitch / PurpleTV:
-/// choose between Twitch's official embedded player (default), an opt-in
-/// third-party proxy preset grouped by provider (PurpleTV layout), or
-/// user-configured custom HTTPS endpoints.
+/// choose between Automatic (default — Fushi's libmpv player via built-in
+/// proxy failover, trying the chosen or last working server first), user-
+/// configured Custom HTTPS endpoints, or Twitch's Official embedded player.
 ///
 /// Design-system widgets only. Imports Twitch leaves and `src/utils` only.
 library;
@@ -23,16 +23,30 @@ import 'package:fushi/src/utils/components/settings_shared.dart'
 import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:material_ui/material_ui.dart';
 
+const List<TwitchPlaybackSource> _kVisiblePlaybackSources =
+    <TwitchPlaybackSource>[
+      TwitchPlaybackSource.automatic,
+      TwitchPlaybackSource.customEndpoint,
+      TwitchPlaybackSource.officialPlayer,
+    ];
+
+TwitchPlaybackSource _segmentOf(TwitchPlaybackSource source) =>
+    source == TwitchPlaybackSource.proxyPreset
+    ? TwitchPlaybackSource.automatic
+    : source;
+
 String _playbackSourceSubtitle(TwitchPlaybackSource source) => switch (source) {
-  TwitchPlaybackSource.officialPlayer => TwitchText.playbackSourceOfficialHint,
-  TwitchPlaybackSource.proxyPreset => TwitchText.playbackSourceProxyHint,
+  TwitchPlaybackSource.automatic ||
+  TwitchPlaybackSource.proxyPreset => TwitchText.playbackSourceAutomaticHint,
   TwitchPlaybackSource.customEndpoint => TwitchText.playbackSourceCustomHint,
+  TwitchPlaybackSource.officialPlayer => TwitchText.playbackSourceOfficialHint,
 };
 
 String _playbackSourceLabel(TwitchPlaybackSource source) => switch (source) {
-  TwitchPlaybackSource.officialPlayer => TwitchText.playbackSourceOfficial,
-  TwitchPlaybackSource.proxyPreset => TwitchText.playbackSourceProxy,
+  TwitchPlaybackSource.automatic ||
+  TwitchPlaybackSource.proxyPreset => TwitchText.playbackSourceAutomatic,
   TwitchPlaybackSource.customEndpoint => TwitchText.playbackSourceCustom,
+  TwitchPlaybackSource.officialPlayer => TwitchText.playbackSourceOfficial,
 };
 
 class TwitchPlaybackSection extends StatefulWidget {
@@ -88,7 +102,10 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
     final ThemeData theme = Theme.of(context);
     final TwitchPalette palette = TwitchPalette.of(context);
     final TwitchPlaybackSource source = prefs.playbackSource;
-    final TwitchProxyPreset selectedPreset = prefs.selectedProxyPreset;
+    final TwitchPlaybackSource segment = _segmentOf(source);
+    final TwitchProxyPreset? selectedPreset = prefs.selectedProxyPreset;
+    final TwitchProxyPreset? lastWorking = prefs.lastWorkingProxyPreset;
+    final bool showProxyPicker = segment == TwitchPlaybackSource.automatic;
     return Column(
       key: const ValueKey<String>('twitch-playback'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -103,19 +120,19 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
               subtitle: _playbackSourceSubtitle(source),
               segments: <ButtonSegment<TwitchPlaybackSource>>[
                 for (final TwitchPlaybackSource option
-                    in TwitchPlaybackSource.values)
+                    in _kVisiblePlaybackSources)
                   ButtonSegment<TwitchPlaybackSource>(
                     value: option,
                     label: Text(_playbackSourceLabel(option)),
                   ),
               ],
-              selected: source,
+              selected: segment,
               onChanged: (TwitchPlaybackSource value) =>
                   unawaited(_applySource(value)),
             ),
           ],
         ),
-        if (source == TwitchPlaybackSource.officialPlayer)
+        if (segment == TwitchPlaybackSource.officialPlayer)
           TwitchGroup(
             key: const ValueKey<String>('twitch-playback-official-card'),
             children: <Widget>[
@@ -129,7 +146,7 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
               const TwitchHint(TwitchText.officialPlayerCardBody, bottom: 0),
             ],
           ),
-        if (source == TwitchPlaybackSource.proxyPreset)
+        if (showProxyPicker)
           TwitchGroup(
             key: const ValueKey<String>('twitch-proxy-presets'),
             padded: false,
@@ -161,6 +178,16 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
                   ],
                 ),
               ),
+              _ProxyChoiceRow(
+                rowKey: const ValueKey<String>('twitch-proxy-row-auto'),
+                title: TwitchText.proxyPresetAutoTitle,
+                subtitle: lastWorking != null
+                    ? TwitchText.proxyPresetAutoLastWorking(lastWorking.label)
+                    : TwitchText.proxyPresetAutoSubtitle,
+                selected: selectedPreset == null,
+                palette: palette,
+                onTap: () => unawaited(_applyPreset(kTwitchProxyPresetAutoId)),
+              ),
               for (final TwitchProxyProvider provider
                   in TwitchProxyProvider.values) ...<Widget>[
                 Padding(
@@ -177,10 +204,13 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
                 for (final TwitchProxyPreset preset in twitchProxyPresetsFor(
                   provider,
                 ))
-                  _ProxyPresetRow(
-                    preset: preset,
-                    selected: preset.id == selectedPreset.id,
-                    enabled: true,
+                  _ProxyChoiceRow(
+                    rowKey: ValueKey<String>('twitch-proxy-row-${preset.id}'),
+                    title: preset.label,
+                    subtitle: twitchRedactEndpointUrl(
+                      preset.baseUrl,
+                    ).replaceFirst('https://', ''),
+                    selected: preset.id == selectedPreset?.id,
                     palette: palette,
                     onTap: () => unawaited(_applyPreset(preset.id)),
                   ),
@@ -188,10 +218,16 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
                 child: Text(
-                  TwitchText.proxySelectedSummary(
-                    selectedPreset.label,
-                    twitchRedactEndpointUrl(selectedPreset.baseUrl),
-                  ),
+                  selectedPreset != null
+                      ? TwitchText.proxySelectedSummary(
+                          selectedPreset.label,
+                          twitchRedactEndpointUrl(selectedPreset.baseUrl),
+                        )
+                      : lastWorking != null
+                      ? TwitchText.proxyAutoLastWorkingSummary(
+                          lastWorking.label,
+                        )
+                      : TwitchText.proxyAutoSummary,
                   key: const ValueKey<String>('twitch-proxy-selected-summary'),
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: palette.textSecondary,
@@ -206,28 +242,26 @@ class _TwitchPlaybackSectionState extends State<TwitchPlaybackSection>
 }
 
 /// PurpleTV-style single-choice proxy row with Twitch purple selection state.
-class _ProxyPresetRow extends StatelessWidget {
-  const _ProxyPresetRow({
-    required this.preset,
+class _ProxyChoiceRow extends StatelessWidget {
+  const _ProxyChoiceRow({
+    required this.rowKey,
+    required this.title,
+    required this.subtitle,
     required this.selected,
-    required this.enabled,
     required this.palette,
     required this.onTap,
   });
 
-  final TwitchProxyPreset preset;
+  final Key rowKey;
+  final String title;
+  final String subtitle;
   final bool selected;
-  final bool enabled;
   final TwitchPalette palette;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
-    final String host = twitchRedactEndpointUrl(preset.baseUrl).replaceFirst(
-      'https://',
-      '',
-    );
     return DecoratedBox(
       decoration: BoxDecoration(
         color: selected ? palette.accentSubtle : Colors.transparent,
@@ -238,10 +272,10 @@ class _ProxyPresetRow extends StatelessWidget {
       child: Semantics(
         selected: selected,
         button: true,
-        label: preset.label,
+        label: title,
         child: FushiPlainButton(
-          key: ValueKey<String>('twitch-proxy-row-${preset.id}'),
-          onPressed: enabled ? onTap : null,
+          key: rowKey,
+          onPressed: onTap,
           borderRadius: BorderRadius.zero,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
@@ -252,7 +286,7 @@ class _ProxyPresetRow extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
                       Text(
-                        preset.label,
+                        title,
                         style: theme.textTheme.bodyMedium?.copyWith(
                           fontWeight: selected
                               ? FontWeight.w700
@@ -262,7 +296,7 @@ class _ProxyPresetRow extends StatelessWidget {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        host,
+                        subtitle,
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: palette.textSecondary,
                         ),

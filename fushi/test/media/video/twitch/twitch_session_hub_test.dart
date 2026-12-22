@@ -637,11 +637,27 @@ void main() {
       () async {
         final _Rig rig = _rig(prefs: _withClientId);
         await rig.hub.prepare(rig.database);
-        expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
-        expect(rig.hub.hasActiveResolverEndpoints, isFalse);
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
+        expect(rig.hub.hasActiveResolverEndpoints, isTrue);
+        final ({
+          List<TwitchEndpointProfile> profiles,
+          TwitchEndpointPolicy policy,
+        })
+        autoCfg = rig.hub.effectiveResolverConfig();
+        expect(autoCfg.profiles.length, greaterThan(1));
+        expect(autoCfg.profiles.first.id, 'preset.luminous_eu');
+        expect(autoCfg.policy.autoFailover, isTrue);
+        expect(autoCfg.policy.maxRetries, 0);
+
+        await rig.hub.recordWorkingProxyPreset('preset.pp_sa');
+        expect(rig.hub.prefs!.lastWorkingProxyPresetId, 'preset.pp_sa');
+        expect(
+          rig.hub.effectiveResolverConfig().profiles.first.id,
+          'preset.pp_sa',
+        );
 
         await rig.hub.setProxyPreset('preset.pp_na');
-        expect(rig.hub.playbackSource, TwitchPlaybackSource.proxyPreset);
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
         expect(rig.hub.prefs!.proxyPresetId, 'preset.pp_na');
         expect(rig.hub.hasActiveResolverEndpoints, isTrue);
         final ({
@@ -649,10 +665,10 @@ void main() {
           TwitchEndpointPolicy policy,
         })
         cfg = rig.hub.effectiveResolverConfig();
-        expect(cfg.profiles.single.id, 'preset.pp_na');
-        expect(cfg.profiles.single.headers, isEmpty);
-        expect(cfg.policy.selectedProfile, 'preset.pp_na');
-        expect(cfg.policy.autoFailover, isFalse);
+        expect(cfg.profiles.first.id, 'preset.pp_na');
+        expect(cfg.profiles[1].id, 'preset.pp_sa');
+        expect(cfg.profiles.first.headers, isEmpty);
+        expect(cfg.policy.autoFailover, isTrue);
 
         await rig.hub.setPlaybackSource(TwitchPlaybackSource.customEndpoint);
         expect(rig.hub.playbackSource, TwitchPlaybackSource.customEndpoint);
@@ -660,6 +676,7 @@ void main() {
 
         await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
         expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
+        expect(rig.hub.hasActiveResolverEndpoints, isFalse);
         expect(rig.hub.restartNeeded, isFalse);
         expect(rig.clientsCreated, 0);
       },
@@ -1021,7 +1038,7 @@ void main() {
         final _Rig rig = _rig(prefs: _withClientId);
         await rig.hub.prepare(rig.database);
         await rig.hub.setProxyPreset('preset.pp_sa');
-        expect(rig.hub.playbackSource, TwitchPlaybackSource.proxyPreset);
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
         final config = rig.hub.effectiveResolverConfig();
         expect(config.profiles, isNotEmpty);
         expect(config.profiles.first.id, 'preset.pp_sa');

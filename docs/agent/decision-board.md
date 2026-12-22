@@ -97,3 +97,6 @@ node scripts/decisions.mjs show <id>
   - 默认播放源为 Twitch 官方嵌入播放器（`player.twitch.tv`，WebView 不注入 OAuth token / cookie，保持 live chat 查词与制卡可用），取代原先「添加授权 HTTPS 端点」死胡同页。
   - 同时提供内置可选第三方代理预设（Luminous 与 PerfProd 节点，参照 PurpleTV `ProxyImpl` / `PublicProxyDataSource.buildPPUrl`；ReYohoho 因实为 OkHttp 拦截器而非 `/live/{channel}` HLS 接口故不纳入），以及既有自定义 HTTPS 端点；解析仍完全留在 Rust `CustomEndpointResolver`（仅传频道名、不传 token/cookie），解析失败自动回退到官方嵌入播放器。
   - 本决定仅针对此功能覆盖早前「源码不写代理预设字面量」约束：预设域名严格收口到唯一文件 `fushi/lib/src/media/video/twitch/twitch_proxy_presets.dart`，守卫 `twitch_gate_test.dart` 与 `twitch_settings_schema_test.dart` 仅豁免该文件并继续全仓禁写其余主机与凭据；iOS 合规门不变。
+- **Twitch 直播默认改回 Fushi libmpv 播放器（Automatic 代理故障切换默认，官方嵌入降为最终兜底）** — 来源：用户请求 2026-12-22 Round 2（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`）；拍板结果：**做（`do`），取代上条「官方嵌入默认」决定**。
+  - 默认播放源改为 `Automatic`：直播优先通过 Rust `CustomEndpointResolver` 走 Fushi 自带 libmpv 播放器（`VideoFushiPage`）。用户若选了偏好代理预设则先试该预设，未选则按快速顺序（短超时、零单节点重试）自动切换内置代理预设，并记住上次成功的预设下次优先尝试；自定义 HTTPS 端点同样走 libmpv。
+  - 官方嵌入播放器（`player.twitch.tv` WebView）降为所有代理均失败时的最终兜底（展示明确失败原因与「Retry with proxy」操作），以及非直连模式下的 VOD / 剪辑播放。安全边界与单一预设注册表守卫保持不变。

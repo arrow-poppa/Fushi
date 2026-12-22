@@ -317,8 +317,8 @@ void main() {
       );
       expect(tester.takeException(), isNull);
 
-      // Proxy preset picker fits cleanly and persists selection without starting worker.
-      await _tapText(tester, TwitchText.playbackSourceProxy);
+      // Automatic mode (default) shows the proxy picker and persists preferred
+      // preset selection without starting worker.
       expect(
         find.byKey(const ValueKey<String>('twitch-proxy-presets')),
         findsOneWidget,
@@ -328,9 +328,24 @@ void main() {
         find.byKey(const ValueKey<String>('twitch-proxy-row-preset.pp_na')),
       );
       await tester.pumpAndSettle();
-      expect(rig.hub.playbackSource, TwitchPlaybackSource.proxyPreset);
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
       expect(rig.hub.prefs!.proxyPresetId, 'preset.pp_na');
       expect(tester.takeException(), isNull);
+
+      // Tapping Automatic row clears pinned preset back to automatic order.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-proxy-row-auto')),
+      );
+      await tester.pumpAndSettle();
+      expect(rig.hub.prefs!.proxyPresetId, isEmpty);
+
+      // Official player mode hides proxy picker and shows official card.
+      await _tapText(tester, TwitchText.playbackSourceOfficial);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-playback-official-card')),
+        findsOneWidget,
+      );
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
 
       // Custom endpoint mode reveals custom profiles and routing sections.
       await _tapText(tester, TwitchText.playbackSourceCustom);

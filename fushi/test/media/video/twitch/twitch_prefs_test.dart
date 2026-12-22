@@ -194,8 +194,9 @@ void main() {
       expect(data.clientId, isEmpty);
       expect(data.active, isTrue);
       expect(data.feedLanguages, isEmpty);
-      expect(data.playbackSource, TwitchPlaybackSource.officialPlayer);
-      expect(data.proxyPresetId, kDefaultTwitchProxyPresetId);
+      expect(data.playbackSource, TwitchPlaybackSource.automatic);
+      expect(data.proxyPresetId, kTwitchProxyPresetAutoId);
+      expect(data.lastWorkingProxyPresetId, isEmpty);
       expect(data.latencyProfile, kTwitchLatencyStandard);
       expect(data.eventTransport, kTwitchTransportAuto);
       expect(data.policy.maxRetries, 1);
@@ -207,8 +208,9 @@ void main() {
         clientId: 'abcdef0123456789',
         active: false,
         feedLanguages: <String>['en', 'ja'],
-        playbackSource: TwitchPlaybackSource.proxyPreset,
+        playbackSource: TwitchPlaybackSource.automatic,
         proxyPresetId: 'preset.pp_na',
+        lastWorkingProxyPresetId: 'preset.luminous_eu2',
         latencyProfile: kTwitchLatencyLow,
         eventTransport: kTwitchTransportJson,
         policy: TwitchEndpointPolicy(
@@ -228,8 +230,9 @@ void main() {
       expect(back.clientId, data.clientId);
       expect(back.active, isFalse);
       expect(back.feedLanguages, <String>['en', 'ja']);
-      expect(back.playbackSource, TwitchPlaybackSource.proxyPreset);
+      expect(back.playbackSource, TwitchPlaybackSource.automatic);
       expect(back.proxyPresetId, 'preset.pp_na');
+      expect(back.lastWorkingProxyPresetId, 'preset.luminous_eu2');
       expect(back.latencyProfile, kTwitchLatencyLow);
       expect(back.eventTransport, kTwitchTransportJson);
       expect(back.policy.selectedProfile, 'main');
@@ -257,8 +260,9 @@ void main() {
       expect(data.clientId, isEmpty);
       expect(data.active, isTrue);
       expect(data.feedLanguages, isEmpty);
-      expect(data.playbackSource, TwitchPlaybackSource.officialPlayer);
-      expect(data.proxyPresetId, kDefaultTwitchProxyPresetId);
+      expect(data.playbackSource, TwitchPlaybackSource.automatic);
+      expect(data.proxyPresetId, kTwitchProxyPresetAutoId);
+      expect(data.lastWorkingProxyPresetId, isEmpty);
       expect(data.latencyProfile, kTwitchLatencyStandard);
       expect(data.eventTransport, kTwitchTransportAuto);
       expect(data.policy.maxRetries, 1);

@@ -71,6 +71,7 @@ void main() {
       int? lastGen;
       Uri? openedExternal;
       LiveChatLookup? lastLookup;
+      int retryProxyCalls = 0;
       final _ClosedSignal closed = _ClosedSignal();
       addTearDown(closed.dispose);
 
@@ -95,6 +96,7 @@ void main() {
               noEnabledEndpoint: false,
               errorCode: 'timeout',
             ),
+            onRetryWithProxy: () => retryProxyCalls++,
             onChatLookup: (LiveChatLookup lookup, Rect _) => lastLookup = lookup,
             lookupClosed: closed,
             onOpenExternal: (Uri uri) async {
@@ -127,6 +129,13 @@ void main() {
       );
       expect(find.byType(VideoLiveChatPanel), findsOneWidget);
       expect(chat.viewers, 1);
+
+      // Retry with proxy invokes callback before dismissal.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-embed-retry-proxy')),
+      );
+      await tester.pumpAndSettle();
+      expect(retryProxyCalls, 1);
 
       // Dismiss fallback notice.
       await tester.tap(find.text(TwitchText.dismiss));

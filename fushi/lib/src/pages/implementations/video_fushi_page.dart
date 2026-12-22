@@ -1065,7 +1065,6 @@ Future<void> playTwitchLive(
     listen: false,
   ).read(appProvider);
   final TwitchSessionHub hub = TwitchSessionHub.instance;
-  final TwitchPlaybackSource source = hub.playbackSource;
   Future<void> ensureSession() => hub.ensurePlayerSession(client);
   final bool canReadChat =
       client.authenticated && client.auth.scopes.contains('user:read:chat');
@@ -1077,118 +1076,138 @@ Future<void> playTwitchLive(
         title: title,
       );
 
-  final TwitchPlaybackPlan plan = await planTwitchPlayback(
-    source: source,
-    hasEnabledCustomEndpoint: hub.hasActiveResolverEndpoints,
-    resolve: () async {
-      await ensureSession();
-      return client.resolve(channel: channel, resolver: 'custom');
-    },
-  );
-  if (!context.mounted) return;
+  bool retryRequested = true;
+  while (retryRequested && context.mounted) {
+    retryRequested = false;
+    final TwitchPlaybackSource activeSource = hub.playbackSource;
+    final TwitchPlaybackPlan plan = await planTwitchPlayback(
+      source: activeSource,
+      hasEnabledCustomEndpoint: hub.hasActiveResolverEndpoints,
+      resolve: () async {
+        await ensureSession();
+        return client.resolve(channel: channel, resolver: 'custom');
+      },
+    );
+    if (!context.mounted) return;
 
-  switch (plan) {
-    case TwitchLibmpvPlaybackPlan(:final initialSource):
-      hub.recordPlaybackFailure(null);
-      final TwitchVideoClient video = TwitchVideoClient(
-        channel: channel,
-        title: title,
-        thumbnail: thumbnail,
-        latencyProfile: latencyProfile,
-        initialSource: initialSource,
-        resolve: () async {
-          await ensureSession();
-          return client.resolve(channel: channel, resolver: 'custom');
-        },
-        probe: client.fetchPlaylist,
-        chat: canReadChat
-            ? (ValueListenable<int?> position) => TwitchLiveChatController(
+    switch (plan) {
+      case TwitchLibmpvPlaybackPlan(:final initialSource):
+        hub.recordPlaybackFailure(null);
+        unawaited(
+          hub.recordWorkingProxyPreset(initialSource.recovery.endpointId),
+        );
+        final TwitchVideoClient video = TwitchVideoClient(
+          channel: channel,
+          title: title,
+          thumbnail: thumbnail,
+          latencyProfile: latencyProfile,
+          initialSource: initialSource,
+          resolve: () async {
+            await ensureSession();
+            final ResolvedPlaybackSource resolved = await client.resolve(
+              channel: channel,
+              resolver: 'custom',
+            );
+            unawaited(
+              hub.recordWorkingProxyPreset(resolved.recovery.endpointId),
+            );
+            return resolved;
+          },
+          probe: client.fetchPlaylist,
+          chat: canReadChat
+              ? (ValueListenable<int?> position) => TwitchLiveChatController(
+                  transport: ClientChatTransport(
+                    client,
+                    ensureSession: ensureSession,
+                  ),
+                  channel: channel,
+                  position: position,
+                  channelInfo: resolvedInfo,
+                  onOpenChannel: onOpenChannel,
+                )
+              : null,
+        );
+        await navigator.push(
+          adaptivePageRoute<void>(
+            context: context,
+            builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
+              info: video.info,
+              client: video,
+              repo: VideoBookRepository(app.database),
+              ownsRemoteClient: true,
+            ),
+          ),
+        );
+      case TwitchOfficialEmbedPlaybackPlan(
+        :final fallbackErrorCode,
+        :final fallbackHttpStatus,
+        :final fallbackDetail,
+        :final noEnabledEndpoint,
+      ):
+        if (plan.isFallback) {
+          hub.recordPlaybackFailure(
+            fallbackDetail ??
+                fallbackErrorCode ??
+                (noEnabledEndpoint ? 'no_endpoint' : null),
+          );
+        }
+        final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
+        final TwitchLiveChatController? chat = canReadChat
+            ? TwitchLiveChatController(
                 transport: ClientChatTransport(
                   client,
                   ensureSession: ensureSession,
                 ),
                 channel: channel,
-                position: position,
+                position: livePosition,
                 channelInfo: resolvedInfo,
                 onOpenChannel: onOpenChannel,
               )
-            : null,
-      );
-      await navigator.push(
-        adaptivePageRoute<void>(
-          context: context,
-          builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
-            info: video.info,
-            client: video,
-            repo: VideoBookRepository(app.database),
-            ownsRemoteClient: true,
-          ),
-        ),
-      );
-    case TwitchOfficialEmbedPlaybackPlan(
-      :final fallbackErrorCode,
-      :final fallbackHttpStatus,
-      :final fallbackDetail,
-      :final noEnabledEndpoint,
-    ):
-      if (plan.isFallback) {
-        hub.recordPlaybackFailure(
-          fallbackDetail ??
-              fallbackErrorCode ??
-              (noEnabledEndpoint ? 'no_endpoint' : null),
-        );
-      }
-      final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
-      final TwitchLiveChatController? chat = canReadChat
-          ? TwitchLiveChatController(
-              transport: ClientChatTransport(
-                client,
-                ensureSession: ensureSession,
+            : null;
+        final String? notice = plan.isFallback
+            ? TwitchText.fallbackNotice(
+                customEndpoint:
+                    activeSource == TwitchPlaybackSource.customEndpoint,
+                noEnabledEndpoint: noEnabledEndpoint,
+                errorCode: fallbackErrorCode,
+                httpStatus: fallbackHttpStatus,
+              )
+            : null;
+        try {
+          final bool? shouldRetry = await navigator.push<bool>(
+            adaptivePageRoute<bool>(
+              context: context,
+              builder: (BuildContext pageContext) => TwitchEmbedPlayerPage(
+                channel: channel,
+                title: title,
+                chat: chat,
+                ownsChat: true,
+                fallbackNotice: notice,
+                onRetryWithProxy: plan.isFallback
+                    ? () => Navigator.of(pageContext).pop(true)
+                    : null,
+                channelInfo: resolvedInfo,
+                onOpenChannel: onOpenChannel,
+                onChatLookup: (LiveChatLookup lookup, Rect charRect) {
+                  FloatingLyricLookupNotifier.instance.requestLookup(
+                    lookup.term,
+                    0,
+                    selectionRect: charRect,
+                    sentence: lookup.sentence,
+                    hostModule: ModuleId.video,
+                    exactQuery: true,
+                    explicitBoundary: lookup.explicitBoundary,
+                  );
+                },
+                lookupClosed: FloatingLyricLookupNotifier.instance.lookupClosed,
               ),
-              channel: channel,
-              position: livePosition,
-              channelInfo: resolvedInfo,
-              onOpenChannel: onOpenChannel,
-            )
-          : null;
-      final String? notice = plan.isFallback
-          ? TwitchText.fallbackNotice(
-              customEndpoint: source == TwitchPlaybackSource.customEndpoint,
-              noEnabledEndpoint: noEnabledEndpoint,
-              errorCode: fallbackErrorCode,
-              httpStatus: fallbackHttpStatus,
-            )
-          : null;
-      try {
-        await navigator.push(
-          adaptivePageRoute<void>(
-            context: context,
-            builder: (BuildContext context) => TwitchEmbedPlayerPage(
-              channel: channel,
-              title: title,
-              chat: chat,
-              ownsChat: true,
-              fallbackNotice: notice,
-              channelInfo: resolvedInfo,
-              onOpenChannel: onOpenChannel,
-              onChatLookup: (LiveChatLookup lookup, Rect charRect) {
-                FloatingLyricLookupNotifier.instance.requestLookup(
-                  lookup.term,
-                  0,
-                  selectionRect: charRect,
-                  sentence: lookup.sentence,
-                  hostModule: ModuleId.video,
-                  exactQuery: true,
-                  explicitBoundary: lookup.explicitBoundary,
-                );
-              },
-              lookupClosed: FloatingLyricLookupNotifier.instance.lookupClosed,
             ),
-          ),
-        );
-      } finally {
-        livePosition.dispose();
-      }
+          );
+          retryRequested = shouldRetry == true;
+        } finally {
+          livePosition.dispose();
+        }
+    }
   }
 }
 

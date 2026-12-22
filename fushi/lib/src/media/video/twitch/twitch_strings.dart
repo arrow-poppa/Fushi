@@ -171,36 +171,50 @@ abstract final class TwitchText {
 
   static const String playbackSection = 'Playback';
   static const String playbackSourceTitle = 'Video source';
+  static const String playbackSourceAutomatic = 'Automatic';
   static const String playbackSourceOfficial = 'Official';
-  static const String playbackSourceProxy = 'Proxy';
+  static const String playbackSourceProxy = 'Automatic';
   static const String playbackSourceCustom = 'Custom';
+  static const String playbackSourceAutomaticHint =
+      'Plays live streams in Fushi’s video player via proxy, trying your '
+      'chosen or last working server first. Falls back to the official Twitch '
+      'player only if every proxy fails.';
   static const String playbackSourceOfficialHint =
-      'Plays streams using Twitch’s official player inside Fushi. Works out '
-      'of the box with live chat.';
-  static const String playbackSourceProxyHint =
-      'Plays streams in Fushi’s video player through a third-party proxy. '
-      'Falls back to the official player if the proxy fails.';
+      'Always opens live streams in Twitch’s official embedded player without '
+      'contacting any proxy.';
+  static const String playbackSourceProxyHint = playbackSourceAutomaticHint;
   static const String playbackSourceCustomHint =
-      'Plays streams in Fushi’s video player through your own HTTPS server. '
-      'Falls back to the official player if it fails.';
+      'Plays live streams in Fushi’s video player through your own HTTPS '
+      'server. Falls back to the official player if it fails.';
   static const String officialPlayerCardTitle = 'Official Twitch player';
   static const String officialPlayerCardBody =
       'Streams open in Twitch’s official embedded player. No third-party '
       'proxy is contacted, and your Twitch sign-in stays separate.';
   static const String proxyPresetTitle = 'Proxy server';
   static const String proxyThirdPartyTag = 'Third-party';
+  static const String proxyPresetAutoTitle = 'Automatic (try in order)';
+  static const String proxyPresetAutoSubtitle =
+      'Tries built-in proxies quickly and remembers the last one that worked.';
+  static String proxyPresetAutoLastWorking(String label) =>
+      'Remembers last working: $label';
   static const String proxyPresetHint =
       'Operated by third parties and only receives the channel name — never '
-      'your Twitch sign-in or cookies. Availability is not guaranteed.';
+      'your Twitch sign-in or cookies. Choose a preferred server to try first, '
+      'or leave on Automatic.';
 
   static String proxySelectedSummary(String label, String host) =>
-      'Selected: $label ($host)';
+      'Preferred: $label ($host) · automatic failover enabled';
+  static const String proxyAutoSummary =
+      'Automatic order · tries built-in proxies until one responds';
+  static String proxyAutoLastWorkingSummary(String label) =>
+      'Automatic order · last working: $label';
 
   // ── official embedded player & fallback ──────────────────────────────────
 
   static const String embedToggleChat = 'Toggle live chat';
   static const String embedReload = 'Reload player';
   static const String embedOpenExternal = 'Open on Twitch';
+  static const String embedRetryWithProxy = 'Retry with proxy';
   static const String embedChatSignInHint =
       'Sign in to Twitch in settings to view live chat and look up words.';
   static const String embedInvalidChannel = 'This channel name is not valid.';

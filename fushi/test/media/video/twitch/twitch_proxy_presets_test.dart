@@ -174,6 +174,43 @@ void main() {
       expect((plan as TwitchOfficialEmbedPlaybackPlan).isFallback, isFalse);
     });
 
+    test(
+      'automatic proxy ordering places preferred, then last working, then fast-failover defaults',
+      () {
+        final List<TwitchEndpointProfile> defaultOrder =
+            twitchOrderedProxyProfiles();
+        expect(defaultOrder, hasLength(kTwitchProxyPresets.length));
+        expect(defaultOrder.first.id, 'preset.luminous_eu');
+        expect(defaultOrder.first.connectTimeoutMs, kTwitchAutoProxyTimeoutMs);
+        expect(defaultOrder.first.priority, 0);
+
+        final List<TwitchEndpointProfile> remembered =
+            twitchOrderedProxyProfiles(lastWorkingPresetId: 'preset.pp_sa');
+        expect(remembered.first.id, 'preset.pp_sa');
+        expect(remembered[1].id, 'preset.luminous_eu');
+
+        final List<TwitchEndpointProfile> preferredAndRemembered =
+            twitchOrderedProxyProfiles(
+              preferredPresetId: 'preset.pp_na',
+              lastWorkingPresetId: 'preset.pp_sa',
+            );
+        expect(preferredAndRemembered[0].id, 'preset.pp_na');
+        expect(preferredAndRemembered[1].id, 'preset.pp_sa');
+        expect(preferredAndRemembered[2].id, 'preset.luminous_eu');
+      },
+    );
+
+    test('automatic mode uses libmpv when resolve succeeds', () async {
+      final ResolvedPlaybackSource resolved = _validSource();
+      final TwitchPlaybackPlan plan = await planTwitchPlayback(
+        source: TwitchPlaybackSource.automatic,
+        hasEnabledCustomEndpoint: false,
+        resolve: () async => resolved,
+      );
+      expect(plan, isA<TwitchLibmpvPlaybackPlan>());
+      expect((plan as TwitchLibmpvPlaybackPlan).initialSource, same(resolved));
+    });
+
     test('proxy preset uses libmpv when resolve succeeds', () async {
       final ResolvedPlaybackSource resolved = _validSource();
       final TwitchPlaybackPlan plan = await planTwitchPlayback(

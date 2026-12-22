@@ -346,15 +346,15 @@ class TwitchSessionHub extends ChangeNotifier {
   /// The latest endpoint health the core reported.
   List<EndpointHealthStatus> get health => _health;
 
-  /// Selected live playback source (official Twitch player by default).
+  /// Selected live playback source (Automatic libmpv via proxy by default).
   TwitchPlaybackSource get playbackSource =>
-      _prefs?.playbackSource ?? TwitchPlaybackSource.officialPlayer;
+      _prefs?.playbackSource ?? TwitchPlaybackSource.automatic;
 
   /// Whether the active playback source has at least one enabled resolver
   /// profile for the native Rust core.
   bool get hasActiveResolverEndpoints => switch (playbackSource) {
+    TwitchPlaybackSource.automatic || TwitchPlaybackSource.proxyPreset => true,
     TwitchPlaybackSource.officialPlayer => false,
-    TwitchPlaybackSource.proxyPreset => true,
     TwitchPlaybackSource.customEndpoint => twitchApplicableProfiles(
       _endpoints?.profiles ?? const <TwitchEndpointProfile>[],
     ).any((TwitchEndpointProfile p) => p.enabled),
@@ -366,19 +366,30 @@ class TwitchSessionHub extends ChangeNotifier {
   effectiveResolverConfig() {
     final TwitchPrefsStore? prefs = _prefs;
     final TwitchPlaybackSource source =
-        prefs?.playbackSource ?? TwitchPlaybackSource.officialPlayer;
+        prefs?.playbackSource ?? TwitchPlaybackSource.automatic;
     final TwitchEndpointPolicy basePolicy =
         prefs?.policy ?? const TwitchEndpointPolicy();
-    if (source == TwitchPlaybackSource.proxyPreset) {
-      final TwitchProxyPreset preset =
-          prefs?.selectedProxyPreset ?? kTwitchProxyPresets.first;
+    if (source == TwitchPlaybackSource.automatic ||
+        source == TwitchPlaybackSource.proxyPreset) {
+      final String? preferredId = prefs?.selectedProxyPreset?.id;
+      final String? lastWorkingId = prefs?.lastWorkingProxyPreset?.id;
+      final List<TwitchEndpointProfile> ordered = twitchOrderedProxyProfiles(
+        preferredPresetId: preferredId,
+        lastWorkingPresetId: lastWorkingId,
+      );
       return (
-        profiles: <TwitchEndpointProfile>[preset.toEndpointProfile()],
+        profiles: ordered,
         policy: basePolicy.copyWith(
-          selectedProfile: preset.id,
-          autoFailover: false,
+          clearSelectedProfile: true,
+          autoFailover: true,
+          maxRetries: 0,
+          failureThreshold: 2,
+          cooldownMs: 30000,
         ),
       );
+    }
+    if (source == TwitchPlaybackSource.officialPlayer) {
+      return (profiles: const <TwitchEndpointProfile>[], policy: basePolicy);
     }
     return (
       profiles: twitchApplicableProfiles(
@@ -868,8 +879,9 @@ class TwitchSessionHub extends ChangeNotifier {
     }
   }
 
-  /// Selects a built-in third-party proxy preset, enables proxy preset mode,
-  /// and applies it to the running worker.
+  /// Selects a preferred built-in third-party proxy preset (or empty string
+  /// for automatic order), enables Automatic proxy playback, and applies it to
+  /// the running worker.
   Future<void> setProxyPreset(String presetId) async {
     final TwitchPrefsStore? prefs = _prefs;
     if (prefs == null) {
@@ -879,7 +891,7 @@ class TwitchSessionHub extends ChangeNotifier {
     final String previousPreset = prefs.proxyPresetId;
     final TwitchPlaybackSource previousSource = prefs.playbackSource;
     await prefs.setProxyPresetId(presetId);
-    await prefs.setPlaybackSource(TwitchPlaybackSource.proxyPreset);
+    await prefs.setPlaybackSource(TwitchPlaybackSource.automatic);
     if (previousPreset != prefs.proxyPresetId ||
         previousSource != prefs.playbackSource) {
       _health = const <EndpointHealthStatus>[];
@@ -887,6 +899,20 @@ class TwitchSessionHub extends ChangeNotifier {
       await _reapplyConfig(clearIfEmpty: false);
       _notify();
     }
+  }
+
+  /// Remembers the last built-in proxy preset that successfully resolved a
+  /// live stream so future automatic sessions try it first.
+  Future<void> recordWorkingProxyPreset(String? presetId) async {
+    final TwitchPrefsStore? prefs = _prefs;
+    if (prefs == null || presetId == null || presetId.isEmpty) return;
+    final TwitchProxyPreset? preset = twitchProxyPresetById(presetId);
+    if (preset == null) return;
+    await loadSettings();
+    if (prefs.lastWorkingProxyPresetId == preset.id) return;
+    await prefs.setLastWorkingProxyPresetId(preset.id);
+    _configVersion++;
+    _notify();
   }
 
   /// Saves (adds or replaces) an endpoint profile and applies it. Throws when

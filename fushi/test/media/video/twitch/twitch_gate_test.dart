@@ -28,20 +28,6 @@ void main() {
       if (e is File && e.path.endsWith('.dart')) e,
   ];
 
-  /// The files of the session, sign-in and settings (the player, the media
-  /// client, the chat controller, the channel page and the feed are written
-  /// separately and are not scanned here).
-  List<File> ownFiles() => <File>[
-    for (final File file in allTwitchFiles())
-      if (!file.path.contains('twitch_video_client') &&
-          !file.path.contains('twitch_live_chat') &&
-          !file.path.contains('twitch_feed') &&
-          !file.path.contains('twitch_channel_page') &&
-          !file.path.contains('twitch_embed_player') &&
-          !file.path.contains('twitch_playback_launcher'))
-        file,
-  ];
-
   group('gate', () {
     test('is written once: build opt-in AND onlineVideoSource', () {
       final String gate = compactCode(read('$dir/twitch_gate.dart'));

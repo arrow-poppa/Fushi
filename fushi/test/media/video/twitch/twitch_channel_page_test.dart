@@ -20,7 +20,7 @@ final class _FakeChannelDataSource implements TwitchChannelDataSource {
   final bool hasFollowScope;
   final List<TwitchVod> videosPages;
   final List<TwitchClip> clipsPages;
-  final Object? followError;
+  final Exception? followError;
 
   int followCalls = 0;
   int unfollowCalls = 0;

@@ -413,7 +413,10 @@ impl Helix {
         followers_query
             .add("broadcaster_id", broadcaster_id.clone())
             .add("first", "1");
-        let follower_count = match self.get(ctx, "/channels/followers", &followers_query.0).await {
+        let follower_count = match self
+            .get(ctx, "/channels/followers", &followers_query.0)
+            .await
+        {
             Ok(resp) => resp.get("total").and_then(Value::as_i64),
             Err(_) => None,
         };

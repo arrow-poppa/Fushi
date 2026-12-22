@@ -2,7 +2,7 @@ name: Twitch native client
 on:
   workflow_dispatch:
   push:
-    branches: [feat/twitch-native-client]
+    branches: [feat/twitch-native-client, feat/twitch-personal-main]
   pull_request:
     paths:
       - 'native/fushi_twitch/**'

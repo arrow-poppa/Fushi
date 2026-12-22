@@ -1,5 +1,5 @@
 name: Twitch FFI benchmarks
-# Milestone 1.5b. Triggered via workflow_dispatch or pushes on feat/twitch-native-client that touch
+# Milestone 1.5b. Triggered via workflow_dispatch or pushes on the Twitch branches (below) that touch
 # benchmark-only paths (never blocks unrelated pushes or merges). Everything benchmark-specific
 # (criterion, flutter_rust_bridge, the transport variants) lives in native/fushi_twitch/bench_compare/,
 # a standalone workspace with its own CI-generated Cargo.lock and pubspec.lock. The production crate,
@@ -40,7 +40,7 @@ on:
         type: string
         default: '0'
   push:
-    branches: [feat/twitch-native-client]
+    branches: [feat/twitch-native-client, feat/twitch-personal-main]
     paths:
       - '.github/workflows/twitch-benchmarks.yml'
       - 'native/fushi_twitch/bench_compare/**'

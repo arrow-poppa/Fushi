@@ -2,7 +2,7 @@ name: Stremio integration
 on:
   workflow_dispatch:
   push:
-    branches: [feat/stremio-core-integration]
+    branches: [feat/stremio-core-integration, feat/twitch-personal-main]
   pull_request:
     paths:
       - 'native/fushi_stremio/**'

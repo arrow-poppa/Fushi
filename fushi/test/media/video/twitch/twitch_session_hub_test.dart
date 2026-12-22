@@ -6,6 +6,7 @@ import 'package:fushi/src/media/video/twitch/twitch_device_login.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_store.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_proxy_presets.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
@@ -153,14 +154,21 @@ void main() {
   // available. A stored profile with no health URL requires no live network.
   final library = Platform.environment['FUSHI_TWITCH_LIBRARY'];
   if (library != null) {
+    // A restarted worker must come back with the endpoints of the ACTIVE
+    // playback source: the saved profile for a custom endpoint, the built-in
+    // presets (in their failover order) for the default automatic source.
     for (final json in [false, true]) {
-      test(
-        'release ABI recovers on player retry and restores endpoints (json=$json)',
-        () async {
+      for (final source in [
+        TwitchPlaybackSource.customEndpoint,
+        TwitchPlaybackSource.automatic,
+      ]) {
+        test('release ABI recovers on player retry and restores endpoints '
+            '(json=$json, source=${source.name})', () async {
           final vault = _MemoryVault();
           final rig = _rig(
             prefs: {
               ..._withClientId,
+              kTwitchPlaybackSourceKey: '"${source.name}"',
               if (json) kTwitchEventTransportKey: '"json"',
             },
             clientFactory: (id, transport) => TwitchClient(
@@ -197,7 +205,16 @@ void main() {
           await hub.ensurePlayerSession(client);
           expect(hub.client, same(client));
           expect(client.activeEventTransport, lane);
-          expect((await client.checkEndpoints()).endpoints.single.id, 'main');
+          final restored = [
+            for (final endpoint in (await client.checkEndpoints()).endpoints)
+              endpoint.id,
+          ];
+          expect(restored, switch (source) {
+            TwitchPlaybackSource.customEndpoint => ['main'],
+            _ => [
+              for (final profile in twitchOrderedProxyProfiles()) profile.id,
+            ],
+          });
           expect(vault.reads, 2);
           await hub.setActive(false);
           await expectLater(
@@ -205,8 +222,8 @@ void main() {
             throwsA(isA<TwitchException>()),
           );
           expect(rig.clientsCreated, 1);
-        },
-      );
+        });
+      }
     }
   }
 

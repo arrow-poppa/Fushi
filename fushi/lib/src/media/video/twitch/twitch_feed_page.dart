@@ -136,8 +136,11 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
   bool get _available => widget.gate?.call() ?? isTwitchSourcesAvailable;
   bool _prepared = false, _busy = false;
 
-  /// The last activation ended in an error (see [_error]) without the hub
-  /// leaving [TwitchHubStatus.idle]: it is not tried again until the user asks.
+  /// The last activation ended in an error (see [_error]): it is not tried again
+  /// until the user asks ([_activate] with `retry`), and only a start that
+  /// actually begins (the user's retry, or a start by someone else that moves
+  /// the hub off idle) settles it. A call that starts nothing (the tab is
+  /// hidden, the window is not in the foreground) never clears it.
   bool _activationFailed = false;
   bool _foreground = true;
 
@@ -164,7 +167,14 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
   /// for instance after "Turn on Twitch" in the tab, start it. A tab covered
   /// by another page (the settings) waits: it activates when that page closes.
   void _onHubChanged() {
-    if (!mounted || !_prepared || _busy || _activationFailed) return;
+    if (!mounted || !_prepared) return;
+    // A worker that is on its way (started from the sign-in panel or the
+    // settings) settles an old failure: the next idle hub is a new situation.
+    if (_activationFailed && _hub.status != TwitchHubStatus.idle) {
+      _activationFailed = false;
+      _error = null;
+    }
+    if (_busy || _activationFailed) return;
     if (_active && _onTop && _hub.status == TwitchHubStatus.idle) {
       unawaited(_activate());
     }
@@ -188,20 +198,28 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
     unawaited(_activate());
   }
 
+  /// Makes the visible tab ask for a started worker. A failed attempt stays on
+  /// screen until [retry] (the user asked); nothing else, no lifecycle change
+  /// and no widget update, clears it or starts the worker again.
   Future<void> _activate({bool retry = false}) async {
     if (!_available || _busy) return;
     _busy = true;
-    _error = null;
-    _activationFailed = false;
     try {
       if (!_prepared) {
+        if (_activationFailed && !retry) return;
+        _error = null;
+        _activationFailed = false;
         await _hub.prepare(widget.database);
         if (!mounted) return;
         _prepared = true;
       }
       await _hub.setProviderInUse(this, inUse: _active);
       if (!mounted || !_active) return;
-      if (retry || _hub.status == TwitchHubStatus.idle) {
+      if (retry ||
+          (_hub.status == TwitchHubStatus.idle && !_activationFailed)) {
+        // A start begins here, so whatever the last attempt said is history.
+        _error = null;
+        _activationFailed = false;
         await _hub.ensureReady();
       }
     } catch (e) {
@@ -231,7 +249,10 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
         builder: (_) => TwitchSettingsPage(database: widget.database),
       ),
     );
-    if (mounted) await _activate();
+    // The user has been where what failed can be fixed (the Client ID, the
+    // switch): a recorded failure is tried once more, anything else only
+    // follows the page being active.
+    if (mounted) await _activate(retry: _activationFailed);
   }
 
   Future<void> _openChannelPage(
@@ -395,6 +416,9 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
         TwitchHubStatus.idle when _activationFailed => scroll(<Widget>[
           _startFailure(status),
         ]),
+        // Idle without a failure is a start that has not begun yet: it begins
+        // once the tab is shown and the window is in the foreground. A failure
+        // on record is never turned back into this outline.
         _ => const TwitchFeedLoading(),
       },
     };

@@ -53,6 +53,12 @@ final class HubRig {
   bool gate;
   TwitchAuthState restored;
 
+  /// While set, the hub cannot open its preferences ([prepare] throws).
+  bool failPrepare = false;
+
+  /// How many times the hub tried to open its preferences.
+  int prepareAttempts = 0;
+
   /// Every client the hub asked for, in order (unless [make] says otherwise).
   final List<FakeHubClient> clients = <FakeHubClient>[];
 
@@ -76,10 +82,14 @@ final class HubRig {
       clients.add(created);
       return created;
     },
-    prefsFactory: (FushiDatabase db) => TwitchPrefsStore(
-      read: (String key) async => _storage[key],
-      write: (String key, String value) async => _storage[key] = value,
-    ),
+    prefsFactory: (FushiDatabase db) {
+      prepareAttempts++;
+      if (failPrepare) throw StateError('the preferences cannot be opened');
+      return TwitchPrefsStore(
+        read: (String key) async => _storage[key],
+        write: (String key, String value) async => _storage[key] = value,
+      );
+    },
     endpointsFactory: () => TwitchEndpointStore(vault: _MemoryVault()),
     credentialVaultFactory: () => _MemoryVault(),
   );

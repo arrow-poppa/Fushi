@@ -29,6 +29,9 @@ const ValueKey<String> _startFailure = ValueKey<String>(
   'twitch-feed-start-failure',
 );
 
+// Another valid Client ID: switching to it shuts the running worker down.
+const String _otherClientId = 'zyxwvu9876543210';
+
 Future<void> _noPlay(
   BuildContext context, {
   required TwitchClient client,
@@ -47,12 +50,12 @@ void _phone(WidgetTester tester) {
   addTearDown(tester.view.reset);
 }
 
-Widget _tab(HubRig rig) => MaterialApp(
+Widget _tab(HubRig rig, {bool active = true}) => MaterialApp(
   theme: ThemeData.dark(),
   home: Scaffold(
     body: TwitchFeedPage(
       database: rig.database,
-      active: true,
+      active: active,
       onPlay: _noPlay,
       hub: rig.hub,
       gate: () => rig.gate,
@@ -323,6 +326,74 @@ void main() {
       await tester.pumpAndSettle();
       expect(rig.hub.sessionState, TwitchSessionState.signedIn);
       expect(find.byKey(_startFailure), findsNothing);
+      expect(find.byType(TwitchFeedTabs), findsOneWidget);
+    });
+
+    testWidgets('a failure stays until the user retries: neither a lifecycle '
+        'change nor the tab being shown again clears it or tries again', (
+      WidgetTester tester,
+    ) async {
+      _phone(tester);
+      final HubRig rig = hubRig(restored: kStoredSession)..failPrepare = true;
+
+      await tester.pumpWidget(_tab(rig));
+      await tester.pumpAndSettle();
+      expect(find.byKey(_startFailure), findsOneWidget);
+      expect(rig.prepareAttempts, 1);
+
+      // An unfocused desktop window, then back: neither is the user's retry.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pumpAndSettle();
+      expect(find.byKey(_startFailure), findsOneWidget);
+      expect(find.byKey(_loading), findsNothing);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.byKey(_startFailure), findsOneWidget);
+      expect(find.byKey(_loading), findsNothing);
+
+      // The tab hidden and shown again: the same.
+      await tester.pumpWidget(_tab(rig, active: false));
+      await tester.pumpAndSettle();
+      expect(find.byKey(_startFailure), findsOneWidget);
+      await tester.pumpWidget(_tab(rig));
+      await tester.pumpAndSettle();
+      expect(find.byKey(_startFailure), findsOneWidget);
+      expect(find.byKey(_loading), findsNothing);
+      expect(rig.prepareAttempts, 1, reason: 'nobody asked for another try');
+
+      rig.failPrepare = false;
+      await tester.tap(find.text(TwitchText.retry));
+      await tester.pumpAndSettle();
+      expect(rig.prepareAttempts, 2);
+      expect(find.byKey(_startFailure), findsNothing);
+      expect(rig.hub.sessionState, TwitchSessionState.signedIn);
+    });
+
+    testWidgets('a start made elsewhere settles an old failure: the tab goes '
+        'on following the hub', (WidgetTester tester) async {
+      _phone(tester);
+      final HubRig rig = hubRig(restored: kStoredSession)..failStarts('native');
+
+      await tester.pumpWidget(_tab(rig));
+      await tester.pumpAndSettle();
+      expect(find.byKey(_startFailure), findsOneWidget);
+      expect(rig.clients, hasLength(1));
+
+      // The settings page starts the worker; the tab is not asked to retry.
+      rig.failStarts(null);
+      await rig.hub.restart();
+      await tester.pumpAndSettle();
+      expect(rig.hub.sessionState, TwitchSessionState.signedIn);
+      expect(find.byType(TwitchFeedTabs), findsOneWidget);
+      final int started = rig.clients.length;
+
+      // The worker is shut down cleanly (a new Client ID): the tab, which has
+      // nothing failed on record any more, starts it again by itself.
+      expect(await rig.hub.setClientId(_otherClientId), isTrue);
+      await tester.pumpAndSettle();
+      expect(rig.clients, hasLength(started + 1));
+      expect(find.byKey(_startFailure), findsNothing);
+      expect(find.byKey(_loading), findsNothing);
       expect(find.byType(TwitchFeedTabs), findsOneWidget);
     });
 

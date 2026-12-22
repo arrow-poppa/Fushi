@@ -108,12 +108,15 @@ enum _ConfigStep { resolvers, filter, direct, provider }
 /// configuration at all.
 enum TwitchSessionUse {
   /// A live stream resolved by the core: the user's endpoints, then (when the
-  /// user switched it on) Twitch's internal API. Relies on every step.
+  /// user switched it on) Twitch's internal API. Relies on the endpoint
+  /// profiles, the request filter and the internal-API switch. Not on the
+  /// provider flag: that only gates the core's endpoint health probes, and
+  /// resolving never reads it.
   liveStream,
 
   /// A video or a clip straight from Twitch's internal API: no proxy is asked,
-  /// so the endpoint profiles and the provider flag do not matter. The request
-  /// filter and the internal-API switch do.
+  /// so the endpoint profiles do not matter. The request filter and the
+  /// internal-API switch do.
   recording,
 
   /// A live chat: only a ready worker. Nothing of the configuration is used, so
@@ -127,13 +130,18 @@ Set<_ConfigStep> _stepsOf(TwitchSessionUse use) => switch (use) {
     _ConfigStep.resolvers,
     _ConfigStep.filter,
     _ConfigStep.direct,
-    _ConfigStep.provider,
   },
   TwitchSessionUse.recording => const <_ConfigStep>{
     _ConfigStep.filter,
     _ConfigStep.direct,
   },
   TwitchSessionUse.chat => const <_ConfigStep>{},
+};
+
+/// The steps some session relies on: a refusal of one of these leaves the worker
+/// behind, so that the next player session applies the configuration again.
+final Set<_ConfigStep> _sessionSteps = <_ConfigStep>{
+  for (final TwitchSessionUse use in TwitchSessionUse.values) ..._stepsOf(use),
 };
 
 /// Codes of [TwitchHubException].
@@ -343,7 +351,12 @@ class TwitchSessionHub extends ChangeNotifier {
   Future<void>? _loading;
   TwitchDeviceLogin? _login;
   final Set<Object> _providerOwners = <Object>{};
-  bool _providerActive = false;
+
+  /// The provider flag the worker was last told to hold, taken as held as soon
+  /// as it is sent (commands reach the worker in order, so the newest one wins).
+  /// Null after a refused push: what the worker holds is then unknown, and the
+  /// next call sends it again.
+  bool? _providerActive = false;
   List<EndpointHealthStatus> _health = const <EndpointHealthStatus>[];
   bool _restartNeeded = false;
   String? _lastRedirectError;
@@ -605,9 +618,9 @@ class TwitchSessionHub extends ChangeNotifier {
   /// reconnect a stale player to a different account or a replaced client.
   ///
   /// [use] says what the session relies on: only that part of the worker's
-  /// configuration has to be applied and accepted. A live stream asks for all of
-  /// it (the default), a video or a clip for the request filter and the
-  /// internal-API switch, a chat for nothing.
+  /// configuration has to be applied and accepted. A live stream (the default)
+  /// asks for the endpoint profiles, the request filter and the internal-API
+  /// switch, a video or a clip for the last two, a chat for nothing.
   ///
   /// Throws [TwitchException]: `closed` for a client that is not the hub's,
   /// `worker_crashed` when it cannot be started, `configuration_required` when
@@ -739,19 +752,12 @@ class TwitchSessionHub extends ChangeNotifier {
     required bool clearIfEmpty,
   }) async {
     final int targetVersion = _configVersion;
+    final String? before = configErrorCode;
     _configErrors.clear();
     final TwitchPrefsStore? prefs = _prefs;
     final ({List<TwitchEndpointProfile> profiles, TwitchEndpointPolicy policy})
     resolved = effectiveResolverConfig();
     final List<TwitchEndpointProfile> profiles = resolved.profiles;
-    Future<void> attempt(_ConfigStep step, Future<void> Function() call) async {
-      try {
-        await call();
-      } on TwitchException catch (e) {
-        _configErrors.putIfAbsent(step, () => e.code);
-      }
-    }
-
     if (profiles.isNotEmpty || clearIfEmpty) {
       try {
         await client.configureResolvers(
@@ -766,31 +772,76 @@ class TwitchSessionHub extends ChangeNotifier {
           ),
         );
       } on TwitchException catch (e) {
-        if (profiles.isEmpty) {
+        if (!identical(client, _client)) {
+          // A replaced worker has no say in what the current one holds.
+        } else if (profiles.isEmpty) {
           // The core cannot clear its list in place: a new worker will.
           _restartNeeded = true;
           _resolversStale = true;
         } else {
-          _configErrors.putIfAbsent(_ConfigStep.resolvers, () => e.code);
+          _configErrors[_ConfigStep.resolvers] = e.code;
         }
       }
     }
-    await attempt(
+    await _runStep(
+      client,
       _ConfigStep.filter,
       () => client.configureFilter(
         (prefs?.filter ?? const TwitchFilterSettings()).toConfig(),
       ),
     );
-    await attempt(_ConfigStep.direct, () => _pushDirectPlayback(client));
-    final bool wantActive = _providerOwners.isNotEmpty;
-    await attempt(_ConfigStep.provider, () async {
-      await client.setProviderActive(wantActive);
-      _providerActive = wantActive;
-    });
-    if (identical(client, _client) && _configErrors.isEmpty) {
-      _appliedConfigVersion = targetVersion;
+    await _runStep(
+      client,
+      _ConfigStep.direct,
+      () => _pushDirectPlayback(client),
+    );
+    await _pushProvider(client);
+    // Written on both outcomes: a restarted worker keeps its client object, and
+    // what was applied to the previous one says nothing about this one.
+    if (identical(client, _client)) {
+      final bool behind = _configErrors.keys.any(_sessionSteps.contains);
+      _appliedConfigVersion = behind ? -1 : targetVersion;
     }
+    if (configErrorCode != before) _notify();
     return targetVersion;
+  }
+
+  /// Runs one configuration step on [client] and keeps the core's verdict under
+  /// [step]: a refusal is recorded, and a later success of the same step clears
+  /// it. A [client] that has been replaced meanwhile has no say. Returns whether
+  /// the step was accepted; the caller announces a changed [configErrorCode].
+  Future<bool> _runStep(
+    TwitchClient client,
+    _ConfigStep step,
+    Future<void> Function() call,
+  ) async {
+    String? refusal;
+    try {
+      await call();
+    } on TwitchException catch (e) {
+      refusal = e.code;
+    }
+    if (identical(client, _client)) {
+      if (refusal == null) {
+        _configErrors.remove(step);
+      } else {
+        _configErrors[step] = refusal;
+      }
+    }
+    return refusal == null;
+  }
+
+  /// Tells [client] whether anything needs the provider (the flag gates the
+  /// core's endpoint health probes, nothing else).
+  Future<void> _pushProvider(TwitchClient client) async {
+    final bool wantActive = _providerOwners.isNotEmpty;
+    _providerActive = wantActive;
+    final bool accepted = await _runStep(
+      client,
+      _ConfigStep.provider,
+      () => client.setProviderActive(wantActive),
+    );
+    if (!accepted && identical(client, _client)) _providerActive = null;
   }
 
   /// What the core is told about Twitch's internal API: [internalApiInUse], not
@@ -848,17 +899,16 @@ class TwitchSessionHub extends ChangeNotifier {
     final bool changed = inUse
         ? _providerOwners.add(owner)
         : _providerOwners.remove(owner);
-    if (!changed) return;
+    // A repeated call changes nothing, unless a refused push left what the
+    // worker holds unknown.
+    if (!changed && _providerActive != null) return;
     final TwitchClient? current = client;
-    final bool wantActive = _providerOwners.isNotEmpty;
-    if (current == null || wantActive == _providerActive) return;
-    try {
-      await current.setProviderActive(wantActive);
-      _providerActive = wantActive;
-    } on TwitchException catch (e) {
-      _configErrors.putIfAbsent(_ConfigStep.provider, () => e.code);
-      _notify();
+    if (current == null || _providerOwners.isNotEmpty == _providerActive) {
+      return;
     }
+    final String? before = configErrorCode;
+    await _pushProvider(current);
+    if (configErrorCode != before) _notify();
   }
 
   // ── account ──────────────────────────────────────────────────────────────
@@ -1051,13 +1101,12 @@ class TwitchSessionHub extends ChangeNotifier {
       // A worker that is still starting re-applies its configuration when the
       // version moved; a later one starts with the saved value.
       _configVersion++;
-    } else {
-      try {
-        await _pushDirectPlayback(running);
-      } on TwitchException catch (e) {
-        _configErrors.putIfAbsent(_ConfigStep.direct, () => e.code);
-        _configVersion++;
-      }
+    } else if (!await _runStep(
+      running,
+      _ConfigStep.direct,
+      () => _pushDirectPlayback(running),
+    )) {
+      _configVersion++;
     }
     _notify();
   }

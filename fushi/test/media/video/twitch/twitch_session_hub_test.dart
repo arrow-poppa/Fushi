@@ -1588,6 +1588,101 @@ void main() {
       await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
     });
 
+    test('a provider toggle refused once never blocks a live stream, and the '
+        'same owner turning it on again clears the error', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      final Object tab = Object();
+      await rig.hub.setProviderInUse(tab, inUse: true);
+      expect(client.count('provider:on'), 1);
+
+      // The tab is hidden and the worker does not answer in time.
+      client.failProvider = 'timeout';
+      await rig.hub.setProviderInUse(tab, inUse: false);
+      expect(rig.hub.configErrorCode, 'timeout');
+
+      final int pushes = client.countPrefix('resolvers:');
+      await rig.hub.ensurePlayerSession(client);
+      expect(
+        client.countPrefix('resolvers:'),
+        pushes,
+        reason: 'no pass for a flag that no session uses',
+      );
+
+      client.failProvider = null;
+      await rig.hub.setProviderInUse(tab, inUse: true);
+      expect(
+        client.count('provider:on'),
+        2,
+        reason: 'what the worker holds is unknown, so it is sent again',
+      );
+      expect(rig.hub.configErrorCode, isNull);
+    });
+
+    test(
+      'a provider step refused at start does not make every live stream push '
+      'the configuration again, and any later call sends it again',
+      () async {
+        final FakeHubClient client = FakeHubClient()..failProvider = 'timeout';
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
+        expect(rig.hub.configErrorCode, 'timeout');
+
+        await rig.hub.ensurePlayerSession(client);
+        await rig.hub.ensurePlayerSession(client);
+        expect(client.countPrefix('resolvers:'), 1);
+
+        client.failProvider = null;
+        await rig.hub.setProviderInUse(Object(), inUse: false);
+        expect(client.count('provider:off'), 2);
+        expect(rig.hub.configErrorCode, isNull);
+      },
+    );
+
+    test('the internal-API step clears its refusal as soon as it is '
+        'accepted', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+
+      client.failDirect = 'invalid_request';
+      await rig.hub.setUseInternalApi(true);
+      expect(rig.hub.configErrorCode, 'invalid_request');
+
+      client.failDirect = null;
+      await rig.hub.setUseInternalApi(false);
+      expect(rig.hub.configErrorCode, isNull);
+    });
+
+    test('a step refused while a crashed worker restarts is applied again by '
+        'the next session', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+
+      // The restart reuses the client object, and what the dead worker had
+      // applied says nothing about the new one.
+      client.crash();
+      expect(rig.hub.status, TwitchHubStatus.crashed);
+      client.failFilter = 'invalid_request';
+      await rig.hub.ensureReady();
+      expect(rig.hub.configErrorCode, 'invalid_request');
+
+      client.failFilter = null;
+      final int filters = client.count('filter');
+      await rig.hub.ensurePlayerSession(client);
+      expect(client.count('filter'), filters + 1);
+      expect(rig.hub.configErrorCode, isNull);
+    });
+
     test('a changed event transport waits for the restart without stopping '
         'any session', () async {
       final FakeHubClient client = FakeHubClient();

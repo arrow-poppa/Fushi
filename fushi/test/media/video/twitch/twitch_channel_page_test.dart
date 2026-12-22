@@ -668,48 +668,53 @@ void main() {
     }
   });
 
-  testWidgets('Follow and Subscribe share a line only where they fit', (
-    WidgetTester tester,
-  ) async {
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+  testWidgets(
+    'Follow and Subscribe stack on a phone and share a line when wide',
+    (WidgetTester tester) async {
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
 
-    Future<(Rect, Rect)> buttonsAt(double width) async {
-      tester.view.physicalSize = Size(width, 900);
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TwitchChannelPage(
-            key: UniqueKey(),
-            gate: () => true,
-            login: 'creator',
-            dataSource: _FakeChannelDataSource(
-              pageData: _liveData(following: true),
+      Future<(Rect, Rect)> buttonsAt(double width) async {
+        tester.view.physicalSize = Size(width, 900);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TwitchChannelPage(
+              key: UniqueKey(),
+              gate: () => true,
+              login: 'creator',
+              dataSource: _FakeChannelDataSource(
+                pageData: _liveData(following: true),
+              ),
+              onPlayLive: (_, _, _) async {},
             ),
-            onPlayLive: (_, _, _) async {},
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull);
-      return (
-        tester.getRect(
-          find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
-        ),
-        tester.getRect(
-          find.byKey(const ValueKey<String>('twitch-channel-subscribe-button')),
-        ),
-      );
-    }
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        return (
+          tester.getRect(
+            find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
+          ),
+          tester.getRect(
+            find.byKey(
+              const ValueKey<String>('twitch-channel-subscribe-button'),
+            ),
+          ),
+        );
+      }
 
-    final (Rect narrowFollow, Rect narrowSubscribe) = await buttonsAt(360);
-    expect(narrowSubscribe.top, greaterThanOrEqualTo(narrowFollow.bottom));
-    expect(narrowFollow.right, lessThanOrEqualTo(360));
-    expect(narrowSubscribe.right, lessThanOrEqualTo(360));
+      final (Rect narrowFollow, Rect narrowSubscribe) = await buttonsAt(360);
+      expect(narrowSubscribe.top, greaterThanOrEqualTo(narrowFollow.bottom));
+      for (final Rect button in <Rect>[narrowFollow, narrowSubscribe]) {
+        expect((button.left, button.right), (16.0, 344.0));
+      }
 
-    final (Rect wideFollow, Rect wideSubscribe) = await buttonsAt(900);
-    expect(wideSubscribe.top, wideFollow.top);
-    expect(wideSubscribe.left, greaterThan(wideFollow.right));
-  });
+      final (Rect wideFollow, Rect wideSubscribe) = await buttonsAt(900);
+      expect(wideSubscribe.top, wideFollow.top);
+      expect(wideSubscribe.left, greaterThan(wideFollow.right));
+      expect(wideSubscribe.width, wideFollow.width);
+    },
+  );
 
   testWidgets(
     'session ended state and compact player channel header work cleanly',

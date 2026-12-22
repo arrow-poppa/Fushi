@@ -30,6 +30,7 @@ import 'package:fushi/src/utils/components/fushi_staggered_entrance.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/fushi_icons.dart';
+import 'package:fushi/src/utils/misc/platform_utils.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -1419,108 +1420,121 @@ class _ChannelHeader extends StatelessWidget {
                 const SizedBox(height: 12),
               ],
               // Twitch's pair of actions. Both are links, since Twitch lets no
-              // other app follow or subscribe. They share a line where they
-              // fit and take one each where they do not.
-              Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                children: <Widget>[
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: following
-                          ? palette.accentSubtle
-                          : palette.surfaceButton,
-                      borderRadius: const BorderRadius.all(Radius.circular(8)),
-                      border: following
-                          ? Border.all(color: palette.accent, width: 1)
-                          : null,
+              // other app follow or subscribe. Their labels say where they go,
+              // which is too long for two to share a phone's width: each takes
+              // a line there, and they share one from the medium size up.
+              LayoutBuilder(
+                builder: (BuildContext context, BoxConstraints constraints) {
+                  final Widget follow = _ChannelActionButton(
+                    key: const ValueKey<String>('twitch-channel-follow-button'),
+                    icon: FushiIcons.favorite,
+                    iconFill: following ? 1 : 0,
+                    label: following
+                        ? TwitchText.followingOnTwitch
+                        : TwitchText.followOnTwitch,
+                    background: following
+                        ? palette.accentSubtle
+                        : palette.surfaceButton,
+                    foreground: following
+                        ? palette.accentText
+                        : palette.textPrimary,
+                    border: following
+                        ? Border.all(color: palette.accent, width: 1)
+                        : null,
+                    onPressed: onOpenChannel,
+                  );
+                  final Widget subscribe = _ChannelActionButton(
+                    key: const ValueKey<String>(
+                      'twitch-channel-subscribe-button',
                     ),
-                    child: FushiPlainButton(
-                      key: const ValueKey<String>(
-                        'twitch-channel-follow-button',
-                      ),
-                      onPressed: onOpenChannel,
-                      borderRadius: const BorderRadius.all(Radius.circular(8)),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            FushiIcon(
-                              FushiIcons.favorite,
-                              size: 18,
-                              fill: following ? 1 : 0,
-                              color: following
-                                  ? palette.accentText
-                                  : palette.textPrimary,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                following
-                                    ? TwitchText.followingOnTwitch
-                                    : TwitchText.followOnTwitch,
-                                style: theme.textTheme.labelLarge?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: following
-                                      ? palette.accentText
-                                      : palette.textPrimary,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: palette.accent,
-                      borderRadius: const BorderRadius.all(Radius.circular(8)),
-                    ),
-                    child: FushiPlainButton(
-                      key: const ValueKey<String>(
-                        'twitch-channel-subscribe-button',
-                      ),
-                      onPressed: onOpenChannel,
-                      borderRadius: const BorderRadius.all(Radius.circular(8)),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            const FushiIcon(
-                              FushiIcons.star,
-                              size: 18,
-                              color: Colors.white,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                'Subscribe on Twitch',
-                                style: theme.textTheme.labelLarge?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.white,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+                    icon: FushiIcons.star,
+                    label: 'Subscribe on Twitch',
+                    background: palette.accent,
+                    foreground: Colors.white,
+                    onPressed: onOpenChannel,
+                  );
+                  if (windowSizeClassOf(constraints) ==
+                      WindowSizeClass.compact) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        follow,
+                        const SizedBox(height: 8),
+                        subscribe,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: <Widget>[
+                      Expanded(child: follow),
+                      const SizedBox(width: 10),
+                      Expanded(child: subscribe),
+                    ],
+                  );
+                },
               ),
             ],
           ),
         ),
       ],
+    );
+  }
+}
+
+/// One of the channel header's two actions, as wide as the slot it is given.
+class _ChannelActionButton extends StatelessWidget {
+  const _ChannelActionButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.background,
+    required this.foreground,
+    required this.onPressed,
+    this.iconFill,
+    this.border,
+  });
+
+  final IconData icon;
+  final double? iconFill;
+  final String label;
+  final Color background;
+  final Color foreground;
+  final BoxBorder? border;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    const BorderRadius radius = BorderRadius.all(Radius.circular(8));
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: radius,
+        border: border,
+      ),
+      child: FushiPlainButton(
+        onPressed: onPressed,
+        borderRadius: radius,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              FushiIcon(icon, size: 18, fill: iconFill, color: foreground),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: foreground,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

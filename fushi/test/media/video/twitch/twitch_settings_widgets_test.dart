@@ -181,6 +181,16 @@ Future<void> _tapIn(WidgetTester tester, Finder finder) async {
 Future<void> _tapText(WidgetTester tester, String text) =>
     _tapIn(tester, find.text(text));
 
+/// Picks [label] in the video-source row, in whichever form the row takes at
+/// this width: a segment of the strip, or, when the four names do not fit on a
+/// line, the menu the design system's row opens.
+Future<void> _pickSource(WidgetTester tester, String label) async {
+  if (find.text(label).evaluate().isEmpty) {
+    await _tapText(tester, TwitchText.playbackSourceTitle);
+  }
+  await _tapIn(tester, find.text(label).last);
+}
+
 VoidCallback? _pressOf<T extends Widget>(
   WidgetTester tester,
   String label,
@@ -352,7 +362,7 @@ void main() {
       expect(find.byKey(proxies), findsNothing);
 
       // Choosing Proxy only opens the list: nothing is saved or configured.
-      await _tapText(tester, TwitchText.playbackSourceProxy);
+      await _pickSource(tester, TwitchText.playbackSourceProxy);
       expect(find.byKey(proxies), findsOneWidget);
       expect(find.byKey(note), findsOneWidget);
       expect(find.text(TwitchText.proxyThirdPartyTag), findsOneWidget);
@@ -383,7 +393,7 @@ void main() {
       expect(rig.hub.prefs!.proxyChoice, kTwitchProxyAutomatic);
 
       // Official player mode hides proxy picker and shows official card.
-      await _tapText(tester, TwitchText.playbackSourceOfficial);
+      await _pickSource(tester, TwitchText.playbackSourceOfficial);
       expect(
         find.byKey(const ValueKey<String>('twitch-playback-official-card')),
         findsOneWidget,
@@ -391,7 +401,7 @@ void main() {
       expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
 
       // Custom endpoint mode reveals custom profiles and routing sections.
-      await _tapText(tester, TwitchText.playbackSourceCustom);
+      await _pickSource(tester, TwitchText.playbackSourceCustom);
       for (final String section in <String>['endpoints', 'routing']) {
         expect(
           find.byKey(ValueKey<String>('twitch-section-$section')),

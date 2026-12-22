@@ -84,6 +84,10 @@ abstract final class TwitchText {
       'The page could not be opened in a browser.';
   static const String accountNotChecked = 'Not checked yet';
   static const String accountCheck = 'Check sign-in';
+
+  /// Shown while the worker that restores the stored sign-in is starting: the
+  /// account is neither signed in nor signed out until it has answered.
+  static const String accountChecking = 'Checking your Twitch account…';
   // ── Twitch tab, before the catalog ──────────────────────────────────────
 
   static const String feedSignInTitle = 'Sign in to Twitch';
@@ -100,6 +104,11 @@ abstract final class TwitchText {
       'ID in Twitch settings.';
   static const String feedOpenTwitch = 'Open Twitch';
   static const String feedSettings = 'Twitch settings';
+
+  /// Spoken label of the placeholder the tab shows while Twitch starts.
+  static const String feedLoading = 'Loading Twitch…';
+  static const String feedStartFailedTitle = 'Twitch could not start';
+  static const String feedCrashedTitle = 'Twitch stopped unexpectedly';
 
   static const String accountNeedsSetup =
       'Turn Twitch on and add your Client ID to sign in.';

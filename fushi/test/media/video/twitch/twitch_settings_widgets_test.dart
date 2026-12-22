@@ -18,8 +18,10 @@ import 'package:fushi/src/utils/components/settings_shared.dart'
     show AdaptiveSettingsSwitchRow;
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart'
-    show TwitchEventTransport, TwitchVault;
+    show TwitchClient, TwitchEventTransport, TwitchVault;
 import 'package:material_ui/material_ui.dart';
+
+import 'twitch_fake_client.dart';
 
 // The settings are built from the hub only, so these tests give them a hub with
 // in-memory storage and a client factory that must not be reached (or fails
@@ -75,11 +77,17 @@ class _MemoryVault implements TwitchVault {
 }
 
 class _Rig {
-  _Rig({this.gate = true, Map<String, String>? prefs, String? profilesJson})
-    : storage = _Storage(prefs),
-      profiles = _MemoryVault(profilesJson);
+  _Rig({
+    this.gate = true,
+    Map<String, String>? prefs,
+    String? profilesJson,
+    TwitchClient Function(String, TwitchEventTransport)? make,
+  }) : storage = _Storage(prefs),
+       profiles = _MemoryVault(profilesJson),
+       _make = make;
 
   final bool gate;
+  final TwitchClient Function(String, TwitchEventTransport)? _make;
   final _Storage storage;
   final _MemoryVault profiles;
   final _MemoryVault credentials = _MemoryVault();
@@ -90,6 +98,8 @@ class _Rig {
     gate: () => gate,
     clientFactory: (String id, TwitchEventTransport transport) {
       clientsCreated++;
+      final TwitchClient Function(String, TwitchEventTransport)? make = _make;
+      if (make != null) return make(id, transport);
       throw StateError(_secretMessage);
     },
     prefsFactory: (FushiDatabase db) =>
@@ -103,8 +113,14 @@ _Rig _rig({
   bool gate = true,
   Map<String, String>? prefs,
   String? profilesJson,
+  TwitchClient Function(String, TwitchEventTransport)? make,
 }) {
-  final _Rig rig = _Rig(gate: gate, prefs: prefs, profilesJson: profilesJson);
+  final _Rig rig = _Rig(
+    gate: gate,
+    prefs: prefs,
+    profilesJson: profilesJson,
+    make: make,
+  );
   addTearDown(() => rig.hub.dispose());
   return rig;
 }
@@ -395,13 +411,16 @@ void main() {
 
   group('the account', () {
     testWidgets(
-      'signing in starts the worker only when asked, and fails by code',
+      'checking the account starts the worker only when asked, and fails by code',
       (WidgetTester tester) async {
         final _Rig rig = _rig(prefs: _withClientId);
         await rig.hub.prepare(rig.database);
         await _show(tester, TwitchAccountSection(hub: rig.hub));
         expect(rig.clientsCreated, 0);
-        await _tapText(tester, TwitchText.signIn);
+        // Nothing has asked the worker, so the session is not known: the one
+        // thing offered is to check it, not to sign in.
+        expect(find.text(TwitchText.signIn), findsNothing);
+        await _tapText(tester, TwitchText.accountCheck);
         expect(rig.clientsCreated, 1);
         // A start that failed says why by its code, never by what it said.
         expect(find.text(TwitchText.errorFor('bridge')), findsOneWidget);
@@ -864,10 +883,17 @@ void main() {
       );
     }
 
-    testWidgets('a configured build offers the sign-in in the tab itself', (
+    testWidgets('a signed-out user is offered the sign-in in the tab itself', (
       WidgetTester tester,
     ) async {
-      final _Rig rig = _rig(prefs: _withClientId);
+      // A worker that started and found no stored session.
+      final _Rig rig = _rig(
+        prefs: _withClientId,
+        make: (String id, TwitchEventTransport transport) => FakeHubClient(),
+      );
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      expect(rig.hub.sessionState, TwitchSessionState.signedOut);
       await showPanel(tester, rig);
       expect(find.text(TwitchText.feedSignInIntro), findsOneWidget);
       expect(find.byType(TwitchAccountSection), findsOneWidget);
@@ -886,8 +912,6 @@ void main() {
       expect(find.text(TwitchText.signedOut), findsNothing);
       expect(find.textContaining('fushi://'), findsNothing);
       expect(find.byType(FushiFilledButton), findsOneWidget);
-      // Showing the tab starts nothing; only the sign-in button does.
-      expect(rig.clientsCreated, 0);
       expect(rig.credentials.reads, 0);
     });
 
@@ -940,7 +964,11 @@ void main() {
       expect(rig.hub.status, TwitchHubStatus.disabled);
       await _tapText(tester, TwitchText.feedTurnOn);
       expect(rig.hub.prefs!.active, isTrue);
-      expect(find.text(TwitchText.signIn), findsOneWidget);
+      // Turned on, not started: nothing is known about the account yet, so the
+      // panel offers to check it and does not invite anyone to sign in.
+      expect(find.text(TwitchText.accountCheck), findsOneWidget);
+      expect(find.text(TwitchText.signIn), findsNothing);
+      expect(find.text(TwitchText.feedSignInIntro), findsNothing);
       expect(rig.clientsCreated, 0);
     });
   });

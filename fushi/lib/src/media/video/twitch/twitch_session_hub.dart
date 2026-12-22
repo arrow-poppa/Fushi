@@ -77,6 +77,27 @@ enum TwitchHubStatus {
   crashed,
 }
 
+/// What the hub knows about the user's Twitch session.
+///
+/// Only the native worker reads the session: it restores the stored sign-in
+/// while it starts. Until a worker is ready the answer is therefore *not known
+/// yet*, which is not the same as signed out, and a signed-in user whose worker
+/// is still starting (or restarting after a crash) must never be offered the
+/// sign-in. The hub deliberately has no `bool signedIn`: a boolean cannot say
+/// "unknown", and every caller has to decide what unknown means for it.
+enum TwitchSessionState {
+  /// No ready worker has said: Twitch is off or unconfigured, the worker is not
+  /// started, is starting, failed or died. Show a neutral state, never a
+  /// sign-in prompt.
+  unknown,
+
+  /// A ready worker holds no session.
+  signedOut,
+
+  /// A ready worker holds a session (the restored one, or a fresh sign-in).
+  signedIn,
+}
+
 /// Codes of [TwitchHubException].
 abstract final class TwitchHubCode {
   static const String unavailable = 'unavailable';
@@ -330,11 +351,29 @@ class TwitchSessionHub extends ChangeNotifier {
       ? _client
       : null;
 
-  /// The session. Meaningful once the client started (a fresh [TwitchAuthState]
-  /// otherwise).
+  /// The session's details (the login name). Decide nothing from it: before
+  /// the worker is ready it is the empty state of "not signed in", which is
+  /// not what the session is, only what is not known yet. Ask [sessionState].
   TwitchAuthState get auth => _client?.auth ?? const TwitchAuthState();
 
-  bool get signedIn => auth.authenticated;
+  /// What is known about the session right now. [TwitchSessionState.signedIn]
+  /// and [TwitchSessionState.signedOut] come only from a ready worker (which
+  /// restored the stored session before it became ready); every other moment is
+  /// [TwitchSessionState.unknown]. `signedIn` implies [client] is not null.
+  TwitchSessionState get sessionState {
+    final TwitchClient? ready = client;
+    if (ready == null) return TwitchSessionState.unknown;
+    return ready.authenticated
+        ? TwitchSessionState.signedIn
+        : TwitchSessionState.signedOut;
+  }
+
+  /// Whether [expected] is the ready client and it holds a session: what a page
+  /// opened with [expected] asks before it offers anything that needs the
+  /// account. Not known counts as no.
+  bool holdsSession(TwitchClient expected) =>
+      identical(client, expected) &&
+      sessionState == TwitchSessionState.signedIn;
 
   /// The sign-in in progress (or the last one), or null.
   TwitchDeviceLogin? get login => _login;

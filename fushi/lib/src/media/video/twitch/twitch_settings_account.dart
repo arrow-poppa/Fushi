@@ -12,6 +12,12 @@
 /// by the buttons here, and the hub decides whether that is allowed (gate,
 /// switch, Client ID). Only short codes are shown for failures, never a token,
 /// a response or an address.
+///
+/// The stored sign-in is read by the worker as it starts, so until a worker is
+/// ready the session is not known ([TwitchSessionState.unknown]): the section
+/// then says so ("Checking your Twitch account…", "Not checked yet") and offers
+/// to check, but never says "not signed in" and never offers the sign-in, which
+/// belongs to a session known to be signed out.
 library;
 
 import 'dart:async';
@@ -75,7 +81,7 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
   /// stored session turned out to be valid.
   Future<void> _signIn() => runAction(() async {
     await _hub.ensureReady();
-    if (_hub.signedIn) return;
+    if (_hub.sessionState == TwitchSessionState.signedIn) return;
     _openNextCode = true;
     _hub.startDeviceLogin();
   });
@@ -117,20 +123,32 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
     if (mounted) setState(() => infoText = TwitchText.signInCodeCopied);
   }
 
-  String _headline(TwitchHubStatus status, bool signedIn) => switch (status) {
-    TwitchHubStatus.ready =>
-      signedIn ? TwitchText.signedInAs(_hub.auth.login) : TwitchText.signedOut,
-    TwitchHubStatus.starting => TwitchText.statusStarting,
-    TwitchHubStatus.failed => TwitchText.statusFailed,
-    TwitchHubStatus.crashed => TwitchText.statusCrashed,
-    TwitchHubStatus.idle => TwitchText.accountNotChecked,
-    _ => TwitchText.signedOut,
-  };
+  /// What is known about the account, and no more: before a worker has
+  /// answered the session is neither signed in nor signed out.
+  String _headline(TwitchHubStatus status, TwitchSessionState session) =>
+      switch (session) {
+        TwitchSessionState.signedIn => TwitchText.signedInAs(_hub.auth.login),
+        TwitchSessionState.signedOut => TwitchText.signedOut,
+        TwitchSessionState.unknown => switch (status) {
+          TwitchHubStatus.starting => TwitchText.accountChecking,
+          TwitchHubStatus.idle => TwitchText.accountNotChecked,
+          TwitchHubStatus.failed => TwitchText.statusFailed,
+          TwitchHubStatus.crashed => TwitchText.statusCrashed,
+          // Twitch is off or not set up: there is no worker to ask, and the
+          // body says what is missing.
+          _ => TwitchText.signedOut,
+        },
+      };
 
   @override
   Widget build(BuildContext context) {
     final TwitchHubStatus status = _hub.status;
-    final bool signedIn = _hub.signedIn && status == TwitchHubStatus.ready;
+    final TwitchSessionState session = _hub.sessionState;
+    final bool signedIn = session == TwitchSessionState.signedIn;
+    // The worker is starting: the stored session is being read right now.
+    final bool checking =
+        session == TwitchSessionState.unknown &&
+        status == TwitchHubStatus.starting;
     final TwitchDeviceLogin? login = _hub.login;
     final bool signing = login != null && login.active;
     _openCodeOnce(login);
@@ -140,18 +158,18 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
           children: <Widget>[
             Expanded(
               child: Text(
-                _headline(status, signedIn),
+                _headline(status, session),
                 style: Theme.of(context).textTheme.titleMedium,
               ),
             ),
-            if (busy || status == TwitchHubStatus.starting)
+            if (busy || checking)
               const Padding(
                 padding: EdgeInsets.only(left: 8),
                 child: TwitchSpinner(),
               ),
           ],
         ),
-        const SizedBox(height: 12),
+        if (!checking) const SizedBox(height: 12),
       ],
       if (!_hub.canStart)
         const TwitchHint(TwitchText.accountNeedsSetup, bottom: 0)
@@ -164,8 +182,12 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
             label: const Text(TwitchText.signOut),
           ),
         )
+      else if (checking)
+        ..._checkingChildren()
+      else if (session == TwitchSessionState.signedOut)
+        ..._signedOutChildren(context, login, signing)
       else
-        ..._signedOutChildren(context, status, login, signing),
+        ..._unknownChildren(),
     ];
     return Column(
       key: const ValueKey<String>('twitch-account'),
@@ -178,14 +200,43 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
     );
   }
 
+  /// The stored sign-in is being read. The full section says so in its
+  /// headline; the compact one has no headline, so it carries the line itself.
+  List<Widget> _checkingChildren() => <Widget>[
+    if (widget.compact)
+      const Row(
+        children: <Widget>[
+          TwitchSpinner(),
+          SizedBox(width: 12),
+          Expanded(child: Text(TwitchText.accountChecking)),
+        ],
+      ),
+  ];
+
+  /// The session is not known (no worker started yet, or it could not start):
+  /// the one thing to offer is asking for it. Signing in waits for the answer.
+  List<Widget> _unknownChildren() => <Widget>[
+    Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: <Widget>[
+        FushiFilledButton.icon(
+          onPressed: busy ? null : () => unawaited(_check()),
+          icon: const FushiIcon(FushiIcons.refresh),
+          label: const Text(TwitchText.accountCheck),
+        ),
+        if (busy) const TwitchSpinner(),
+      ],
+    ),
+  ];
+
+  /// A ready worker holds no session: the device-code sign-in.
   List<Widget> _signedOutChildren(
     BuildContext context,
-    TwitchHubStatus status,
     TwitchDeviceLogin? login,
     bool signing,
   ) {
-    final bool starting = status == TwitchHubStatus.starting;
-    final bool working = busy || starting;
     return <Widget>[
       if (login != null &&
           login.state != TwitchDeviceLoginState.idle &&
@@ -200,17 +251,11 @@ class _TwitchAccountSectionState extends State<TwitchAccountSection>
           crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
             FushiFilledButton.icon(
-              onPressed: working ? null : () => unawaited(_signIn()),
+              onPressed: busy ? null : () => unawaited(_signIn()),
               icon: const FushiIcon(FushiIcons.login),
               label: const Text(TwitchText.signIn),
             ),
-            if (working) const TwitchSpinner(),
-            if (!widget.compact && status != TwitchHubStatus.ready)
-              FushiOutlinedButton.icon(
-                onPressed: working ? null : () => unawaited(_check()),
-                icon: const FushiIcon(FushiIcons.refresh),
-                label: const Text(TwitchText.accountCheck),
-              ),
+            if (busy) const TwitchSpinner(),
           ],
         ),
         const SizedBox(height: 12),

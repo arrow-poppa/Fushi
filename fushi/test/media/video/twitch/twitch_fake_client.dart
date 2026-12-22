@@ -25,6 +25,9 @@ final class FakeHubClient extends Fake implements TwitchClient {
   /// While set, `initialize` waits for it: a start held open on purpose.
   Completer<void>? initializeGate;
 
+  /// `initialize` fails with this error code while set (after the gate).
+  String? failInitialize;
+
   /// While set, `setProviderActive` (the last configuration step) waits for it.
   Completer<void>? providerGate;
 
@@ -73,6 +76,8 @@ final class FakeHubClient extends Fake implements TwitchClient {
     calls.add('initialize');
     final Completer<void>? gate = initializeGate;
     if (gate != null) await gate.future;
+    final String? code = failInitialize;
+    if (code != null) throw TwitchException(code);
     _auth = _restored;
   }
 
@@ -116,6 +121,39 @@ final class FakeHubClient extends Fake implements TwitchClient {
     if (code != null) throw TwitchException(code);
     return ResolverSummary.fromJson(<String, dynamic>{'active': active});
   }
+
+  // What the catalog asks for as it opens: nothing is listed.
+
+  @override
+  Future<TwitchPage<TwitchCategory>> topCategories({
+    int first = 20,
+    String? cursor,
+  }) async => const TwitchPage<TwitchCategory>(<TwitchCategory>[], null);
+
+  @override
+  Future<List<TwitchFollowedCarouselItem>> followedCarousel({
+    int first = 12,
+  }) async => const <TwitchFollowedCarouselItem>[];
+
+  @override
+  Future<TwitchPage<TwitchStream>> streams({
+    int first = 20,
+    String? cursor,
+    List<String> languages = const <String>[],
+    List<String> gameIds = const <String>[],
+    List<String> userIds = const <String>[],
+    List<String> userLogins = const <String>[],
+  }) async => const TwitchPage<TwitchStream>(<TwitchStream>[], null);
+
+  @override
+  Future<List<TwitchUser>> users({
+    List<String> ids = const <String>[],
+    List<String> logins = const <String>[],
+  }) async => const <TwitchUser>[];
+
+  @override
+  Future<List<TwitchChannel>> channels(List<String> broadcasterIds) async =>
+      const <TwitchChannel>[];
 
   @override
   Future<void> dispose() async {

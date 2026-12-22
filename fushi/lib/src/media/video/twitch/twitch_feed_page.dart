@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
 import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_feed_loading.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_language_picker.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
@@ -108,10 +109,18 @@ class TwitchFeedPage extends StatefulWidget {
     required this.active,
     required this.onPlay,
     this.onPlayRecording,
+    this.hub,
+    this.gate,
   });
   final FushiDatabase database;
   final bool active;
   final TwitchPlay onPlay;
+
+  /// The session hub; the app-wide one when null (tests pass their own).
+  final TwitchSessionHub? hub;
+
+  /// Optional override for [isTwitchSourcesAvailable] (used in tests).
+  final bool Function()? gate;
 
   /// Plays videos and clips in Fushi's player when the user opted into
   /// Twitch's internal API; null always opens the official embed.
@@ -123,19 +132,37 @@ class TwitchFeedPage extends StatefulWidget {
 
 class _TwitchFeedPageState extends State<TwitchFeedPage>
     with WidgetsBindingObserver {
-  final _hub = TwitchSessionHub.instance;
+  late final TwitchSessionHub _hub = widget.hub ?? TwitchSessionHub.instance;
+  bool get _available => widget.gate?.call() ?? isTwitchSourcesAvailable;
   bool _prepared = false, _busy = false;
+
+  /// The last activation ended in an error (see [_error]) without the hub
+  /// leaving [TwitchHubStatus.idle]: it is not tried again until the user asks.
+  bool _activationFailed = false;
   bool _foreground = true;
   String? _error;
   bool get _active => widget.active && _foreground;
   @override
   void initState() {
     super.initState();
-    if (!isTwitchSourcesAvailable) return;
+    if (!_available) return;
     WidgetsBinding.instance.addObserver(this);
     final state = WidgetsBinding.instance.lifecycleState;
     _foreground = state == null || state == AppLifecycleState.resumed;
+    _hub.addListener(_onHubChanged);
     unawaited(_activate());
+  }
+
+  /// The visible tab wants a started worker (it is what tells whether the user
+  /// is signed in). When the hub becomes startable while the tab is showing,
+  /// for instance after "Turn on Twitch" in the tab, start it. A tab covered
+  /// by another page (the settings) waits: it activates when that page closes.
+  void _onHubChanged() {
+    if (!mounted || !_prepared || _busy || _activationFailed) return;
+    final bool onTop = ModalRoute.of(context)?.isCurrent ?? true;
+    if (_active && onTop && _hub.status == TwitchHubStatus.idle) {
+      unawaited(_activate());
+    }
   }
 
   @override
@@ -151,9 +178,10 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
   }
 
   Future<void> _activate({bool retry = false}) async {
-    if (!isTwitchSourcesAvailable || _busy) return;
+    if (!_available || _busy) return;
     _busy = true;
     _error = null;
+    _activationFailed = false;
     try {
       if (!_prepared) {
         await _hub.prepare(widget.database);
@@ -167,6 +195,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
       }
     } catch (e) {
       _error = describeTwitchError(e);
+      _activationFailed = true;
     } finally {
       _busy = false;
       if (mounted) {
@@ -179,6 +208,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (_available) _hub.removeListener(_onHubChanged);
     if (_prepared) unawaited(_hub.setProviderInUse(this, inUse: false));
     super.dispose();
   }
@@ -209,7 +239,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
           tryPlayVod: _vodHook(widget.onPlayRecording, client),
           tryPlayClip: _clipHook(widget.onPlayRecording, client),
           sessionListenable: _hub,
-          isSessionActive: () => _hub.client == client && _hub.signedIn,
+          isSessionActive: () => _hub.holdsSession(client),
           onOpenSettings: _settings,
         ),
       ),
@@ -249,7 +279,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
         thumbnail: stream?.thumbnail(640, 360),
         latencyProfile: _hub.prefs!.latencyProfile,
         channelInfo: info,
-        onOpenChannel: _hub.signedIn
+        onOpenChannel: _hub.holdsSession(client)
             ? () {
                 if (from.mounted) {
                   unawaited(_openChannelPage(from, client, channel));
@@ -270,7 +300,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
 
   @override
   Widget build(BuildContext context) {
-    if (!isTwitchSourcesAvailable) return const SizedBox.shrink();
+    if (!_available) return const SizedBox.shrink();
     // Scroll views reserve [FushiFloatingChromeInset] as their own top spacer /
     // padding instead of wrapping the tab in [FushiFloatingChromeInsetPadding],
     // so content scrolls cleanly under the floating chrome and uses the full
@@ -284,65 +314,164 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
             color: palette.background,
             child: ListenableBuilder(
               listenable: _hub,
-              builder: (BuildContext context, Widget? _) {
-                final TwitchHubStatus status = _hub.status;
-                final TwitchClient? client = _hub.client;
-                if (_prepared && client != null && _hub.signedIn) {
-                  return _Catalog(
-                    key: ObjectKey(client),
-                    client: client,
-                    active: _active,
-                    settings: _settings,
-                    initialTab: _hub.prefs!.startTab,
-                    languages: _hub.prefs!.feedLanguages,
-                    onPlay: _play,
-                    onPlayRecording: widget.onPlayRecording,
-                    updateLanguages: (Set<String> selection) async {
-                      try {
-                        await _hub.prefs!.setFeedLanguages(selection);
-                      } catch (e) {
-                        if (mounted) {
-                          setState(() => _error = describeTwitchError(e));
-                        }
-                      }
-                    },
-                    error: _error,
-                  );
-                }
-                return ListView(
-                  padding: EdgeInsets.fromLTRB(12, chromeInset + 16, 12, 100),
-                  children: <Widget>[
-                    if (!_prepared && _error == null)
-                      Center(child: adaptiveIndicator(context: context))
-                    else if (!_prepared)
-                      Wrap(
-                        spacing: 8,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: <Widget>[
-                          if (_error != null) Text(_error!),
-                          FushiTextButton(
-                            onPressed: () => _activate(retry: true),
-                            child: const Text('Retry'),
-                          ),
-                        ],
-                      )
-                    else ...<Widget>[
-                      if (_error != null) Text(_error!),
-                      TwitchSignInPanel(hub: _hub, onOpenSettings: _settings),
-                      if (client != null && status == TwitchHubStatus.ready)
-                        _QueryField(
-                          label: 'Channel name',
-                          onSubmit: (String login) => _play(context, login),
-                          play: true,
-                        ),
-                    ],
-                  ],
-                );
-              },
+              builder: (BuildContext context, Widget? _) =>
+                  _body(context, chromeInset),
             ),
           );
         },
       ),
+    );
+  }
+
+  /// What the tab shows for what the hub knows.
+  ///
+  /// The session is read by the worker as it starts, so until a worker is ready
+  /// it is not known ([TwitchSessionState.unknown]) and the tab shows a
+  /// loading outline (or why the worker is not coming), never the sign-in:
+  /// that belongs to a session known to be signed out. Every state of the hub
+  /// has exactly one of these screens.
+  Widget _body(BuildContext context, double chromeInset) {
+    Widget scroll(List<Widget> children) => ListView(
+      padding: EdgeInsets.fromLTRB(12, chromeInset + 16, 12, 100),
+      children: children,
+    );
+    if (!_prepared) {
+      return _error == null
+          ? const TwitchFeedLoading()
+          : scroll(<Widget>[
+              _StartFailure(
+                title: TwitchText.feedStartFailedTitle,
+                message: _error!,
+                onRetry: () => unawaited(_activate(retry: true)),
+                onOpenSettings: _settings,
+              ),
+            ]);
+    }
+    final TwitchHubStatus status = _hub.status;
+    final bool configured = switch (status) {
+      TwitchHubStatus.unavailable ||
+      TwitchHubStatus.disabled ||
+      TwitchHubStatus.needsClientId => false,
+      TwitchHubStatus.idle ||
+      TwitchHubStatus.starting ||
+      TwitchHubStatus.ready ||
+      TwitchHubStatus.failed ||
+      TwitchHubStatus.crashed => true,
+    };
+    if (!configured) {
+      // Not about the session: Twitch is missing, off or not set up.
+      return scroll(<Widget>[
+        if (_error != null) Text(_error!),
+        TwitchSignInPanel(hub: _hub, onOpenSettings: _settings),
+      ]);
+    }
+    return switch (_hub.sessionState) {
+      // `signedIn` implies there is a ready client.
+      TwitchSessionState.signedIn => _catalog(_hub.client!),
+      TwitchSessionState.signedOut => scroll(<Widget>[
+        if (_error != null) Text(_error!),
+        TwitchSignInPanel(hub: _hub, onOpenSettings: _settings),
+        _QueryField(
+          label: 'Channel name',
+          onSubmit: (String login) => _play(context, login),
+          play: true,
+        ),
+      ]),
+      TwitchSessionState.unknown => switch (status) {
+        TwitchHubStatus.failed ||
+        TwitchHubStatus.crashed => scroll(<Widget>[_startFailure(status)]),
+        // Nothing is on its way and the last attempt said why: let the user go on.
+        TwitchHubStatus.idle when _activationFailed => scroll(<Widget>[
+          _startFailure(status),
+        ]),
+        _ => const TwitchFeedLoading(),
+      },
+    };
+  }
+
+  /// Why the worker is not coming, with the way to try again. The hub's own
+  /// code explains a failed or dead worker; anything else is the page's last
+  /// error.
+  Widget _startFailure(TwitchHubStatus status) {
+    final bool crashed = status == TwitchHubStatus.crashed;
+    final bool dead = crashed || status == TwitchHubStatus.failed;
+    final String message = dead
+        ? TwitchText.errorFor(
+            _hub.errorCode ??
+                (crashed ? TwitchHubCode.crashed : TwitchText.unexpected),
+          )
+        : (_error ?? TwitchText.errorFor(TwitchText.unexpected));
+    return _StartFailure(
+      title: crashed
+          ? TwitchText.feedCrashedTitle
+          : TwitchText.feedStartFailedTitle,
+      message: message,
+      onRetry: () => unawaited(_activate(retry: true)),
+      onOpenSettings: _settings,
+    );
+  }
+
+  Widget _catalog(TwitchClient client) => _Catalog(
+    key: ObjectKey(client),
+    hub: _hub,
+    client: client,
+    active: _active,
+    settings: _settings,
+    initialTab: _hub.prefs!.startTab,
+    languages: _hub.prefs!.feedLanguages,
+    onPlay: _play,
+    onPlayRecording: widget.onPlayRecording,
+    updateLanguages: (Set<String> selection) async {
+      try {
+        await _hub.prefs!.setFeedLanguages(selection);
+      } catch (e) {
+        if (mounted) setState(() => _error = describeTwitchError(e));
+      }
+    },
+    error: _error,
+  );
+}
+
+/// The worker could not start (or died): what happened and how to go on.
+class _StartFailure extends StatelessWidget {
+  const _StartFailure({
+    required this.title,
+    required this.message,
+    required this.onRetry,
+    required this.onOpenSettings,
+  });
+
+  final String title;
+  final String message;
+  final VoidCallback onRetry;
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextTheme text = Theme.of(context).textTheme;
+    return Column(
+      key: const ValueKey<String>('twitch-feed-start-failure'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(title, style: text.titleMedium),
+        const SizedBox(height: 8),
+        Text(message),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            FushiFilledButton(
+              onPressed: onRetry,
+              child: const Text(TwitchText.retry),
+            ),
+            FushiTextButton(
+              onPressed: onOpenSettings,
+              child: const Text(TwitchText.feedSettings),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }
@@ -562,6 +691,7 @@ typedef _Play =
 class _Catalog extends StatefulWidget {
   const _Catalog({
     super.key,
+    required this.hub,
     required this.client,
     required this.active,
     required this.initialTab,
@@ -572,6 +702,7 @@ class _Catalog extends StatefulWidget {
     required this.updateLanguages,
     required this.error,
   });
+  final TwitchSessionHub hub;
   final TwitchClient client;
   final bool active;
   final TwitchFeedTab initialTab;
@@ -605,11 +736,8 @@ class _CatalogState extends State<_Catalog> {
               widget.onPlay(ctx, ch, stream),
           tryPlayVod: _vodHook(widget.onPlayRecording, widget.client),
           tryPlayClip: _clipHook(widget.onPlayRecording, widget.client),
-          sessionListenable: TwitchSessionHub.instance,
-          isSessionActive: () {
-            final TwitchSessionHub hub = TwitchSessionHub.instance;
-            return hub.client == widget.client && hub.signedIn;
-          },
+          sessionListenable: widget.hub,
+          isSessionActive: () => widget.hub.holdsSession(widget.client),
           onOpenSettings: widget.settings,
         ),
       ),
@@ -681,7 +809,7 @@ class _CatalogState extends State<_Catalog> {
   }
 
   Future<ResolvedPlaybackSource?> _resolveInlinePreview(String channel) async {
-    final TwitchSessionHub hub = TwitchSessionHub.instance;
+    final TwitchSessionHub hub = widget.hub;
     if (hub.playbackSource == TwitchPlaybackSource.officialPlayer ||
         !(hub.hasActiveResolverEndpoints || hub.useInternalApi)) {
       return null;
@@ -704,7 +832,7 @@ class _CatalogState extends State<_Catalog> {
   /// The playable file of a clip when the user opted into Twitch's internal
   /// API; null plays the clip in the official embed.
   Future<ResolvedPlaybackSource?> _resolveClipMedia(String clipId) async {
-    final TwitchSessionHub hub = TwitchSessionHub.instance;
+    final TwitchSessionHub hub = widget.hub;
     if (!hub.internalApiInUse) return null;
     try {
       await hub.ensurePlayerSession(widget.client);

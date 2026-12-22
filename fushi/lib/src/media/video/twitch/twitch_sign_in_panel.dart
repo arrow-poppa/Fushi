@@ -10,6 +10,12 @@
 ///
 /// Like the settings sections it is built from the hub only and starts nothing
 /// by itself; the hub keeps the gate, the switch and the Client ID rules.
+///
+/// The invitation to sign in is only for a session known to be signed out
+/// ([TwitchSessionState.signedOut]). The stored sign-in is read by the worker as
+/// it starts, so until a worker is ready the session is not known, and then the
+/// panel says so (through the account section) instead of inviting a user who
+/// may well be signed in already.
 library;
 
 import 'dart:async';
@@ -117,9 +123,11 @@ class _TwitchSignInPanelState extends State<TwitchSignInPanel>
             ),
           ],
           _ => <Widget>[
-            Text(TwitchText.feedSignInTitle, style: text.titleLarge),
-            const SizedBox(height: 8),
-            const TwitchHint(TwitchText.feedSignInIntro),
+            if (_hub.sessionState == TwitchSessionState.signedOut) ...<Widget>[
+              Text(TwitchText.feedSignInTitle, style: text.titleLarge),
+              const SizedBox(height: 8),
+              const TwitchHint(TwitchText.feedSignInIntro),
+            ],
             TwitchAccountSection(
               hub: _hub,
               compact: true,

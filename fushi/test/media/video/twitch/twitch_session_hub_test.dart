@@ -310,7 +310,11 @@ void main() {
       expect(hub.client, isNull);
       expect(hub.diagnostics, isNull);
       expect(hub.auth.authenticated, isFalse);
-      expect(hub.signedIn, isFalse);
+      expect(
+        hub.sessionState,
+        TwitchSessionState.unknown,
+        reason: 'nothing started, so nothing is known about the session',
+      );
       expect(hub.login, isNull);
       expect(hub.health, isEmpty);
       expect(hub.restartNeeded, isFalse);

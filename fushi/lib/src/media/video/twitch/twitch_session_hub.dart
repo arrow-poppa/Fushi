@@ -427,15 +427,22 @@ class TwitchSessionHub extends ChangeNotifier {
         preferredPresetId: preferredId,
         lastWorkingPresetId: lastWorkingId,
       );
+      // The remembered preset is only the starting order of a worker (second,
+      // after the pinned one). While the worker runs, its resolver remembers
+      // what worked last by itself and tries it first, behind the pinned preset
+      // only when one is chosen: that is why a pinned preset is the resolver's
+      // manual selection, which the memory never overtakes.
+      final TwitchEndpointPolicy automatic = basePolicy.copyWith(
+        autoFailover: true,
+        maxRetries: 0,
+        failureThreshold: 2,
+        cooldownMs: 30000,
+      );
       return (
         profiles: ordered,
-        policy: basePolicy.copyWith(
-          clearSelectedProfile: true,
-          autoFailover: true,
-          maxRetries: 0,
-          failureThreshold: 2,
-          cooldownMs: 30000,
-        ),
+        policy: preferredId == null
+            ? automatic.copyWith(clearSelectedProfile: true)
+            : automatic.copyWith(selectedProfile: preferredId),
       );
     }
     if (source == TwitchPlaybackSource.officialPlayer) {
@@ -994,7 +1001,12 @@ class TwitchSessionHub extends ChangeNotifier {
   }
 
   /// Remembers the last built-in proxy preset that successfully resolved a
-  /// live stream so future automatic sessions try it first.
+  /// live stream, for the next worker: it starts with that preset first.
+  ///
+  /// It is not a configuration change. The running worker's resolver already
+  /// remembers what worked last and tries it first, so nothing is pushed to it:
+  /// pushing the new order would rebuild the resolver in the middle of playback
+  /// and reset every circuit breaker and counter it had learned.
   Future<void> recordWorkingProxyPreset(String? presetId) async {
     final TwitchPrefsStore? prefs = _prefs;
     if (prefs == null || presetId == null || presetId.isEmpty) return;
@@ -1003,7 +1015,6 @@ class TwitchSessionHub extends ChangeNotifier {
     await loadSettings();
     if (prefs.lastWorkingProxyPresetId == preset.id) return;
     await prefs.setLastWorkingProxyPresetId(preset.id);
-    _configVersion++;
     _notify();
   }
 

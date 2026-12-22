@@ -11,7 +11,12 @@ import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart'
-    show TwitchClient, TwitchEventTransport, TwitchException, TwitchVault;
+    show
+        ResolverEndpointProfile,
+        TwitchClient,
+        TwitchEventTransport,
+        TwitchException,
+        TwitchVault;
 
 import 'twitch_fake_client.dart';
 
@@ -1246,6 +1251,90 @@ void main() {
       expect(rig.hub.lastPlaybackFailure, isNotNull);
       await rig.hub.setUseInternalApi(true);
       expect(rig.hub.lastPlaybackFailure, isNull);
+    });
+  });
+
+  // What worked last is a fact of the running resolver, not a setting: the
+  // resolver remembers it and tries it first. The hub only stores it for the
+  // next worker. It used to bump the configuration version, so the next player
+  // session pushed the whole resolver configuration again in the middle of
+  // playback, which rebuilds the resolver and resets every circuit breaker.
+  group('the proxy preset that worked last', () {
+    test('is stored for the next worker and pushes nothing to the running '
+        'one', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      expect(client.countPrefix('resolvers:'), 1);
+      final int configured = client.calls.length;
+
+      await rig.hub.recordWorkingProxyPreset('preset.pp_sa');
+      expect(rig.hub.prefs!.lastWorkingProxyPresetId, 'preset.pp_sa');
+      await rig.hub.ensurePlayerSession(client);
+      // A different preset answers later in the same playback.
+      await rig.hub.recordWorkingProxyPreset('preset.pp_na');
+      expect(rig.hub.prefs!.lastWorkingProxyPresetId, 'preset.pp_na');
+      await rig.hub.ensurePlayerSession(client);
+
+      expect(
+        client.calls.sublist(configured),
+        isEmpty,
+        reason:
+            'nothing is pushed to the running worker: a new resolver '
+            'would forget its circuit breakers',
+      );
+      expect(rig.hub.status, TwitchHubStatus.ready);
+    });
+
+    test('is the first preset of the next worker', () async {
+      final List<FakeHubClient> clients = <FakeHubClient>[];
+      final _Rig rig = _rig(
+        prefs: _withClientId,
+        clientFactory: (String id, TwitchEventTransport transport) {
+          final FakeHubClient client = FakeHubClient();
+          clients.add(client);
+          return client;
+        },
+      );
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      expect(clients.single.pushedEndpoints!.first.id, 'preset.luminous_eu');
+
+      await rig.hub.recordWorkingProxyPreset('preset.pp_sa');
+      await rig.hub.restart();
+      expect(clients, hasLength(2));
+      expect(clients.last.pushedEndpoints!.first.id, 'preset.pp_sa');
+      expect(
+        clients.last.pushedPolicy!.selectedProfile,
+        isNull,
+        reason: 'nothing is pinned: the worker orders by what worked last',
+      );
+    });
+
+    test('never overtakes a pinned preset, which is the resolver\'s manual '
+        'selection', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.setProxyPreset('preset.pp_na');
+      await rig.hub.recordWorkingProxyPreset('preset.pp_sa');
+      await rig.hub.ensureReady();
+
+      expect(client.pushedPolicy!.selectedProfile, 'preset.pp_na');
+      expect(client.pushedPolicy!.autoFailover, isTrue);
+      expect(
+        client.pushedEndpoints!
+            .map((ResolverEndpointProfile e) => e.id)
+            .take(2),
+        <String>['preset.pp_na', 'preset.pp_sa'],
+        reason: 'the pinned one, then the one that worked last',
+      );
+
+      // Unpinned again: no manual selection, the remembered one goes first.
+      await rig.hub.setProxyPreset('');
+      expect(client.pushedPolicy!.selectedProfile, isNull);
+      expect(client.pushedEndpoints!.first.id, 'preset.pp_sa');
     });
   });
 

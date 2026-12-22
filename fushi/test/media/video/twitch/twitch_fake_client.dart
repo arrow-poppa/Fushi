@@ -22,6 +22,10 @@ final class FakeHubClient extends Fake implements TwitchClient {
   /// Every command, in order.
   final List<String> calls = <String>[];
 
+  /// The endpoints and the policy the last `configureResolvers` carried.
+  List<ResolverEndpointProfile>? pushedEndpoints;
+  ResolverPolicy? pushedPolicy;
+
   /// The most commands one test may send. A hub that keeps sending more is not
   /// converging, and a loop that only awaits these already-complete futures
   /// never lets the event loop run, so it would hang the whole run, timeout
@@ -104,6 +108,8 @@ final class FakeHubClient extends Fake implements TwitchClient {
     ResolverPolicy policy = const ResolverPolicy(),
   }) async {
     _record('resolvers:${endpoints?.length ?? 0}');
+    pushedEndpoints = endpoints;
+    pushedPolicy = policy;
     final String? code = failResolvers;
     if (code != null) throw TwitchException(code);
     return ResolverSummary.fromJson(<String, dynamic>{

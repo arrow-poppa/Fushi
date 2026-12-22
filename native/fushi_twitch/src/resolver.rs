@@ -913,6 +913,13 @@ pub struct CustomEndpointResolver {
     allow_local: bool,
     clock: Clock,
     active: AtomicBool,
+    /// The id of the endpoint that last resolved a stream. With failover on it is tried right
+    /// after the manually selected endpoint (first when none is selected), see
+    /// [`CustomEndpointResolver::ordered`]. It lives here, not in the configuration the host
+    /// pushes: what worked last is a fact of the running resolver, and telling the host's
+    /// configuration about it would mean rebuilding the resolver, and with it every circuit
+    /// breaker and counter, in the middle of playback.
+    last_success: Mutex<Option<String>>,
 }
 
 enum Interpreted {
@@ -995,6 +1002,7 @@ impl CustomEndpointResolver {
             allow_local,
             clock,
             active: AtomicBool::new(false),
+            last_success: Mutex::new(None),
         })
     }
 
@@ -1058,6 +1066,12 @@ impl CustomEndpointResolver {
     /// Endpoints to try, in order: the manually selected profile first, then (only with
     /// failover) the rest by priority. Without a selection the first by priority is used, and
     /// with failover all of them.
+    ///
+    /// With failover the endpoint that last resolved a stream is moved up to follow the
+    /// selected one (or to the front when nothing is selected): what just worked is likelier
+    /// to work again than whatever the priorities say, and the endpoints ahead of it are not
+    /// asked to fail first. A manual selection still goes before it, and without failover only
+    /// one endpoint is ever tried, so the memory changes nothing there.
     fn ordered(&self) -> Vec<&EndpointRuntime> {
         let policy = self.policy();
         let enabled: Vec<&EndpointRuntime> = self
@@ -1065,24 +1079,37 @@ impl CustomEndpointResolver {
             .iter()
             .filter(|e| e.profile.enabled)
             .collect();
-        match &policy.selected {
+        let (mut list, selected_count) = match &policy.selected {
             Some(selected) => {
                 let (mut chosen, rest): (Vec<_>, Vec<_>) = enabled
                     .into_iter()
                     .partition(|endpoint| &endpoint.profile.id == selected);
+                let selected_count = chosen.len();
                 if policy.auto_failover {
                     chosen.extend(rest);
                 }
-                chosen
+                (chosen, selected_count)
             }
             None => {
                 let mut list = enabled;
                 if !policy.auto_failover {
                     list.truncate(1);
                 }
-                list
+                (list, 0)
+            }
+        };
+        if policy.auto_failover {
+            let last = lock(&self.last_success).clone();
+            if let Some(last) = last {
+                if let Some(index) = list.iter().position(|e| e.profile.id == last) {
+                    if index > selected_count {
+                        let preferred = list.remove(index);
+                        list.insert(selected_count, preferred);
+                    }
+                }
             }
         }
+        list
     }
 
     pub fn statuses(&self) -> Vec<EndpointHealthStatus> {
@@ -1276,6 +1303,8 @@ impl CustomEndpointResolver {
                     stats.last_error = None;
                     stats.last_latency_ms = Some(now.saturating_sub(started));
                     stats.last_checked_at_ms = Some(now);
+                    drop(stats);
+                    *lock(&self.last_success) = Some(endpoint.profile.id.clone());
                     return Ok(source);
                 }
                 Err(error) if error.code == code::NOT_FOUND => {
@@ -2172,6 +2201,154 @@ mod tests {
             code::ENDPOINT_FAILED
         );
         assert!(selected_only.set_selected(Some("nope".into())).is_err());
+    }
+
+    /// A policy whose endpoints are tried once each and whose breakers stay shut, so the order of
+    /// the requests is the only thing a test sees.
+    fn one_try_policy() -> Policy {
+        let mut policy = fast_policy();
+        policy.max_retries = 0;
+        policy.failure_threshold = 50;
+        policy
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_that_last_worked_is_tried_first_with_failover() {
+        let fetcher = FakeFetcher::new(vec![
+            ("/high/", vec![status(503)]),
+            ("/mid/", vec![status(503)]),
+            ("/low/", vec![playlist(MASTER)]),
+        ]);
+        let profiles = vec![
+            profile("high", "https://r.example/high/{channelName}", 10),
+            profile("mid", "https://r.example/mid/{channelName}", 20),
+            profile("low", "https://r.example/low/{channelName}", 30),
+        ];
+        let clock = Arc::new(AtomicU64::new(0));
+        let resolver = resolver(fetcher.clone(), profiles, one_try_policy(), clock);
+
+        let first = resolver.resolve(&live("abc")).await.unwrap();
+        assert_eq!(first.recovery_metadata.endpoint_id.as_deref(), Some("low"));
+        assert_eq!(
+            first.recovery_metadata.failover_from,
+            vec![
+                "high:server_error:503".to_string(),
+                "mid:server_error:503".to_string()
+            ],
+            "nothing has worked yet, so priority decides"
+        );
+        let asked = fetcher.urls().len();
+        assert_eq!(asked, 3);
+
+        // The next session starts with what worked: nothing ahead of it has to fail again.
+        let second = resolver.resolve(&live("abc")).await.unwrap();
+        assert_eq!(second.recovery_metadata.endpoint_id.as_deref(), Some("low"));
+        assert!(second.recovery_metadata.failover_from.is_empty());
+        let urls = fetcher.urls();
+        assert_eq!(
+            urls.len(),
+            asked + 1,
+            "one request, to the endpoint that worked"
+        );
+        assert!(urls[asked].contains("/low/"));
+    }
+
+    #[tokio::test]
+    async fn the_memory_follows_the_latest_success() {
+        // "a" answers once and then fails; "b" always answers.
+        let fetcher = FakeFetcher::new(vec![
+            ("/a/", vec![playlist(MASTER), status(503)]),
+            ("/b/", vec![playlist(MASTER)]),
+        ]);
+        let profiles = vec![
+            profile("a", "https://r.example/a/{channelName}", 10),
+            profile("b", "https://r.example/b/{channelName}", 20),
+        ];
+        let clock = Arc::new(AtomicU64::new(0));
+        let resolver = resolver(fetcher.clone(), profiles, one_try_policy(), clock);
+
+        let first = resolver.resolve(&live("abc")).await.unwrap();
+        assert_eq!(first.recovery_metadata.endpoint_id.as_deref(), Some("a"));
+        // "a" is tried first again, fails, and "b" takes over...
+        let second = resolver.resolve(&live("abc")).await.unwrap();
+        assert_eq!(second.recovery_metadata.endpoint_id.as_deref(), Some("b"));
+        assert_eq!(
+            second.recovery_metadata.failover_from,
+            vec!["a:server_error:503".to_string()]
+        );
+        // ...and from then on "b" goes first, so the failing "a" is not asked at all.
+        let asked = fetcher.urls().len();
+        let third = resolver.resolve(&live("abc")).await.unwrap();
+        assert_eq!(third.recovery_metadata.endpoint_id.as_deref(), Some("b"));
+        assert!(third.recovery_metadata.failover_from.is_empty());
+        let urls = fetcher.urls();
+        assert_eq!(urls.len(), asked + 1);
+        assert!(urls[asked].contains("/b/"));
+    }
+
+    #[tokio::test]
+    async fn a_manual_selection_goes_first_and_the_last_success_follows_it() {
+        let fetcher = FakeFetcher::new(vec![
+            ("/high/", vec![status(503)]),
+            ("/mid/", vec![status(503)]),
+            ("/low/", vec![playlist(MASTER)]),
+        ]);
+        let profiles = vec![
+            profile("high", "https://r.example/high/{channelName}", 10),
+            profile("mid", "https://r.example/mid/{channelName}", 20),
+            profile("low", "https://r.example/low/{channelName}", 30),
+        ];
+        let mut policy = one_try_policy();
+        policy.selected = Some("mid".to_string());
+        let clock = Arc::new(AtomicU64::new(0));
+        let resolver = resolver(fetcher.clone(), profiles, policy, clock);
+
+        // The selection first, then the rest by priority: "low" answers last.
+        let first = resolver.resolve(&live("abc")).await.unwrap();
+        assert_eq!(first.recovery_metadata.endpoint_id.as_deref(), Some("low"));
+        assert_eq!(
+            first.recovery_metadata.failover_from,
+            vec![
+                "mid:server_error:503".to_string(),
+                "high:server_error:503".to_string()
+            ]
+        );
+        let asked = fetcher.urls().len();
+
+        // The selection still goes first; the endpoint that worked comes before "high".
+        let second = resolver.resolve(&live("abc")).await.unwrap();
+        assert_eq!(
+            second.recovery_metadata.failover_from,
+            vec!["mid:server_error:503".to_string()]
+        );
+        let urls = fetcher.urls();
+        assert_eq!(urls.len(), asked + 2);
+        assert!(urls[asked].contains("/mid/"));
+        assert!(urls[asked + 1].contains("/low/"));
+    }
+
+    #[tokio::test]
+    async fn without_failover_the_memory_changes_nothing() {
+        let fetcher = FakeFetcher::new(vec![
+            ("/high/", vec![status(503)]),
+            ("/low/", vec![playlist(MASTER)]),
+        ]);
+        let profiles = vec![
+            profile("high", "https://r.example/high/{channelName}", 10),
+            profile("low", "https://r.example/low/{channelName}", 30),
+        ];
+        let mut policy = one_try_policy();
+        policy.auto_failover = false;
+        policy.selected = Some("low".to_string());
+        let clock = Arc::new(AtomicU64::new(0));
+        let resolver = resolver(fetcher, profiles, policy, clock);
+
+        assert!(resolver.resolve(&live("abc")).await.is_ok());
+        resolver.set_selected(None).unwrap();
+        // Only the first by priority is asked, whatever worked last.
+        let error = resolver.resolve(&live("abc")).await.unwrap_err();
+        assert_eq!(error.code, code::ENDPOINT_FAILED);
+        assert_eq!(error.message.as_deref(), Some("high:server_error:503"));
     }
 
     #[tokio::test]

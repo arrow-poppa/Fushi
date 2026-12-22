@@ -177,7 +177,7 @@ class TwitchEmbedPlayerPage extends StatefulWidget {
     this.chat,
     this.ownsChat = true,
     this.fallbackNotice,
-    this.onRetryWithProxy,
+    this.onRetry,
     this.channelInfo,
     this.onOpenChannel,
     this.embedUriOverride,
@@ -194,13 +194,13 @@ class TwitchEmbedPlayerPage extends StatefulWidget {
   final VideoLiveChatController? chat;
   final bool ownsChat;
 
-  /// Optional plain-language notice shown when playback fell back from a proxy
-  /// preset or custom endpoint to the official Twitch player.
+  /// Optional plain-language notice shown when the video source failed and the
+  /// official Twitch player took over.
   final String? fallbackNotice;
 
-  /// Optional action shown in the fallback banner to retry resolving through
-  /// the proxy/custom endpoint chain and switch back to Fushi's libmpv player.
-  final VoidCallback? onRetryWithProxy;
+  /// Optional action shown in the fallback banner: try the video source again,
+  /// in Fushi's libmpv player.
+  final VoidCallback? onRetry;
 
   /// Optional compact channel bar shown with the player/chat; tapping calls
   /// [onOpenChannel].
@@ -412,11 +412,11 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
         severity: FushiNoticeSeverity.info,
         message: notice,
         actions: <Widget>[
-          if (widget.onRetryWithProxy != null)
+          if (widget.onRetry != null)
             FushiFilledButton(
-              key: const ValueKey<String>('twitch-embed-retry-proxy'),
-              onPressed: widget.onRetryWithProxy,
-              child: const Text(TwitchText.embedRetryWithProxy),
+              key: const ValueKey<String>('twitch-embed-retry'),
+              onPressed: widget.onRetry,
+              child: const Text(TwitchText.embedRetry),
             ),
           FushiTextButton(
             onPressed: () => setState(() => _noticeDismissed = true),

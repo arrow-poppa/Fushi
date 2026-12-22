@@ -166,6 +166,15 @@ abstract interface class RemoteVideoStreamHeaders {
   Map<String, String> get httpHeaderFields;
 }
 
+/// A client with something to tell the viewer about a stream it resolved (a
+/// fallback source took over, say). The player asks once the stream is loading
+/// and shows the answer over the video.
+abstract interface class RemoteVideoStreamNotice {
+  /// The notice for the stream [RemoteVideoClient.remoteVideoStreamUrls] last
+  /// returned, or null. Each occasion is told once.
+  String? takeStreamNotice();
+}
+
 /// 一集整集音频的可读地址（[RemoteVideoSubtitleAudioRefresh.freshSubtitleAudio]）。
 class RemoteVideoSubtitleAudio {
   const RemoteVideoSubtitleAudio({

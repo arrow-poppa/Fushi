@@ -1,7 +1,7 @@
-/// Pure playback routing between Twitch's official embedded player and Fushi's
-/// libmpv player. The native resolver tries the user's proxies first and, only
-/// when the user switched Twitch's internal API on, Twitch's own streams next;
-/// the official player is the last resort when resolution fails.
+/// Pure playback routing between Fushi's libmpv player and Twitch's official
+/// embedded player. The video source decides what the native resolver asks (the
+/// picked proxy or the user's endpoints first, then Twitch itself); the official
+/// player is the last resort when resolution fails.
 ///
 /// No Flutter UI, no HTTP client, no credentials.
 library;
@@ -106,7 +106,6 @@ final class TwitchOfficialEmbedPlaybackPlan extends TwitchPlaybackPlan {
     this.fallbackHttpStatus,
     this.fallbackDetail,
     this.fallbackFromTwitch = false,
-    this.noEnabledEndpoint = false,
   });
 
   /// Short value-free error code from the failed proxy/custom attempt (resolved
@@ -123,14 +122,11 @@ final class TwitchOfficialEmbedPlaybackPlan extends TwitchPlaybackPlan {
   final String? fallbackDetail;
 
   /// True when the failure that decided [fallbackErrorCode] came from Twitch's
-  /// own internal API (the user's opt-in), not from a proxy or custom endpoint:
-  /// the notice then names Twitch, not the proxy.
+  /// own stream, not from a proxy or custom endpoint: the notice then names
+  /// Twitch, not the proxy.
   final bool fallbackFromTwitch;
 
-  /// True when custom endpoint mode was selected without any enabled profile.
-  final bool noEnabledEndpoint;
-
-  bool get isFallback => noEnabledEndpoint || fallbackErrorCode != null;
+  bool get isFallback => fallbackErrorCode != null;
 }
 
 const Set<String> _kNonFallbackErrorCodes = <String>{
@@ -183,11 +179,11 @@ final RegExp _kFailureEntryPattern = RegExp(
   r'^([A-Za-z0-9_.-]+):([a-z_]+)(?::([0-9]{3}))?$',
 );
 
-/// The source name the core gives Twitch's internal API in a failure entry
+/// The source name the core gives Twitch's own stream in a failure entry
 /// (`direct:forbidden:403`). The user's endpoints appear under their own ids.
 const String _kDirectSource = 'direct';
 
-/// Reasons only Twitch's internal API can give: with no entry to say where a
+/// Reasons only Twitch's own stream can give: with no entry to say where a
 /// failure came from, these still name it.
 const Set<String> _kTwitchOnlyReasons = <String>{
   'integrity_required',
@@ -268,36 +264,29 @@ parseTwitchPlaybackFailure(TwitchException error) {
 /// Decides how to play a live Twitch channel for the active [source].
 ///
 /// * [TwitchPlaybackSource.officialPlayer]: opens the official Twitch embedded
-///   player immediately without invoking [resolve]. Neither a proxy nor the
-///   internal API is contacted.
-/// * [TwitchPlaybackSource.customEndpoint] with no enabled profile and the
-///   internal API [useInternalApi] switched off: falls back directly to the
-///   official player with [TwitchOfficialEmbedPlaybackPlan.noEnabledEndpoint].
-/// * Everything else invokes [resolve] (the native resolver: the user's
-///   endpoints, then Twitch's internal API when it is switched on), validates
-///   the returned HLS source via [isValidTwitchPlaybackSource], and falls back
-///   to the official player on failure (re-throwing only
-///   cancellation/closed/invalid-channel).
+///   player at once, without invoking [resolve].
+/// * Everything else invokes [resolve] (the native resolver), validates the
+///   returned HLS source via [isValidTwitchPlaybackSource], and falls back to
+///   the official player on failure (re-throwing only cancellation, closed and
+///   invalid channel).
+///
+/// [asksProxiesFirst] says the source puts a proxy or an endpoint before Twitch
+/// itself; without one, whatever failed was Twitch's.
 Future<TwitchPlaybackPlan> planTwitchPlayback({
   required TwitchPlaybackSource source,
-  required bool hasEnabledCustomEndpoint,
+  required bool asksProxiesFirst,
   required Future<ResolvedPlaybackSource> Function() resolve,
-  bool useInternalApi = false,
 }) async {
   if (source == TwitchPlaybackSource.officialPlayer) {
     return const TwitchOfficialEmbedPlaybackPlan();
   }
-  if (source == TwitchPlaybackSource.customEndpoint &&
-      !hasEnabledCustomEndpoint &&
-      !useInternalApi) {
-    return const TwitchOfficialEmbedPlaybackPlan(noEnabledEndpoint: true);
-  }
   try {
     final ResolvedPlaybackSource resolved = await resolve();
     if (!isValidTwitchPlaybackSource(resolved)) {
-      return const TwitchOfficialEmbedPlaybackPlan(
+      return TwitchOfficialEmbedPlaybackPlan(
         fallbackErrorCode: 'invalid_source',
         fallbackDetail: 'invalid_source',
+        fallbackFromTwitch: !asksProxiesFirst,
       );
     }
     return TwitchLibmpvPlaybackPlan(resolved);
@@ -305,22 +294,37 @@ Future<TwitchPlaybackPlan> planTwitchPlayback({
     if (_kNonFallbackErrorCodes.contains(error.code)) rethrow;
     final ({String code, int? httpStatus, String? detail, bool fromTwitch})
     failure = parseTwitchPlaybackFailure(error);
-    // With no proxy in play (custom mode, no enabled profile) Twitch's own
-    // streams were the only source asked, so whatever failed was Twitch's.
-    final bool onlyTwitchAsked =
-        source == TwitchPlaybackSource.customEndpoint &&
-        !hasEnabledCustomEndpoint &&
-        useInternalApi;
     return TwitchOfficialEmbedPlaybackPlan(
       fallbackErrorCode: failure.code,
       fallbackHttpStatus: failure.httpStatus,
       fallbackDetail: failure.detail,
-      fallbackFromTwitch: failure.fromTwitch || onlyTwitchAsked,
+      fallbackFromTwitch: failure.fromTwitch || !asksProxiesFirst,
     );
   } on Object {
-    return const TwitchOfficialEmbedPlaybackPlan(
+    return TwitchOfficialEmbedPlaybackPlan(
       fallbackErrorCode: 'endpoint_failed',
       fallbackDetail: 'endpoint_failed',
+      fallbackFromTwitch: !asksProxiesFirst,
     );
+  }
+}
+
+/// Tells when a live stream's proxy or endpoints stopped answering and Twitch
+/// itself took over, so that the player can say so once per takeover and not
+/// again for every re-resolve that stays on Twitch.
+final class TwitchTakeoverWatch {
+  bool _takenOver = false;
+
+  /// Whether to announce [resolved] now. [asksProxiesFirst] says the source
+  /// puts a proxy or an endpoint before Twitch itself.
+  bool observe(
+    ResolvedPlaybackSource resolved, {
+    required bool asksProxiesFirst,
+  }) {
+    final bool takenOver =
+        asksProxiesFirst && resolved.recovery.resolver == _kDirectSource;
+    final bool announce = takenOver && !_takenOver;
+    _takenOver = takenOver;
+    return announce;
   }
 }

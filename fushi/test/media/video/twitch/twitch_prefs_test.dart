@@ -200,17 +200,61 @@ void main() {
       expect(data.clientId, isEmpty);
       expect(data.active, isTrue);
       expect(data.feedLanguages, isEmpty);
-      expect(data.playbackSource, TwitchPlaybackSource.automatic);
-      expect(data.proxyPresetId, kTwitchProxyPresetAutoId);
+      expect(
+        data.playbackSource,
+        TwitchPlaybackSource.twitch,
+        reason: 'straight from Twitch until the user picks otherwise',
+      );
+      expect(data.proxyChoice, kTwitchProxyNone);
       expect(data.lastWorkingProxyPresetId, isEmpty);
       expect(data.latencyProfile, kTwitchLatencyStandard);
       expect(data.eventTransport, kTwitchTransportAuto);
       expect(data.policy.maxRetries, 1);
       expect(data.filter.enabled, isFalse);
+    });
+
+    test('the stored source names are frozen', () {
       expect(
-        data.useInternalApi,
-        isFalse,
-        reason: "Twitch's internal API is off until the user turns it on",
+        <String>[
+          for (final TwitchPlaybackSource s in TwitchPlaybackSource.values)
+            s.storageName,
+        ],
+        <String>['twitch', 'proxyPreset', 'customEndpoint', 'officialPlayer'],
+      );
+    });
+
+    test('a source stored by any earlier build keeps its meaning', () {
+      TwitchPrefsData decode(String? source, [String? proxy]) =>
+          decodeTwitchPrefs(<String, String?>{
+            if (source != null) kTwitchPlaybackSourceKey: '"$source"',
+            if (proxy != null) kTwitchProxyPresetKey: '"$proxy"',
+          });
+      void means(String? source, String? proxy, TwitchPlaybackSource expected) {
+        expect(
+          decode(source, proxy).playbackSource,
+          expected,
+          reason: '$source with $proxy',
+        );
+      }
+
+      means(null, null, TwitchPlaybackSource.twitch);
+      means(null, 'preset.pp_eu', TwitchPlaybackSource.twitch);
+      // The automatic order and the proxy source count only with a proxy picked.
+      means('automatic', null, TwitchPlaybackSource.twitch);
+      means('automatic', 'preset.pp_eu', TwitchPlaybackSource.proxy);
+      means('automatic', 'automatic', TwitchPlaybackSource.proxy);
+      means('proxyPreset', null, TwitchPlaybackSource.twitch);
+      means('proxyPreset', 'nonexistent', TwitchPlaybackSource.twitch);
+      means('proxyPreset', 'preset.pp_eu', TwitchPlaybackSource.proxy);
+      means('proxyPreset', 'automatic', TwitchPlaybackSource.proxy);
+      means('customEndpoint', null, TwitchPlaybackSource.customEndpoint);
+      means('officialPlayer', null, TwitchPlaybackSource.officialPlayer);
+      means('twitch', 'preset.pp_eu', TwitchPlaybackSource.twitch);
+      means('unknown-mode', 'preset.pp_eu', TwitchPlaybackSource.twitch);
+      expect(decode('automatic', 'preset.pp_eu').proxyChoice, 'preset.pp_eu');
+      expect(
+        decode('proxyPreset', 'nonexistent').proxyChoice,
+        kTwitchProxyNone,
       );
     });
 
@@ -219,8 +263,8 @@ void main() {
         clientId: 'abcdef0123456789',
         active: false,
         feedLanguages: <String>['en', 'ja'],
-        playbackSource: TwitchPlaybackSource.automatic,
-        proxyPresetId: 'preset.pp_na',
+        playbackSource: TwitchPlaybackSource.proxy,
+        proxyChoice: 'preset.pp_na',
         lastWorkingProxyPresetId: 'preset.luminous_eu2',
         latencyProfile: kTwitchLatencyLow,
         eventTransport: kTwitchTransportJson,
@@ -236,14 +280,13 @@ void main() {
           block: <String>['ads.example'],
           allow: <String>['ok.example'],
         ),
-        useInternalApi: true,
       );
       final TwitchPrefsData back = decodeTwitchPrefs(encodeTwitchPrefs(data));
       expect(back.clientId, data.clientId);
       expect(back.active, isFalse);
       expect(back.feedLanguages, <String>['en', 'ja']);
-      expect(back.playbackSource, TwitchPlaybackSource.automatic);
-      expect(back.proxyPresetId, 'preset.pp_na');
+      expect(back.playbackSource, TwitchPlaybackSource.proxy);
+      expect(back.proxyChoice, 'preset.pp_na');
       expect(back.lastWorkingProxyPresetId, 'preset.luminous_eu2');
       expect(back.latencyProfile, kTwitchLatencyLow);
       expect(back.eventTransport, kTwitchTransportJson);
@@ -255,7 +298,6 @@ void main() {
       expect(back.filter.builtin, isFalse);
       expect(back.filter.block, <String>['ads.example']);
       expect(back.filter.allow, <String>['ok.example']);
-      expect(back.useInternalApi, isTrue);
     });
 
     test('garbage and foreign values fall back to the defaults', () {
@@ -269,19 +311,17 @@ void main() {
         kTwitchEventTransportKey: '"carrier-pigeon"',
         kTwitchPolicyKey: 'not json',
         kTwitchFilterKey: '[1,2]',
-        kTwitchUseInternalApiKey: '"yes"',
       });
       expect(data.clientId, isEmpty);
       expect(data.active, isTrue);
       expect(data.feedLanguages, isEmpty);
-      expect(data.playbackSource, TwitchPlaybackSource.automatic);
-      expect(data.proxyPresetId, kTwitchProxyPresetAutoId);
+      expect(data.playbackSource, TwitchPlaybackSource.twitch);
+      expect(data.proxyChoice, kTwitchProxyNone);
       expect(data.lastWorkingProxyPresetId, isEmpty);
       expect(data.latencyProfile, kTwitchLatencyStandard);
       expect(data.eventTransport, kTwitchTransportAuto);
       expect(data.policy.maxRetries, 1);
       expect(data.filter.enabled, isFalse);
-      expect(data.useInternalApi, isFalse, reason: 'never on by accident');
     });
 
     test('a Client ID looks like a short alphanumeric token', () {
@@ -416,22 +456,41 @@ void main() {
       expect(store.clientId, isEmpty);
     });
 
-    test("Twitch's internal API switch persists and starts off", () async {
+    test('picking a proxy stores the server and the source together', () async {
       final _Storage storage = _Storage();
       final TwitchPrefsStore store = _store(storage);
       await store.load();
-      expect(store.useInternalApi, isFalse);
-      await store.setUseInternalApi(false);
-      expect(storage.writes, isEmpty, reason: 'nothing changed');
-      await store.setUseInternalApi(true);
-      expect(store.useInternalApi, isTrue);
-      expect(storage.values[kTwitchUseInternalApiKey], 'true');
+      await store.selectProxy('nonexistent');
+      await store.selectProxy(kTwitchProxyNone);
+      // The proxy source is not chosen without a server.
+      await store.setPlaybackSource(TwitchPlaybackSource.proxy);
+      expect(store.playbackSource, TwitchPlaybackSource.twitch);
+      expect(storage.writes, isEmpty, reason: 'nothing was picked');
 
+      int notified = 0;
+      store.addListener(() => notified++);
+      await store.selectProxy('preset.pp_na');
+      expect(store.playbackSource, TwitchPlaybackSource.proxy);
+      expect(store.proxyChoice, 'preset.pp_na');
+      expect(notified, 1, reason: 'one change');
+      expect(storage.writes, <String>[
+        kTwitchProxyPresetKey,
+        kTwitchPlaybackSourceKey,
+      ], reason: 'the server first');
+      expect(storage.values[kTwitchPlaybackSourceKey], '"proxyPreset"');
+      await store.selectProxy('preset.pp_na');
+      expect(notified, 1, reason: 'no change');
+
+      await store.setPlaybackSource(TwitchPlaybackSource.twitch);
+      expect(store.proxyChoice, 'preset.pp_na', reason: 'the pick is kept');
       final TwitchPrefsStore later = _store(storage);
       await later.load();
-      expect(later.useInternalApi, isTrue, reason: 'read back after a restart');
-      await later.setUseInternalApi(false);
-      expect(storage.values[kTwitchUseInternalApiKey], 'false');
+      expect(later.playbackSource, TwitchPlaybackSource.twitch);
+      expect(later.proxyChoice, 'preset.pp_na');
+      await later.selectProxy(kTwitchProxyAutomatic);
+      expect(later.playbackSource, TwitchPlaybackSource.proxy);
+      expect(later.selectedProxyPreset, isNull);
+      expect(storage.values[kTwitchProxyPresetKey], '"automatic"');
     });
 
     test('latency profile and transport accept only known values', () async {

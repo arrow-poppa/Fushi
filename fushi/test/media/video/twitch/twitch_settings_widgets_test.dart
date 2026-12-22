@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_store.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_proxy_presets.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_account.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_endpoints.dart';
@@ -14,8 +15,6 @@ import 'package:fushi/src/utils/components/fushi_material_components.dart'
     show FushiTextField;
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart'
     show FushiFilledButton, FushiOutlinedButton;
-import 'package:fushi/src/utils/components/settings_shared.dart'
-    show AdaptiveSettingsSwitchRow;
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart'
     show TwitchClient, TwitchEventTransport, TwitchVault;
@@ -345,27 +344,43 @@ void main() {
       );
       expect(tester.takeException(), isNull);
 
-      // Automatic mode (default) shows the proxy picker and persists preferred
-      // preset selection without starting worker.
-      expect(
-        find.byKey(const ValueKey<String>('twitch-proxy-presets')),
-        findsOneWidget,
+      // Twitch itself is the default: there is no proxy list to see.
+      const ValueKey<String> proxies = ValueKey<String>('twitch-proxy-presets');
+      const ValueKey<String> note = ValueKey<String>(
+        'twitch-proxy-browsing-note',
       );
+      expect(find.byKey(proxies), findsNothing);
+
+      // Choosing Proxy only opens the list: nothing is saved or configured.
+      await _tapText(tester, TwitchText.playbackSourceProxy);
+      expect(find.byKey(proxies), findsOneWidget);
+      expect(find.byKey(note), findsOneWidget);
       expect(find.text(TwitchText.proxyThirdPartyTag), findsOneWidget);
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.twitch);
+      expect(rig.hub.effectiveResolverConfig().profiles, isEmpty);
+      expect(rig.storage.writes, isEmpty);
+      expect(tester.takeException(), isNull);
+
+      // A row saves the server and the source together.
       await _tapIn(
         tester,
         find.byKey(const ValueKey<String>('twitch-proxy-row-preset.pp_na')),
       );
-      expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
-      expect(rig.hub.prefs!.proxyPresetId, 'preset.pp_na');
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.proxy);
+      expect(rig.hub.prefs!.proxyChoice, 'preset.pp_na');
+      expect(find.byKey(note), findsNothing);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-proxy-selected-summary')),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
 
-      // Tapping Automatic row clears pinned preset back to automatic order.
+      // The Automatic row asks them all in turn.
       await _tapIn(
         tester,
         find.byKey(const ValueKey<String>('twitch-proxy-row-auto')),
       );
-      expect(rig.hub.prefs!.proxyPresetId, isEmpty);
+      expect(rig.hub.prefs!.proxyChoice, kTwitchProxyAutomatic);
 
       // Official player mode hides proxy picker and shows official card.
       await _tapText(tester, TwitchText.playbackSourceOfficial);
@@ -565,121 +580,56 @@ void main() {
     });
   });
 
-  group("Twitch's internal API switch", () {
-    const ValueKey<String> rowGroup = ValueKey<String>('twitch-internal-api');
-    const ValueKey<String> switchRow = ValueKey<String>(
-      'twitch-internal-api-switch',
-    );
-    const ValueKey<String> warning = ValueKey<String>(
-      'twitch-internal-api-notice',
+  group('the video source', () {
+    const ValueKey<String> proxies = ValueKey<String>('twitch-proxy-presets');
+    const ValueKey<String> note = ValueKey<String>(
+      'twitch-proxy-browsing-note',
     );
 
-    bool isOn(WidgetTester tester) =>
-        tester.widget<AdaptiveSettingsSwitchRow>(find.byKey(switchRow)).value;
-
-    testWidgets('it is off by default, explained, and starts nothing', (
+    testWidgets('Twitch itself is the default, explained, and starts nothing', (
       WidgetTester tester,
     ) async {
       final _Rig rig = _rig(prefs: _withClientId);
       await rig.hub.prepare(rig.database);
       await _show(tester, TwitchPlaybackSection(hub: rig.hub));
-      expect(find.byKey(rowGroup), findsOneWidget);
-      expect(find.text(TwitchText.internalApiTitle), findsOneWidget);
-      expect(find.text(TwitchText.internalApiHint), findsOneWidget);
-      expect(isOn(tester), isFalse);
-      expect(find.byKey(warning), findsNothing);
-      expect(find.text(TwitchText.internalApiOnNotice), findsNothing);
-      expect(rig.hub.useInternalApi, isFalse);
+      expect(find.text(TwitchText.playbackSourceTwitchHint), findsOneWidget);
+      expect(TwitchText.playbackSourceTwitchHint, contains(' ads'));
+      expect(TwitchText.playbackSourceTwitchHint, contains('stop working'));
+      expect(find.byKey(proxies), findsNothing);
       expect(rig.storage.writes, isEmpty);
       expect(rig.clientsCreated, 0);
     });
 
-    testWidgets('turning it on warns about ads and is stored, nothing starts', (
+    testWidgets('looking at the proxies and leaving changes nothing', (
       WidgetTester tester,
     ) async {
       final _Rig rig = _rig(prefs: _withClientId);
       await rig.hub.prepare(rig.database);
       await _show(tester, TwitchPlaybackSection(hub: rig.hub));
-      await _tapText(tester, TwitchText.internalApiTitle);
-      expect(rig.hub.useInternalApi, isTrue);
-      expect(rig.hub.prefs!.useInternalApi, isTrue);
-      expect(rig.storage.values[kTwitchUseInternalApiKey], 'true');
-      expect(isOn(tester), isTrue);
-      // The warning appears with the switch, and says what it costs.
-      expect(find.byKey(warning), findsOneWidget);
-      expect(find.text(TwitchText.internalApiOnNotice), findsOneWidget);
-      expect(TwitchText.internalApiOnNotice, contains(' ads'));
-      // Turning the switch on must not start a worker by itself.
-      expect(rig.clientsCreated, 0);
-      expect(rig.hub.client, isNull);
-
-      // And off again: the warning goes with it and the choice is stored.
-      await _tapText(tester, TwitchText.internalApiTitle);
-      expect(rig.hub.useInternalApi, isFalse);
-      expect(rig.storage.values[kTwitchUseInternalApiKey], 'false');
-      expect(isOn(tester), isFalse);
-      expect(find.byKey(warning), findsNothing);
-      expect(rig.clientsCreated, 0);
-    });
-
-    testWidgets('a stored choice is shown again with its warning', (
-      WidgetTester tester,
-    ) async {
-      final _Rig rig = _rig(
-        prefs: <String, String>{
-          ..._withClientId,
-          kTwitchUseInternalApiKey: 'true',
-        },
-      );
-      await rig.hub.prepare(rig.database);
-      await _show(tester, TwitchPlaybackSection(hub: rig.hub));
-      expect(rig.hub.useInternalApi, isTrue);
-      expect(isOn(tester), isTrue);
-      expect(find.byKey(warning), findsOneWidget);
-      expect(rig.storage.writes, isEmpty, reason: 'reading changes nothing');
-    });
-
-    testWidgets('the official player never uses it, so its row is hidden', (
-      WidgetTester tester,
-    ) async {
-      final _Rig rig = _rig(
-        prefs: <String, String>{
-          ..._withClientId,
-          kTwitchUseInternalApiKey: 'true',
-        },
-      );
-      await rig.hub.prepare(rig.database);
-      await _show(tester, TwitchPlaybackSection(hub: rig.hub));
-      expect(find.byKey(rowGroup), findsOneWidget);
-
-      await _tapText(tester, TwitchText.playbackSourceOfficial);
-      expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
-      expect(find.byKey(rowGroup), findsNothing);
-      expect(find.byKey(warning), findsNothing);
+      await _tapText(tester, TwitchText.playbackSourceProxy);
+      expect(find.byKey(proxies), findsOneWidget);
       expect(
-        find.byKey(const ValueKey<String>('twitch-playback-official-card')),
+        find.text(
+          TwitchText.proxyBrowsingNotice(TwitchText.playbackSourceTwitch),
+        ),
         findsOneWidget,
       );
-      // Hiding the row does not change the choice, it is only not in use.
-      expect(rig.hub.useInternalApi, isTrue);
-      expect(rig.hub.internalApiInUse, isFalse);
-
-      await _tapText(tester, TwitchText.playbackSourceCustom);
-      expect(find.byKey(rowGroup), findsOneWidget);
-      expect(isOn(tester), isTrue);
-      expect(rig.hub.internalApiInUse, isTrue);
-      await _tapText(tester, TwitchText.playbackSourceAutomatic);
-      expect(find.byKey(rowGroup), findsOneWidget);
+      await _tapText(tester, TwitchText.playbackSourceTwitch);
+      expect(find.byKey(proxies), findsNothing);
+      expect(find.byKey(note), findsNothing);
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.twitch);
+      expect(rig.storage.writes, isEmpty);
       expect(rig.clientsCreated, 0);
     });
 
-    testWidgets('with its warning it fits a narrow phone', (
+    testWidgets('a stored proxy shows its list with the pick in use', (
       WidgetTester tester,
     ) async {
       final _Rig rig = _rig(
         prefs: <String, String>{
           ..._withClientId,
-          kTwitchUseInternalApiKey: 'true',
+          kTwitchPlaybackSourceKey: '"proxyPreset"',
+          kTwitchProxyPresetKey: '"preset.pp_eu"',
         },
       );
       await rig.hub.prepare(rig.database);
@@ -688,9 +638,30 @@ void main() {
         TwitchPlaybackSection(hub: rig.hub),
         size: const Size(360, 4000),
       );
-      expect(find.byKey(warning), findsOneWidget);
-      // A RenderFlex that overflowed is reported as an exception.
+      expect(find.byKey(proxies), findsOneWidget);
+      expect(find.byKey(note), findsNothing);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-proxy-selected-summary')),
+        findsOneWidget,
+      );
+      expect(rig.storage.writes, isEmpty, reason: 'reading changes nothing');
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('the official player shows its card and no proxy list', (
+      WidgetTester tester,
+    ) async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+      await _show(tester, TwitchPlaybackSection(hub: rig.hub));
+      await _tapText(tester, TwitchText.playbackSourceOfficial);
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-playback-official-card')),
+        findsOneWidget,
+      );
+      expect(find.byKey(proxies), findsNothing);
+      expect(rig.clientsCreated, 0);
     });
   });
 
@@ -742,7 +713,13 @@ void main() {
     testWidgets('checking health starts the worker once and fails by code', (
       WidgetTester tester,
     ) async {
-      final _Rig rig = _rig(prefs: _withClientId, profilesJson: _oneProfile);
+      final _Rig rig = _rig(
+        prefs: <String, String>{
+          ..._withClientId,
+          kTwitchPlaybackSourceKey: '"customEndpoint"',
+        },
+        profilesJson: _oneProfile,
+      );
       await rig.hub.prepare(rig.database);
       await _show(tester, TwitchHealthSection(hub: rig.hub));
       expect(find.text(TwitchText.healthNotChecked), findsOneWidget);

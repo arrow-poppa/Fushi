@@ -141,8 +141,8 @@ class TwitchChannelPage extends StatefulWidget {
   final Future<void> Function(BuildContext context, TwitchClip clip)?
   onPlayClip;
 
-  /// Plays a video straight from Twitch in Fushi's player when the user opted
-  /// into it. True when it did; false makes the page open the official embed.
+  /// Plays a video straight from Twitch in Fushi's player. True when it did;
+  /// false makes the page open the official embed.
   final Future<bool> Function(BuildContext context, TwitchVod vod)? tryPlayVod;
 
   /// The same for a clip.

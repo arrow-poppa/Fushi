@@ -28,7 +28,7 @@ pub struct Config {
     pub oauth_base_url: String,
     pub helix_base_url: String,
     pub eventsub_ws_url: String,
-    /// Where the opt-in direct playback module sends its requests (see `gql.rs`). The defaults
+    /// Where the direct playback module sends its requests (see `gql.rs`). The defaults
     /// are named there, never here; a base only differs for the loopback test servers.
     pub gql_url: String,
     pub usher_base_url: String,

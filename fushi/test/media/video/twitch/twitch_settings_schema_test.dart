@@ -351,9 +351,9 @@ void main() {
       }
     });
 
-    test('read no build flag for the internal API (a runtime switch only)', () {
-      // The switch is the user's: `twitch_prefs.dart` stores it and the hub
-      // hands it to the core. The compile-time flag it replaced must not come
+    test('read no build flag for direct playback (the video source only)', () {
+      // The source is the user's: `twitch_prefs.dart` stores it and the hub
+      // tells the core. The compile-time flag of earlier builds must not come
       // back; `twitch_private_api_confinement_guard_test.dart` pins the rest.
       for (final File file in _ownedFiles()) {
         expect(
@@ -361,7 +361,7 @@ void main() {
           isFalse,
           reason:
               '${_name(file)} mentions a direct-playback build flag. '
-              "Twitch's internal API is switched on in the settings only.",
+              'What plays a stream is chosen in the settings only.',
         );
       }
     });

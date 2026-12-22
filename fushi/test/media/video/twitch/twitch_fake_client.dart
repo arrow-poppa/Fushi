@@ -9,8 +9,8 @@ import 'package:flutter_test/flutter_test.dart' show Fake;
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 /// Records every command the hub sends, in order, as `initialize`,
-/// `resolvers:<endpoint count>`, `filter`, `direct:<on|off>`, `provider:<on|off>`
-/// and `dispose`.
+/// `resolvers:<endpoint count>`, `filter`, `direct:<on|off>`, `provider:<on|off>`,
+/// `resolve:<resolver>` and `dispose`.
 final class FakeHubClient extends Fake implements TwitchClient {
   FakeHubClient({TwitchAuthState restored = const TwitchAuthState()})
     : _restored = restored;
@@ -59,6 +59,9 @@ final class FakeHubClient extends Fake implements TwitchClient {
 
   bool directPlayback = false;
   bool disposed = false;
+
+  /// The endpoint the next `resolve` reports as the one that answered.
+  String? answeringEndpoint;
 
   final StreamController<TwitchEvent> _events =
       StreamController<TwitchEvent>.broadcast(sync: true);
@@ -142,6 +145,27 @@ final class FakeHubClient extends Fake implements TwitchClient {
     final String? code = failProvider;
     if (code != null) throw TwitchException(code);
     return ResolverSummary.fromJson(<String, dynamic>{'active': active});
+  }
+
+  @override
+  Future<ResolvedPlaybackSource> resolve({
+    String? channel,
+    String? videoId,
+    String? clipId,
+    String resolver = 'auto',
+    String? quality,
+    bool audioOnly = false,
+  }) async {
+    _record('resolve:$resolver');
+    return ResolvedPlaybackSource.fromJson(<String, Object?>{
+      'sourceUri': 'https://usher.example/live.m3u8',
+      'mediaType': 'hls',
+      'isLive': true,
+      'recoveryMetadata': <String, Object?>{
+        'resolver': resolver == 'auto' ? 'custom' : resolver,
+        'endpointId': answeringEndpoint,
+      },
+    });
   }
 
   // What the catalog asks for as it opens: nothing is listed.

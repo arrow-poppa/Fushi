@@ -105,3 +105,15 @@ node scripts/decisions.mjs show <id>
   - 开关打开后的来源顺序：用户代理（Automatic 预设 / 自定义端点）→ 内部 API 直连 → 官方嵌入兜底；顺序由 Rust 解析器（`resolver: auto`）决定。直播与点播（VOD，可拖动）走 libmpv，剪辑走签名 MP4；选择 Official 时仍只打开官方嵌入，不碰任何其他来源。
   - 收口：所有 GraphQL / usher 主机、操作名、持久化查询哈希与公开 client id 只出现在 `native/fushi_twitch/src/gql.rs`（含其测试夹具），守卫 `fushi/test/media/video/twitch/twitch_private_api_confinement_guard_test.dart` 禁止其余 Rust / Dart 文件出现；Rust 测试对本地 mock 服务验证 token → usher URL、错误码、凭据不外泄到非 Twitch 主机、开关关闭时零请求。
   - 安全边界不变：不发送 OAuth token / cookie / 用户标识（匿名请求，同官方网页播放器）；不跟随重定向；保持 crate 诚实的 User-Agent（不伪装浏览器）；遇到完整性校验返回 `integrity_required` 并回退官方播放器，不做任何绕过；不处理广告。
+- **Twitch 视频源改为唯一事实来源（默认直连 Twitch，代理须用户在设置里选定才启用）** — 来源：用户请求 2026-12-22 Round 4（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，经架构评审转述）；拍板结果：**做（`do`）**，**取代上面 Round 2「Automatic 代理故障切换默认」与 Round 3「内部 API 可选开关、默认关闭」两条**。
+  - 设置项「Video source」（偏好键 `twitch.playback_source.v1`）四选一：`twitch`（默认：直播 / 点播 / 剪辑直接从 Twitch 进 libmpv，不联系任何第三方；失败回退官方嵌入，给出原因与「Retry」）、`proxyPreset`（仅在选定服务器之后生效：直播先问该代理，再 Twitch 直连，再嵌入；点播与剪辑直连）、`customEndpoint`（用户启用的端点 → Twitch 直连 → 嵌入）、`officialPlayer`（只用嵌入，原生核心拒绝直连请求）。
+  - 选定的服务器就只问这一台；「Automatic (try in order)」保留为显式选项（存储值 `automatic`），只有它使用预设链和「上次成功」记忆。设置页展开代理列表既不保存也不联系任何服务器；点选某一行才同时写入服务器和视频源。
+  - 删除「Use Twitch's internal API」开关和偏好键 `twitch.use_internal_api.v1`（带该键的版本从未出过 APK）。核心整体替换解析器列表，空列表 / 被拒列表都会丢掉旧解析器，切换视频源立即生效、无需重启，也不会再问旧代理。
+  - 迁移：已存 `automatic` / `proxyPreset` 且选过服务器 → 代理（该服务器）；没选过 → `twitch`；`customEndpoint`、`officialPlayer` 不变；缺失或未知值 → `twitch`。
+  - 不变：匿名请求（不发送 OAuth token / cookie / 用户标识）、诚实 User-Agent、不跟随重定向、`integrity_required` 直接回退不做绕过、GraphQL 只在 `gql.rs`、预设主机只在 `twitch_proxy_presets.dart`、iOS 合规门。
+  - 已知残留：播放中改视频源时，正在播的流保持到下一次解析；若自定义端点还中转媒体，这期间仍会向它取数据（内置代理只提供 master playlist）。
+- **Twitch 直连「用我的 Twitch 账号观看」（订阅 / Turbo 频道无广告，可选）** — 来源：用户请求 2026-12-22 Round 5（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，经架构评审转述）；拍板结果：**做（`do`），已批准、尚未开工**（当前任务与 APK 之后、经架构评审放行才开始；此前不为它预留任何钩子或参数）。
+  - 功能：Twitch 直连视频源下的可选项，让订阅的频道（或 Turbo 账号）播放不带广告。
+  - 现有登录做不到的原因：`gql.twitch.tv` 对本应用自己的 Client ID 返回 HTTP 400 `The "Client-ID" header is invalid`（与随便编的 id 一样；架构评审 2026-12-22 匿名实测），只接受 Twitch 自家 id，所以需要 twitch.tv 网页会话。「认证请求对订阅者无广告」出自第三方项目 StreamNook 的源码（PolyForm Noncommercial，与 GPL-3.0 不兼容，不得复制其代码、文字或常量），**未经我们验证**，只有用户手机能确认。
+  - 规则：默认关闭，附明确警告（该会话等同于在浏览器里登录 twitch.tv，Twitch 不向其他应用提供此能力）。用户在 WebView 里的 Twitch 真实登录页登录，不注入脚本、不读取表单、不改 User-Agent；登录完成后只读取 twitch.tv 的会话 cookie，随后把 twitch.tv 的 cookie 从共享 WebView 容器删除，官方嵌入保持登出。单独一条安全存储，绝不进偏好、备份、同步、导出、日志、诊断或错误文本。只发给 `gql.twitch.tv` 换播放 token（以及 Twitch 自家 validate 接口核对账号归属），绝不发给代理、自定义端点、usher、Helix、CDN 或嵌入。关闭功能、登出或收到 401 即删除。失败或 `integrity_required` 回退匿名请求并给一句简短提示，不做任何完整性 token 生成。
+  - 不启用关注（follow）功能；关注维持现状，等它自己的拍板。

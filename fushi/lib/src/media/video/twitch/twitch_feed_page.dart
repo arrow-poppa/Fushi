@@ -45,9 +45,8 @@ typedef TwitchPlay =
       VoidCallback? onOpenChannel,
     });
 
-/// Plays a video or a clip straight from Twitch in Fushi's player (the user's
-/// opt-in internal API). True when it did; false means the caller opens the
-/// official embed instead.
+/// Plays a video or a clip straight from Twitch in Fushi's player. True when it
+/// did; false means the caller opens the official embed instead.
 typedef TwitchPlayRecording =
     Future<bool> Function(
       BuildContext context, {
@@ -122,8 +121,8 @@ class TwitchFeedPage extends StatefulWidget {
   /// Optional override for [isTwitchSourcesAvailable] (used in tests).
   final bool Function()? gate;
 
-  /// Plays videos and clips in Fushi's player when the user opted into
-  /// Twitch's internal API; null always opens the official embed.
+  /// Plays videos and clips in Fushi's player, unless the video source is the
+  /// official player; null always opens the official embed.
   final TwitchPlayRecording? onPlayRecording;
 
   @override
@@ -845,38 +844,23 @@ class _CatalogState extends State<_Catalog> {
 
   Future<ResolvedPlaybackSource?> _resolveInlinePreview(String channel) async {
     final TwitchSessionHub hub = widget.hub;
-    if (hub.playbackSource == TwitchPlaybackSource.officialPlayer ||
-        !(hub.hasActiveResolverEndpoints || hub.useInternalApi)) {
-      return null;
-    }
+    if (!hub.directPlaybackAllowed) return null;
     try {
-      await hub.ensurePlayerSession(widget.client);
-      // `auto`: the user's endpoints first and, only with the internal API
-      // switched on, Twitch's own streams next. The core decides.
-      final ResolvedPlaybackSource source = await widget.client.resolve(
-        channel: channel,
-        resolver: 'auto',
-      );
-      unawaited(hub.recordWorkingProxyPreset(source.recovery.endpointId));
-      return source;
+      return await hub.resolveLive(widget.client, channel);
     } on Object {
       return null;
     }
   }
 
-  /// The playable file of a clip when the user opted into Twitch's internal
-  /// API; null plays the clip in the official embed.
+  /// The playable file of a clip, straight from Twitch; null plays the clip in
+  /// the official embed.
   Future<ResolvedPlaybackSource?> _resolveClipMedia(String clipId) async {
     final TwitchSessionHub hub = widget.hub;
-    if (!hub.internalApiInUse) return null;
+    if (!hub.directPlaybackAllowed) return null;
     try {
-      await hub.ensurePlayerSession(
+      final ResolvedPlaybackSource source = await hub.resolveRecording(
         widget.client,
-        use: TwitchSessionUse.recording,
-      );
-      final ResolvedPlaybackSource source = await widget.client.resolve(
         clipId: clipId,
-        resolver: 'direct',
       );
       return isValidTwitchPlaybackSource(
             source,

@@ -1067,7 +1067,6 @@ Future<void> playTwitchLive(
     listen: false,
   ).read(appProvider);
   final TwitchSessionHub hub = TwitchSessionHub.instance;
-  Future<void> ensureSession() => hub.ensurePlayerSession(client);
   // A chat uses nothing of the resolver configuration: a proxy profile the core
   // rejected must not keep it from joining.
   Future<void> ensureChatSession() =>
@@ -1115,40 +1114,32 @@ Future<void> playTwitchLive(
     final TwitchPlaybackSource activeSource = hub.playbackSource;
     final TwitchPlaybackPlan plan = await planTwitchPlayback(
       source: activeSource,
-      hasEnabledCustomEndpoint: hub.hasActiveResolverEndpoints,
-      useInternalApi: hub.useInternalApi,
-      // `auto`: the user's endpoints first and, only when the user switched
-      // Twitch's internal API on, Twitch's own streams next. The core decides.
-      resolve: () async {
-        await ensureSession();
-        return client.resolve(channel: channel, resolver: 'auto');
-      },
+      asksProxiesFirst: hub.hasActiveResolverEndpoints,
+      resolve: () => hub.resolveLive(client, channel),
     );
     if (!context.mounted) return;
 
     switch (plan) {
       case TwitchLibmpvPlaybackPlan(:final initialSource):
         hub.recordPlaybackFailure(null);
-        unawaited(
-          hub.recordWorkingProxyPreset(initialSource.recovery.endpointId),
-        );
+        final TwitchTakeoverWatch takeover = TwitchTakeoverWatch();
         final TwitchVideoClient video = TwitchVideoClient(
           channel: channel,
           title: title,
           thumbnail: thumbnail,
           latencyProfile: latencyProfile,
           initialSource: initialSource,
-          resolve: () async {
-            await ensureSession();
-            final ResolvedPlaybackSource resolved = await client.resolve(
-              channel: channel,
-              resolver: 'auto',
-            );
-            unawaited(
-              hub.recordWorkingProxyPreset(resolved.recovery.endpointId),
-            );
-            return resolved;
-          },
+          resolve: () => hub.resolveLive(client, channel),
+          noticeFor: (ResolvedPlaybackSource resolved) =>
+              takeover.observe(
+                resolved,
+                asksProxiesFirst: hub.hasActiveResolverEndpoints,
+              )
+              ? TwitchText.takeoverNotice(
+                  customEndpoint:
+                      hub.playbackSource == TwitchPlaybackSource.customEndpoint,
+                )
+              : null,
           probe: client.fetchPlaylist,
           chat: signedIn ? buildLiveChat : null,
         );
@@ -1168,14 +1159,9 @@ Future<void> playTwitchLive(
         :final fallbackHttpStatus,
         :final fallbackDetail,
         :final fallbackFromTwitch,
-        :final noEnabledEndpoint,
       ):
         if (plan.isFallback) {
-          hub.recordPlaybackFailure(
-            fallbackDetail ??
-                fallbackErrorCode ??
-                (noEnabledEndpoint ? 'no_endpoint' : null),
-          );
+          hub.recordPlaybackFailure(fallbackDetail ?? fallbackErrorCode);
         }
         final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
         final TwitchLiveChatController? chat = signedIn
@@ -1185,7 +1171,6 @@ Future<void> playTwitchLive(
             ? TwitchText.fallbackNotice(
                 customEndpoint:
                     activeSource == TwitchPlaybackSource.customEndpoint,
-                noEnabledEndpoint: noEnabledEndpoint,
                 errorCode: fallbackErrorCode,
                 httpStatus: fallbackHttpStatus,
                 fromTwitch: fallbackFromTwitch,
@@ -1201,7 +1186,7 @@ Future<void> playTwitchLive(
                 chat: chat,
                 ownsChat: true,
                 fallbackNotice: notice,
-                onRetryWithProxy: plan.isFallback
+                onRetry: plan.isFallback
                     ? () => Navigator.of(pageContext).pop(true)
                     : null,
                 channelInfo: resolvedInfo,
@@ -1229,11 +1214,10 @@ Future<void> playTwitchLive(
   }
 }
 
-/// Plays a Twitch video or clip in Fushi's player straight from Twitch, which
-/// the user opted into ([TwitchSessionHub.internalApiInUse]). Returns false,
-/// having opened nothing, when that is not possible (the switch is off, the
-/// official player is chosen, or Twitch gave no playable file): the caller then
-/// opens the official embed.
+/// Plays a Twitch video or clip in Fushi's player, straight from Twitch.
+/// Returns false, having opened nothing, when that is not possible (the official
+/// player is the video source, or Twitch gave no playable file): the caller
+/// then opens the official embed.
 Future<bool> playTwitchRecording(
   BuildContext context, {
   required TwitchClient client,
@@ -1244,7 +1228,7 @@ Future<bool> playTwitchRecording(
 }) async {
   if (!isTwitchSourcesAvailable || kind == TwitchVideoKind.live) return false;
   final TwitchSessionHub hub = TwitchSessionHub.instance;
-  if (!hub.internalApiInUse) return false;
+  if (!hub.directPlaybackAllowed) return false;
   final NavigatorState navigator = Navigator.of(context);
   final AppModel app = ProviderScope.containerOf(
     context,
@@ -1253,15 +1237,11 @@ Future<bool> playTwitchRecording(
   final Set<String> mediaTypes = kind == TwitchVideoKind.clip
       ? const <String>{'mp4'}
       : const <String>{'hls'};
-  // Only Twitch's own streams hold videos and clips, so no proxy is asked.
-  Future<ResolvedPlaybackSource> resolve() async {
-    await hub.ensurePlayerSession(client, use: TwitchSessionUse.recording);
-    return client.resolve(
-      videoId: kind == TwitchVideoKind.vod ? id : null,
-      clipId: kind == TwitchVideoKind.clip ? id : null,
-      resolver: 'direct',
-    );
-  }
+  Future<ResolvedPlaybackSource> resolve() => hub.resolveRecording(
+    client,
+    videoId: kind == TwitchVideoKind.vod ? id : null,
+    clipId: kind == TwitchVideoKind.clip ? id : null,
+  );
 
   final ResolvedPlaybackSource first;
   try {
@@ -4679,6 +4659,10 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// 远端播放代际：每次远端换集递增，用来抑制同一播放实例的重复 Stopped 请求，
   /// 同时允许用户再次打开同一集时重新上报。
   int _remotePlaybackGeneration = 0;
+
+  /// The [_remotePlaybackGeneration] whose source said over the picture that it
+  /// had to fall back ([RemoteVideoStreamNotice]).
+  int? _streamNoticeGeneration;
   final Set<int> _remotePlaybackStopGenerations = <int>{};
 
   /// 已释放服务端资源的远端播放 generation（[_releaseRemotePlayback]，BUG-4461）。
@@ -6306,6 +6290,14 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
       );
       if (seq == _episodeLoadSeq && mounted && !_failed) {
         _startRemotePlaybackSession(client, info, initialPositionMs);
+        // A source that had to fall back to get this stream says so over it.
+        if (client case final RemoteVideoStreamNotice noticing) {
+          final String? notice = noticing.takeStreamNotice();
+          if (notice != null) {
+            _streamNoticeGeneration = _remotePlaybackGeneration;
+            _showOsd(notice, severity: ToastSeverity.warning);
+          }
+        }
         // 互联「自动」画质档：新的一条流，重新开始观察网况（换集与换档都经这里）。
         _restartAdaptiveQuality();
         if (backendDefaultPlan == RemoteBackendDefaultSubtitlePlan.listOnly) {

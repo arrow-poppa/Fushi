@@ -2917,7 +2917,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_goes_on_to_the_direct_provider_only_when_the_switch_is_on() {
+    async fn auto_goes_on_to_the_direct_provider_only_while_it_is_allowed() {
         let (hub, direct) = hub_with_failing_endpoint(true);
         let source = hub.resolve("auto", &live("abc")).await.unwrap();
         assert_eq!(source.recovery_metadata.resolver, "direct");
@@ -2935,9 +2935,13 @@ mod tests {
         assert_eq!(
             error.message.as_deref(),
             Some("e:server_error:500"),
-            "with the switch off the endpoints' error is returned unchanged"
+            "with direct playback off the endpoints' error is returned unchanged"
         );
-        assert_eq!(direct.calls(), 0, "the switch is off: nothing is contacted");
+        assert_eq!(
+            direct.calls(),
+            0,
+            "direct playback is off: nothing is contacted"
+        );
     }
 
     #[tokio::test]

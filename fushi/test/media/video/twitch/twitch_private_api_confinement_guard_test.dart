@@ -2,13 +2,11 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
-import '../../../helpers/source_guard.dart' show compactCode;
-
 // Twitch's internal web services (the GraphQL endpoint with its persisted
 // queries, the usher playlist service and the web player's public client id) are
-// used for one opt-in feature: direct playback behind the "Use Twitch's internal
-// API" switch (docs/agent/decision-board.md, 2026-12-22). The user's approval
-// covers ONE module. Everything that names those services lives in
+// used for one feature: playing straight from Twitch, the default video source
+// (docs/agent/decision-board.md, Round 4). The user's approval covers ONE
+// module. Everything that names those services lives in
 // `native/fushi_twitch/src/gql.rs`; nothing else, in Rust or Dart, may spell
 // their hosts, operation names, hashes or client id, so the next place that
 // quietly starts talking to them fails here first.
@@ -114,8 +112,9 @@ void main() {
       }
     });
 
-    test('no build flag can switch it on', () {
-      // The switch is the user's: a preference handed to the core at run time.
+    test('no build flag decides whether it is used', () {
+      // The video source is the user's: a preference handed to the core at run
+      // time.
       final RegExp define = RegExp(
         r"(?:bool|String|int)\.fromEnvironment\(\s*'([^']+)'",
       );
@@ -134,18 +133,10 @@ void main() {
             contains(match.group(1)),
             reason:
                 '${_name(file)} reads the build define ${match.group(1)}. '
-                'Twitch\'s internal API is a runtime switch, not a build flag.',
+                'The video source is a runtime choice, not a build flag.',
           );
         }
       }
-      final String prefs = File(
-        'lib/src/media/video/twitch/twitch_prefs.dart',
-      ).readAsStringSync();
-      expect(
-        compactCode(prefs),
-        contains('kTwitchUseInternalApiDefault=false;'),
-        reason: 'the switch is off until the user turns it on.',
-      );
     });
   });
 }

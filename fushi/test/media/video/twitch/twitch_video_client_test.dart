@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/mpv_cache_snapshot.dart';
 import 'package:fushi/src/media/video/video_watch_tracker.dart'
     show shouldPersistStreamPosition;
+import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
@@ -85,6 +86,33 @@ void main() {
         video.remoteVideoStreamUrls(video.info.id),
         throwsStateError,
       );
+    },
+  );
+
+  test(
+    'a load where Twitch took over from a proxy has one notice to give',
+    () async {
+      String resolver = 'custom';
+      final TwitchTakeoverWatch takeover = TwitchTakeoverWatch();
+      final TwitchVideoClient video = TwitchVideoClient(
+        channel: 'test',
+        title: 'Test',
+        latencyProfile: 'standard',
+        resolve: () async => source(resolver: resolver),
+        noticeFor: (ResolvedPlaybackSource resolved) =>
+            takeover.observe(resolved, asksProxiesFirst: true)
+            ? 'taken over'
+            : null,
+      );
+      expect(video.takeStreamNotice(), isNull, reason: 'nothing loaded yet');
+      await video.remoteVideoStreamUrls(video.info.id);
+      expect(video.takeStreamNotice(), isNull);
+      resolver = 'direct';
+      await video.remoteVideoStreamUrls(video.info.id);
+      expect(video.takeStreamNotice(), 'taken over');
+      await video.remoteVideoStreamUrls(video.info.id);
+      expect(video.takeStreamNotice(), isNull);
+      video.close();
     },
   );
 

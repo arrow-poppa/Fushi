@@ -227,21 +227,24 @@ abstract final class TwitchText {
 
   static const String playbackSection = 'Playback';
   static const String playbackSourceTitle = 'Video source';
-  static const String playbackSourceAutomatic = 'Automatic';
-  static const String playbackSourceOfficial = 'Official';
-  static const String playbackSourceProxy = 'Automatic';
+  static const String playbackSourceTwitch = 'Twitch';
+  static const String playbackSourceProxy = 'Proxy';
   static const String playbackSourceCustom = 'Custom';
-  static const String playbackSourceAutomaticHint =
-      'Plays live streams in Fushi’s video player via proxy, trying your '
-      'chosen or last working server first. Falls back to the official Twitch '
-      'player only if every proxy fails.';
-  static const String playbackSourceOfficialHint =
-      'Always opens live streams in Twitch’s official embedded player without '
-      'contacting any proxy.';
-  static const String playbackSourceProxyHint = playbackSourceAutomaticHint;
+  static const String playbackSourceOfficial = 'Official';
+  static const String playbackSourceTwitchHint =
+      'Plays live streams, videos and clips in Fushi’s player, straight from '
+      'Twitch, with Twitch’s own ads. It uses an interface Twitch does not '
+      'officially offer to other apps, so it can stop working; the official '
+      'Twitch player then takes over.';
+  static const String playbackSourceProxyHint =
+      'Live streams ask the server you pick, then Twitch itself, then the '
+      'official Twitch player. Videos and clips come straight from Twitch.';
   static const String playbackSourceCustomHint =
-      'Plays live streams in Fushi’s video player through your own HTTPS '
-      'server. Falls back to the official player if it fails.';
+      'Live streams ask your own HTTPS endpoints, then Twitch itself, then the '
+      'official Twitch player. Videos and clips come straight from Twitch.';
+  static const String playbackSourceOfficialHint =
+      'Everything plays in Twitch’s official embedded player. Fushi asks '
+      'Twitch for no stream itself and contacts no proxy.';
   static const String officialPlayerCardTitle = 'Official Twitch player';
   static const String officialPlayerCardBody =
       'Streams open in Twitch’s official embedded player. No third-party '
@@ -250,71 +253,65 @@ abstract final class TwitchText {
   static const String proxyThirdPartyTag = 'Third-party';
   static const String proxyPresetAutoTitle = 'Automatic (try in order)';
   static const String proxyPresetAutoSubtitle =
-      'Tries built-in proxies quickly and remembers the last one that worked.';
+      'Asks the built-in servers one after another and remembers the last one '
+      'that worked.';
   static String proxyPresetAutoLastWorking(String label) =>
       'Remembers last working: $label';
   static const String proxyPresetHint =
-      'Operated by third parties and only receives the channel name — never '
-      'your Twitch sign-in or cookies. Choose a preferred server to try first, '
-      'or leave on Automatic.';
+      'Run by third parties, which only receive the channel name — never your '
+      'Twitch sign-in or cookies. Only the server you pick is contacted; '
+      'Automatic asks several in turn.';
+  static String proxyBrowsingNotice(String activeSource) =>
+      '$activeSource stays the video source until you pick a server.';
 
   static String proxySelectedSummary(String label, String host) =>
-      'Preferred: $label ($host) · automatic failover enabled';
+      '$label ($host) · the only proxy asked, then Twitch itself';
   static const String proxyAutoSummary =
       'Automatic order · tries built-in proxies until one responds';
   static String proxyAutoLastWorkingSummary(String label) =>
       'Automatic order · last working: $label';
-
-  // ── Twitch's internal API (opt-in) ───────────────────────────────────────
-
-  static const String internalApiTitle = 'Use Twitch’s internal API';
-  static const String internalApiHint =
-      'Plays streams, videos and clips straight from Twitch, without a proxy. '
-      'This interface is not offered to third-party apps: Twitch can change or '
-      'block it at any time, and it may go against Twitch’s terms. Off by '
-      'default.';
-  static const String internalApiOnNotice =
-      'Streams played this way include Twitch’s own ads, which Fushi does not '
-      'remove. If Twitch asks for an integrity check, Fushi opens the official '
-      'player instead.';
 
   // ── official embedded player & fallback ──────────────────────────────────
 
   static const String embedToggleChat = 'Toggle live chat';
   static const String embedReload = 'Reload player';
   static const String embedOpenExternal = 'Open on Twitch';
-  static const String embedRetryWithProxy = 'Retry with proxy';
+  static const String embedRetry = 'Retry';
   static const String embedChatSignInHint =
       'Sign in to Twitch in settings to view live chat and look up words.';
   static const String embedInvalidChannel = 'This channel name is not valid.';
-  static const String fallbackNoCustomEndpoint =
-      'No custom endpoint is enabled — using the official Twitch player.';
+
+  /// Shown over the player when the chosen proxy or endpoints did not answer and
+  /// Twitch itself is playing instead.
+  static String takeoverNotice({required bool customEndpoint}) => customEndpoint
+      ? 'Your endpoints did not answer — playing straight from Twitch.'
+      : 'The proxy did not answer — playing straight from Twitch.';
 
   /// The notice shown with the official player after a source failed.
-  /// [fromTwitch] names Twitch's internal API as the one that failed (the
-  /// user's opt-in) instead of the proxy or custom endpoint.
+  /// [fromTwitch] names Twitch's own stream as what failed, instead of the
+  /// proxy or custom endpoint.
   static String fallbackNotice({
     required bool customEndpoint,
-    required bool noEnabledEndpoint,
     String? errorCode,
     int? httpStatus,
     bool fromTwitch = false,
   }) {
-    if (noEnabledEndpoint) return fallbackNoCustomEndpoint;
     final String target = customEndpoint ? 'custom endpoint' : 'proxy';
     // The failing source as the sentence's subject and as its object.
-    final String subject = fromTwitch ? 'Twitch’s internal API' : 'The $target';
-    final String object = fromTwitch ? 'Twitch’s internal API' : 'the $target';
+    final String subject = fromTwitch
+        ? 'Twitch’s direct stream'
+        : 'The $target';
+    final String object = fromTwitch ? 'Twitch’s direct stream' : 'the $target';
     return switch (errorCode) {
       'integrity_required' =>
-        'Twitch asked for an integrity check on its internal API — using the '
-            'official Twitch player.',
+        'Twitch asked for an integrity check — using the official Twitch '
+            'player.',
       'direct_unavailable' =>
-        'Twitch’s internal API did not answer as expected — using the '
+        'Twitch’s direct stream did not answer as expected — using the '
             'official Twitch player.',
       'authorization_required' =>
-        'Twitch’s internal API is switched off — using the official Twitch '
-            'player.',
+        'Playing straight from Twitch is switched off — using the official '
+            'Twitch player.',
       'forbidden' =>
         '$subject blocked this request (HTTP ${httpStatus ?? 403} — may be '
             'blocked in your region) — using the official Twitch player.',
@@ -360,8 +357,8 @@ abstract final class TwitchText {
         '$subject returned an unusable stream — using the official Twitch '
             'player.',
       'configuration_required' =>
-        'Restart Twitch in settings to apply changes — using the official '
-            'Twitch player.',
+        'The Twitch settings could not be applied — using the official Twitch '
+            'player.',
       _ => '$subject is unavailable — using the official Twitch player.',
     };
   }
@@ -465,7 +462,8 @@ abstract final class TwitchText {
   static const String healthCheck = 'Check now';
   static const String healthNone = 'No endpoint has been checked yet.';
   static const String healthNoEndpoints =
-      'Select a proxy server or add a custom endpoint to check its health.';
+      'Pick a proxy server or a custom endpoint as the video source to check '
+      'its health.';
   static const String healthOfficialActive =
       'Using the official Twitch player. Switch video source to a proxy or '
       'custom endpoint to check endpoint health.';
@@ -590,9 +588,10 @@ abstract final class TwitchText {
     'unsupported_by_helix_api' => 'Twitch does not offer this action to apps.',
     // Playback.
     'authorization_required' =>
-      'Twitch’s internal API is switched off in the Twitch settings.',
+      'Direct playback is off while the official Twitch player is the video '
+          'source.',
     'direct_unavailable' =>
-      'Twitch’s internal API did not answer as expected. Use a proxy or the '
+      'Twitch’s direct stream did not answer as expected. Use a proxy or the '
           'official Twitch player.',
     'integrity_required' =>
       'Twitch asked for an integrity check, which Fushi cannot pass. Use a '

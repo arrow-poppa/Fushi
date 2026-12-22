@@ -7,9 +7,10 @@
 /// `twitch_settings_schema_test.dart`).
 ///
 /// Security & privacy invariants:
-/// * Live playback defaults to Fushi's libmpv player via Automatic proxy
-///   selection, falling back to Twitch's official embedded player only if every
-///   proxy fails. Users may switch to Official at any time to contact no proxy.
+/// * No preset is contacted unless the user picked one in settings (Round 4,
+///   docs/agent/decision-board.md): the default video source is Twitch itself.
+///   A picked server is the only one asked; the automatic order is a choice of
+///   its own.
 /// * Resolution stays inside the Rust `CustomEndpointResolver`
 ///   (`native/fushi_twitch/src/resolver.rs`), which expands each bare HTTPS
 ///   base URL to
@@ -77,15 +78,16 @@ final class TwitchProxyPreset {
   );
 }
 
-/// Short per-proxy timeout used during automatic proxy failover so unreachable
-/// nodes fail over quickly before libmpv starts.
-const int kTwitchAutoProxyTimeoutMs = 3500;
+/// Short per-proxy timeout of the built-in presets, so an unreachable one gives
+/// way quickly (to the next one, or to Twitch itself) before libmpv starts.
+const int kTwitchProxyTimeoutMs = 3500;
 
-/// Sentinel stored when no specific proxy preset is pinned (automatic order).
-const String kTwitchProxyPresetAutoId = '';
+/// The proxy choice while nothing has been picked.
+const String kTwitchProxyNone = '';
 
-/// Default preset fallback when a non-empty preset identifier is required.
-const String kDefaultTwitchProxyPresetId = 'preset.luminous_eu';
+/// The proxy choice "Automatic (try in order)": every preset, one after
+/// another, the last one that worked first.
+const String kTwitchProxyAutomatic = 'automatic';
 
 /// Built-in opt-in third-party proxy presets mirroring PurpleTV's public
 /// playlist proxies (`Luminous` and `PerfProd`).
@@ -175,15 +177,17 @@ TwitchProxyPreset? twitchProxyPresetById(String? id) {
   return null;
 }
 
-/// Returns [id] when it matches a built-in preset, else
-/// [kDefaultTwitchProxyPresetId].
-String sanitizeTwitchProxyPresetId(String? id) =>
-    twitchProxyPresetById(id)?.id ?? kDefaultTwitchProxyPresetId;
-
-/// Returns [id] when it matches a built-in preset, else empty string
-/// ([kTwitchProxyPresetAutoId]) for automatic preset ordering.
+/// Returns [id] when it matches a built-in preset, else the empty string.
 String sanitizeOptionalTwitchProxyPresetId(String? id) =>
-    twitchProxyPresetById(id)?.id ?? kTwitchProxyPresetAutoId;
+    twitchProxyPresetById(id)?.id ?? kTwitchProxyNone;
+
+/// Returns [choice] when it is something the user can pick (a built-in preset or
+/// [kTwitchProxyAutomatic]), else [kTwitchProxyNone]: an unknown value picks
+/// nothing, so it can contact nothing.
+String sanitizeTwitchProxyChoice(String? choice) =>
+    choice == kTwitchProxyAutomatic
+    ? kTwitchProxyAutomatic
+    : sanitizeOptionalTwitchProxyPresetId(choice);
 
 /// Default automatic failover order: globally reachable Luminous nodes first,
 /// followed by regional PerfProd nodes (SA/NA/EU/AS).
@@ -202,13 +206,32 @@ const List<String> _kAutomaticProxyOrder = <String>[
   'preset.pp_as',
 ];
 
-/// Builds priority-ordered endpoint profiles for Automatic proxy failover:
-/// [preferredPresetId] first (if chosen), then [lastWorkingPresetId] (if
-/// remembered), then the remaining built-in presets in fast-failover order.
-List<TwitchEndpointProfile> twitchOrderedProxyProfiles({
-  String? preferredPresetId,
+/// The endpoint profiles a proxy [choice] asks: a picked preset alone, every
+/// preset for [kTwitchProxyAutomatic], none for anything else.
+List<TwitchEndpointProfile> twitchProxyProfilesFor(
+  String choice, {
   String? lastWorkingPresetId,
-  int connectTimeoutMs = kTwitchAutoProxyTimeoutMs,
+}) {
+  if (choice == kTwitchProxyAutomatic) {
+    return twitchOrderedProxyProfiles(lastWorkingPresetId: lastWorkingPresetId);
+  }
+  final TwitchProxyPreset? preset = twitchProxyPresetById(choice);
+  return preset == null
+      ? const <TwitchEndpointProfile>[]
+      : <TwitchEndpointProfile>[
+          preset.toEndpointProfile(
+            priority: 0,
+            connectTimeoutMs: kTwitchProxyTimeoutMs,
+          ),
+        ];
+}
+
+/// Builds priority-ordered endpoint profiles for the automatic order:
+/// [lastWorkingPresetId] first (if remembered), then the remaining built-in
+/// presets in fast-failover order.
+List<TwitchEndpointProfile> twitchOrderedProxyProfiles({
+  String? lastWorkingPresetId,
+  int connectTimeoutMs = kTwitchProxyTimeoutMs,
 }) {
   final List<TwitchProxyPreset> ordered = <TwitchProxyPreset>[];
   final Set<String> seen = <String>{};
@@ -219,7 +242,6 @@ List<TwitchEndpointProfile> twitchOrderedProxyProfiles({
     }
   }
 
-  addById(preferredPresetId);
   addById(lastWorkingPresetId);
   for (final String id in _kAutomaticProxyOrder) {
     addById(id);

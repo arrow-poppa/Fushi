@@ -31,6 +31,13 @@ const Map<String, String> _withClientId = <String, String>{
   kTwitchClientIdKey: '"$_clientId"',
 };
 
+/// A stored choice of the automatic proxy order.
+const Map<String, String> _automaticProxy = <String, String>{
+  ..._withClientId,
+  kTwitchPlaybackSourceKey: '"proxyPreset"',
+  kTwitchProxyPresetKey: '"$kTwitchProxyAutomatic"',
+};
+
 class _FakeDatabase extends Fake implements FushiDatabase {}
 
 class _MemoryVault implements TwitchVault {
@@ -71,7 +78,12 @@ class _Storage {
     return values[key];
   }
 
+  /// While set, a write waits for it: a store held open on purpose.
+  Completer<void>? writeGate;
+
   Future<void> write(String key, String value) async {
+    final Completer<void>? gate = writeGate;
+    if (gate != null) await gate.future;
     writes.add(key);
     values[key] = value;
   }
@@ -169,11 +181,11 @@ void main() {
   if (library != null) {
     // A restarted worker must come back with the endpoints of the ACTIVE
     // playback source: the saved profile for a custom endpoint, the built-in
-    // presets (in their failover order) for the default automatic source.
+    // presets (in their failover order) for the automatic proxy choice.
     for (final json in [false, true]) {
       for (final source in [
         TwitchPlaybackSource.customEndpoint,
-        TwitchPlaybackSource.automatic,
+        TwitchPlaybackSource.proxy,
       ]) {
         test('release ABI recovers on player retry and restores endpoints '
             '(json=$json, source=${source.name})', () async {
@@ -181,7 +193,8 @@ void main() {
           final rig = _rig(
             prefs: {
               ..._withClientId,
-              kTwitchPlaybackSourceKey: '"${source.name}"',
+              kTwitchPlaybackSourceKey: '"${source.storageName}"',
+              kTwitchProxyPresetKey: '"$kTwitchProxyAutomatic"',
               if (json) kTwitchEventTransportKey: '"json"',
             },
             clientFactory: (id, transport) => TwitchClient(
@@ -225,7 +238,10 @@ void main() {
           expect(restored, switch (source) {
             TwitchPlaybackSource.customEndpoint => ['main'],
             _ => [
-              for (final profile in twitchOrderedProxyProfiles()) profile.id,
+              for (final profile in twitchProxyProfilesFor(
+                kTwitchProxyAutomatic,
+              ))
+                profile.id,
             ],
           });
           expect(vault.reads, 2);
@@ -636,11 +652,11 @@ void main() {
     test('policy, filter and profiles need the hub to be attached', () async {
       final _Rig rig = _rig();
       await expectLater(
-        rig.hub.setPlaybackSource(TwitchPlaybackSource.proxyPreset),
+        rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer),
         _hubError(TwitchHubCode.notAttached),
       );
       await expectLater(
-        rig.hub.setProxyPreset('preset.pp_eu'),
+        rig.hub.selectProxy('preset.pp_eu'),
         _hubError(TwitchHubCode.notAttached),
       );
       await expectLater(
@@ -667,54 +683,83 @@ void main() {
     });
 
     test(
-      'playback source and proxy preset persist and build resolver config without starting worker',
+      'the default source is Twitch itself: no proxy or endpoint is configured',
       () async {
         final _Rig rig = _rig(prefs: _withClientId);
         await rig.hub.prepare(rig.database);
-        expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
-        expect(rig.hub.hasActiveResolverEndpoints, isTrue);
-        final ({
-          List<TwitchEndpointProfile> profiles,
-          TwitchEndpointPolicy policy,
-        })
-        autoCfg = rig.hub.effectiveResolverConfig();
-        expect(autoCfg.profiles.length, greaterThan(1));
-        expect(autoCfg.profiles.first.id, 'preset.luminous_eu');
-        expect(autoCfg.policy.autoFailover, isTrue);
-        expect(autoCfg.policy.maxRetries, 0);
-
-        await rig.hub.recordWorkingProxyPreset('preset.pp_sa');
-        expect(rig.hub.prefs!.lastWorkingProxyPresetId, 'preset.pp_sa');
-        expect(
-          rig.hub.effectiveResolverConfig().profiles.first.id,
-          'preset.pp_sa',
-        );
-
-        await rig.hub.setProxyPreset('preset.pp_na');
-        expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
-        expect(rig.hub.prefs!.proxyPresetId, 'preset.pp_na');
-        expect(rig.hub.hasActiveResolverEndpoints, isTrue);
-        final ({
-          List<TwitchEndpointProfile> profiles,
-          TwitchEndpointPolicy policy,
-        })
-        cfg = rig.hub.effectiveResolverConfig();
-        expect(cfg.profiles.first.id, 'preset.pp_na');
-        expect(cfg.profiles[1].id, 'preset.pp_sa');
-        expect(cfg.profiles.first.headers, isEmpty);
-        expect(cfg.policy.autoFailover, isTrue);
-
-        await rig.hub.setPlaybackSource(TwitchPlaybackSource.customEndpoint);
-        expect(rig.hub.playbackSource, TwitchPlaybackSource.customEndpoint);
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.twitch);
+        expect(rig.hub.directPlaybackAllowed, isTrue);
         expect(rig.hub.hasActiveResolverEndpoints, isFalse);
-
-        await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
-        expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
-        expect(rig.hub.hasActiveResolverEndpoints, isFalse);
-        expect(rig.hub.restartNeeded, isFalse);
+        expect(rig.hub.effectiveResolverConfig().profiles, isEmpty);
         expect(rig.clientsCreated, 0);
       },
     );
+
+    test('a picked proxy is the only one configured; Automatic is the ordered '
+        'chain, and only it learns what worked', () async {
+      final _Rig rig = _rig(prefs: _withClientId);
+      await rig.hub.prepare(rig.database);
+
+      await rig.hub.selectProxy('preset.pp_na');
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.proxy);
+      expect(rig.hub.prefs!.proxyChoice, 'preset.pp_na');
+      expect(rig.storage.values[kTwitchPlaybackSourceKey], '"proxyPreset"');
+      expect(rig.storage.values[kTwitchProxyPresetKey], '"preset.pp_na"');
+      expect(rig.hub.hasActiveResolverEndpoints, isTrue);
+      final ({
+        List<TwitchEndpointProfile> profiles,
+        TwitchEndpointPolicy policy,
+      })
+      picked = rig.hub.effectiveResolverConfig();
+      expect(
+        <String>[for (final TwitchEndpointProfile p in picked.profiles) p.id],
+        <String>['preset.pp_na'],
+      );
+      expect(picked.profiles.single.headers, isEmpty);
+      expect(picked.policy.autoFailover, isFalse);
+      expect(picked.policy.selectedProfile, isNull);
+
+      await rig.hub.selectProxy(kTwitchProxyAutomatic);
+      final ({
+        List<TwitchEndpointProfile> profiles,
+        TwitchEndpointPolicy policy,
+      })
+      automatic = rig.hub.effectiveResolverConfig();
+      expect(automatic.profiles, hasLength(kTwitchProxyPresets.length));
+      expect(automatic.profiles.first.id, 'preset.luminous_eu');
+      expect(automatic.policy.autoFailover, isTrue);
+      expect(automatic.policy.maxRetries, 0);
+
+      await rig.hub.recordWorkingProxyPreset('preset.pp_sa');
+      expect(rig.hub.prefs!.lastWorkingProxyPresetId, 'preset.pp_sa');
+      expect(
+        rig.hub.effectiveResolverConfig().profiles.first.id,
+        'preset.pp_sa',
+      );
+
+      await rig.hub.selectProxy('preset.luminous_eu');
+      await rig.hub.recordWorkingProxyPreset('preset.pp_na');
+      expect(
+        rig.hub.prefs!.lastWorkingProxyPresetId,
+        'preset.pp_sa',
+        reason: 'a picked server needs no memory',
+      );
+
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.customEndpoint);
+      expect(rig.hub.hasActiveResolverEndpoints, isFalse);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
+      expect(rig.hub.directPlaybackAllowed, isFalse);
+      expect(rig.hub.effectiveResolverConfig().profiles, isEmpty);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.twitch);
+      expect(rig.hub.effectiveResolverConfig().profiles, isEmpty);
+      // The pick is kept for the next time a proxy is chosen.
+      expect(rig.hub.prefs!.proxyChoice, 'preset.luminous_eu');
+      // The proxy source is only chosen by picking a proxy.
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.proxy);
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.twitch);
+      expect(rig.hub.restartNeeded, isFalse);
+      expect(rig.clientsCreated, 0);
+    });
   });
 
   group('endpoint profiles', () {
@@ -1067,64 +1112,35 @@ void main() {
     });
 
     test(
-      'proxy preset selection wires resolver config and clears last playback failure',
+      'picking a proxy configures it and clears the last playback failure',
       () async {
         final _Rig rig = _rig(prefs: _withClientId);
         await rig.hub.prepare(rig.database);
-        await rig.hub.setProxyPreset('preset.pp_sa');
-        expect(rig.hub.playbackSource, TwitchPlaybackSource.automatic);
-        final config = rig.hub.effectiveResolverConfig();
-        expect(config.profiles, isNotEmpty);
-        expect(config.profiles.first.id, 'preset.pp_sa');
-        expect(config.profiles.first.enabled, isTrue);
+        await rig.hub.selectProxy('preset.pp_sa');
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.proxy);
+        final ({
+          List<TwitchEndpointProfile> profiles,
+          TwitchEndpointPolicy policy,
+        })
+        config = rig.hub.effectiveResolverConfig();
+        expect(config.profiles.single.id, 'preset.pp_sa');
+        expect(config.profiles.single.enabled, isTrue);
 
         rig.hub.recordPlaybackFailure('preset.pp_sa:forbidden:403');
         expect(rig.hub.lastPlaybackFailure, 'preset.pp_sa:forbidden:403');
-        await rig.hub.setProxyPreset('preset.luminous_eu');
+        await rig.hub.selectProxy('preset.luminous_eu');
         expect(rig.hub.lastPlaybackFailure, isNull);
         expect(
-          rig.hub.effectiveResolverConfig().profiles.first.id,
+          rig.hub.effectiveResolverConfig().profiles.single.id,
           'preset.luminous_eu',
         );
       },
     );
   });
 
-  group("Twitch's internal API switch", () {
+  group('the video source on the worker', () {
     test(
-      'is off until the user turns it on, and the choice is stored',
-      () async {
-        final _Rig rig = _rig(prefs: _withClientId);
-        await rig.hub.prepare(rig.database);
-        expect(rig.hub.useInternalApi, isFalse);
-        expect(rig.hub.internalApiInUse, isFalse);
-
-        await rig.hub.setUseInternalApi(true);
-        expect(rig.hub.useInternalApi, isTrue);
-        expect(rig.hub.internalApiInUse, isTrue);
-        expect(rig.storage.values[kTwitchUseInternalApiKey], 'true');
-        expect(rig.clientsCreated, 0, reason: 'saving it starts no worker');
-
-        await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
-        expect(rig.hub.useInternalApi, isTrue, reason: 'the choice is kept');
-        expect(
-          rig.hub.internalApiInUse,
-          isFalse,
-          reason: 'the official player never uses it',
-        );
-      },
-    );
-
-    test('needs the hub to be attached', () async {
-      final _Rig rig = _rig();
-      await expectLater(
-        rig.hub.setUseInternalApi(true),
-        _hubError(TwitchHubCode.notAttached),
-      );
-    });
-
-    test(
-      'a fresh worker is told the switch, off included, once configured',
+      'a fresh worker is told it: no proxy, and Twitch may be asked',
       () async {
         final FakeHubClient client = FakeHubClient();
         final _Rig rig = _rig(
@@ -1135,106 +1151,149 @@ void main() {
         await rig.hub.ensureReady();
         expect(client.calls, <String>[
           'initialize',
-          'resolvers:${kTwitchProxyPresets.length}',
+          'resolvers:0',
           'filter',
-          'direct:off',
+          'direct:on',
           'provider:off',
         ]);
-        expect(client.directPlayback, isFalse);
+        expect(client.directPlayback, isTrue);
       },
     );
 
-    test('a stored "on" reaches the worker before it is ready, and a restarted '
-        'worker gets it again', () async {
-      final List<FakeHubClient> clients = <FakeHubClient>[];
-      final _Rig rig = _rig(
-        prefs: <String, String>{
-          ..._withClientId,
-          kTwitchUseInternalApiKey: 'true',
-        },
-        clientFactory: (String id, TwitchEventTransport transport) {
-          final FakeHubClient client = FakeHubClient();
-          clients.add(client);
-          return client;
-        },
-      );
-      await rig.hub.prepare(rig.database);
-      await rig.hub.ensureReady();
-      expect(clients.single.directPlayback, isTrue);
-
-      await rig.hub.restart();
-      expect(clients, hasLength(2));
-      expect(
-        clients.last.directPlayback,
-        isTrue,
-        reason: 'the new worker starts off: the hub turns it on again',
-      );
-    });
-
-    test('a running worker learns a change on its own: nothing else in its '
-        'configuration is pushed again', () async {
+    test('at the default settings live, video and clip all come straight from '
+        'Twitch, with no proxy configured', () async {
       final FakeHubClient client = FakeHubClient();
       final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
       await rig.hub.prepare(rig.database);
       await rig.hub.ensureReady();
-      expect(client.countPrefix('resolvers:'), 1);
-      final int started = client.calls.length;
 
-      await rig.hub.setUseInternalApi(true);
-      expect(client.calls.sublist(started), <String>['direct:on']);
-      expect(client.directPlayback, isTrue);
-      await rig.hub.setUseInternalApi(true);
-      expect(client.calls.sublist(started), <String>[
-        'direct:on',
-      ], reason: 'no change, no call');
-      await rig.hub.setUseInternalApi(false);
-      expect(client.calls.sublist(started), <String>[
-        'direct:on',
-        'direct:off',
-      ]);
-      expect(client.directPlayback, isFalse);
-      expect(
-        client.countPrefix('resolvers:'),
-        1,
-        reason:
-            'only the start configured the resolvers, so they keep their health',
-      );
+      await rig.hub.resolveLive(client, 'some_channel');
+      await rig.hub.resolveRecording(client, videoId: '123456');
+      await rig.hub.resolveRecording(client, clipId: 'SomeClip');
+      expect(client.count('resolve:direct'), 3);
+      expect(client.countPrefix('resolve:'), 3);
+      expect(client.count('resolvers:0'), client.countPrefix('resolvers:'));
     });
 
-    test('the core is told what may play now, not the stored switch: the '
-        'official player keeps it off', () async {
+    test(
+      'the official player keeps the core off, and leaving it turns it on',
+      () async {
+        final FakeHubClient client = FakeHubClient();
+        final _Rig rig = _rig(
+          prefs: <String, String>{
+            ..._withClientId,
+            kTwitchPlaybackSourceKey: '"officialPlayer"',
+          },
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
+        expect(client.directPlayback, isFalse);
+        expect(client.pushedEndpoints, isEmpty);
+
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.twitch);
+        expect(client.directPlayback, isTrue);
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
+        expect(client.directPlayback, isFalse);
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.customEndpoint);
+        expect(client.directPlayback, isTrue);
+      },
+    );
+
+    test('going back from a proxy to Twitch empties the list of the running '
+        'worker at once', () async {
       final FakeHubClient client = FakeHubClient();
-      final _Rig rig = _rig(
-        prefs: <String, String>{
-          ..._withClientId,
-          kTwitchUseInternalApiKey: 'true',
-          kTwitchPlaybackSourceKey: '"officialPlayer"',
-        },
-        clientFactory: lend(client),
-      );
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
       await rig.hub.prepare(rig.database);
-      expect(rig.hub.useInternalApi, isTrue);
-      expect(rig.hub.internalApiInUse, isFalse);
       await rig.hub.ensureReady();
+      await rig.hub.selectProxy('preset.pp_na');
       expect(
-        client.directPlayback,
-        isFalse,
-        reason: 'the switch is on, but the official player is chosen',
+        <String>[
+          for (final ResolverEndpointProfile e in client.pushedEndpoints!) e.id,
+        ],
+        <String>['preset.pp_na'],
       );
 
-      // Leaving the official player turns it on, going back turns it off.
-      await rig.hub.setPlaybackSource(TwitchPlaybackSource.automatic);
-      expect(client.directPlayback, isTrue);
-      await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
-      expect(client.directPlayback, isFalse);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.twitch);
+      expect(client.pushedEndpoints, isEmpty);
+      expect(rig.hub.restartNeeded, isFalse);
+      await rig.hub.resolveLive(client, 'some_channel');
+      expect(client.calls.last, 'resolve:direct');
+    });
 
-      // Turning the switch off or on while the official player is chosen
-      // leaves the core off.
-      await rig.hub.setUseInternalApi(false);
-      await rig.hub.setUseInternalApi(true);
-      expect(client.directPlayback, isFalse);
+    test(
+      'a picked server is the one asked before the choice is even stored',
+      () async {
+        final FakeHubClient client = FakeHubClient();
+        final _Rig rig = _rig(
+          prefs: <String, String>{
+            ..._withClientId,
+            kTwitchPlaybackSourceKey: '"proxyPreset"',
+            kTwitchProxyPresetKey: '"preset.pp_eu"',
+          },
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
+
+        final Completer<void> store = Completer<void>();
+        rig.storage.writeGate = store;
+        final int written = rig.storage.writes.length;
+        final Future<void> switching = rig.hub.selectProxy('preset.pp_na');
+        await Future<void>.delayed(Duration.zero);
+        expect(rig.storage.writes, hasLength(written), reason: 'still storing');
+
+        await rig.hub.resolveLive(client, 'some_channel');
+        expect(client.calls.last, 'resolve:auto');
+        expect(
+          <String>[
+            for (final ResolverEndpointProfile e in client.pushedEndpoints!)
+              e.id,
+          ],
+          <String>['preset.pp_na'],
+        );
+        store.complete();
+        await switching;
+      },
+    );
+
+    test('a live stream asks what the source says at that moment', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+
+      await rig.hub.resolveLive(client, 'some_channel');
+      expect(client.calls.last, 'resolve:direct');
+
+      await rig.hub.selectProxy(kTwitchProxyAutomatic);
+      client.answeringEndpoint = 'preset.pp_sa';
+      await rig.hub.resolveLive(client, 'some_channel');
+      expect(client.calls.last, 'resolve:auto');
+      // Remembered behind the answer: let it land.
+      await Future<void>.delayed(Duration.zero);
+      expect(rig.hub.prefs!.lastWorkingProxyPresetId, 'preset.pp_sa');
+
+      client.answeringEndpoint = null;
       await rig.hub.setPlaybackSource(TwitchPlaybackSource.customEndpoint);
-      expect(client.directPlayback, isTrue);
+      await rig.hub.resolveLive(client, 'some_channel');
+      expect(client.calls.last, 'resolve:auto');
+
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
+      final int asked = client.countPrefix('resolve:');
+      final Matcher refused = throwsA(
+        isA<TwitchException>().having(
+          (TwitchException e) => e.code,
+          'code',
+          'authorization_required',
+        ),
+      );
+      await expectLater(rig.hub.resolveLive(client, 'some_channel'), refused);
+      await expectLater(
+        rig.hub.resolveRecording(client, clipId: 'SomeClip'),
+        refused,
+      );
+      expect(client.countPrefix('resolve:'), asked);
     });
 
     test('a change made while the worker is configuring reaches it before it '
@@ -1248,13 +1307,13 @@ void main() {
         await Future<void>.delayed(Duration.zero);
       }
       expect(client.count('provider:off'), 1, reason: 'held on the last step');
-      expect(client.directPlayback, isFalse);
+      expect(client.directPlayback, isTrue);
 
-      await rig.hub.setUseInternalApi(true);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
       client.providerGate!.complete();
       await starting;
       expect(rig.hub.status, TwitchHubStatus.ready);
-      expect(client.directPlayback, isTrue);
+      expect(client.directPlayback, isFalse);
     });
 
     test(
@@ -1269,14 +1328,14 @@ void main() {
         await rig.hub.ensureReady();
 
         client.failDirect = 'invalid_request';
-        await rig.hub.setUseInternalApi(true);
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
         expect(rig.hub.configErrorCode, 'invalid_request');
-        expect(client.directPlayback, isFalse);
+        expect(client.directPlayback, isTrue, reason: 'the core kept it');
 
         client.failDirect = null;
         await rig.hub.ensurePlayerSession(client);
         expect(rig.hub.configErrorCode, isNull);
-        expect(client.directPlayback, isTrue);
+        expect(client.directPlayback, isFalse);
       },
     );
 
@@ -1285,7 +1344,7 @@ void main() {
       await rig.hub.prepare(rig.database);
       rig.hub.recordPlaybackFailure('direct:integrity_required');
       expect(rig.hub.lastPlaybackFailure, isNotNull);
-      await rig.hub.setUseInternalApi(true);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
       expect(rig.hub.lastPlaybackFailure, isNull);
     });
   });
@@ -1299,7 +1358,10 @@ void main() {
     test('is stored for the next worker and pushes nothing to the running '
         'one', () async {
       final FakeHubClient client = FakeHubClient();
-      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      final _Rig rig = _rig(
+        prefs: _automaticProxy,
+        clientFactory: lend(client),
+      );
       await rig.hub.prepare(rig.database);
       await rig.hub.ensureReady();
       expect(client.countPrefix('resolvers:'), 1);
@@ -1326,7 +1388,7 @@ void main() {
     test('is the first preset of the next worker', () async {
       final List<FakeHubClient> clients = <FakeHubClient>[];
       final _Rig rig = _rig(
-        prefs: _withClientId,
+        prefs: _automaticProxy,
         clientFactory: (String id, TwitchEventTransport transport) {
           final FakeHubClient client = FakeHubClient();
           clients.add(client);
@@ -1348,30 +1410,36 @@ void main() {
       );
     });
 
-    test('never overtakes a pinned preset, which is the resolver\'s manual '
-        'selection', () async {
-      final FakeHubClient client = FakeHubClient();
-      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
-      await rig.hub.prepare(rig.database);
-      await rig.hub.setProxyPreset('preset.pp_na');
-      await rig.hub.recordWorkingProxyPreset('preset.pp_sa');
-      await rig.hub.ensureReady();
+    test(
+      'a picked server is the only profile, whatever worked before',
+      () async {
+        final FakeHubClient client = FakeHubClient();
+        final _Rig rig = _rig(
+          prefs: <String, String>{
+            ..._automaticProxy,
+            kTwitchLastWorkingProxyPresetKey: '"preset.pp_sa"',
+          },
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.selectProxy('preset.pp_na');
+        await rig.hub.ensureReady();
+        expect(
+          <String>[
+            for (final ResolverEndpointProfile e in client.pushedEndpoints!)
+              e.id,
+          ],
+          <String>['preset.pp_na'],
+        );
+        expect(client.pushedPolicy!.autoFailover, isFalse);
+        expect(client.pushedPolicy!.selectedProfile, isNull);
 
-      expect(client.pushedPolicy!.selectedProfile, 'preset.pp_na');
-      expect(client.pushedPolicy!.autoFailover, isTrue);
-      expect(
-        client.pushedEndpoints!
-            .map((ResolverEndpointProfile e) => e.id)
-            .take(2),
-        <String>['preset.pp_na', 'preset.pp_sa'],
-        reason: 'the pinned one, then the one that worked last',
-      );
-
-      // Unpinned again: no manual selection, the remembered one goes first.
-      await rig.hub.setProxyPreset('');
-      expect(client.pushedPolicy!.selectedProfile, isNull);
-      expect(client.pushedEndpoints!.first.id, 'preset.pp_sa');
-    });
+        // Back to the automatic order: the remembered one goes first again.
+        await rig.hub.selectProxy(kTwitchProxyAutomatic);
+        expect(client.pushedEndpoints!.first.id, 'preset.pp_sa');
+        expect(client.pushedPolicy!.autoFailover, isTrue);
+      },
+    );
   });
 
   // The start applies the configuration again only when a change landed while
@@ -1416,9 +1484,9 @@ void main() {
       expect(rig.hub.configErrorCode, 'invalid_request');
       expect(client.calls, <String>[
         'initialize',
-        'resolvers:${kTwitchProxyPresets.length}',
+        'resolvers:0',
         'filter',
-        'direct:off',
+        'direct:on',
         'provider:off',
       ]);
     });
@@ -1433,11 +1501,11 @@ void main() {
       final Future<TwitchClient> starting = rig.hub.ensureReady();
       await waitFor(client, 'provider:off');
 
-      await rig.hub.setUseInternalApi(true);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
       client.providerGate!.complete();
       await starting;
       expect(rig.hub.status, TwitchHubStatus.ready);
-      expect(client.directPlayback, isTrue, reason: 'the change arrived');
+      expect(client.directPlayback, isFalse, reason: 'the change arrived');
       expect(
         client.count('filter'),
         2,
@@ -1455,10 +1523,10 @@ void main() {
       final Future<TwitchClient> starting = rig.hub.ensureReady();
       await waitFor(client, 'provider:off');
 
-      await rig.hub.setUseInternalApi(true);
+      await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
       client.providerGate!.complete();
       await starting;
-      expect(client.directPlayback, isTrue);
+      expect(client.directPlayback, isFalse);
       expect(client.count('filter'), 2);
       expect(rig.hub.configErrorCode, isNull);
     });
@@ -1507,7 +1575,7 @@ void main() {
     );
 
     test(
-      'a proxy profile the core rejected stops a live stream only',
+      'a list the core refused blocks nothing, and is pushed again',
       () async {
         final FakeHubClient client = FakeHubClient()
           ..failResolvers = 'invalid_request';
@@ -1516,77 +1584,74 @@ void main() {
           clientFactory: lend(client),
         );
         await rig.hub.prepare(rig.database);
+        await rig.hub.selectProxy('preset.pp_na');
         await rig.hub.ensureReady();
         expect(rig.hub.configErrorCode, 'invalid_request');
 
-        await expectLater(rig.hub.ensurePlayerSession(client), refused);
-        await rig.hub.ensurePlayerSession(
-          client,
-          use: TwitchSessionUse.recording,
-        );
-        await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+        // Twitch itself answers when the core has no list.
+        await rig.hub.ensurePlayerSession(client);
+        expect(client.countPrefix('resolvers:'), 2, reason: 'sent again');
+        client.failResolvers = null;
+        await rig.hub.ensurePlayerSession(client);
+        expect(rig.hub.configErrorCode, isNull);
+        expect(client.countPrefix('resolvers:'), 3);
+        await rig.hub.ensurePlayerSession(client);
+        expect(client.countPrefix('resolvers:'), 3, reason: 'applied');
       },
     );
 
-    test('the request filter and the internal-API step stop a video, never '
-        'a chat', () async {
-      final FakeHubClient client = FakeHubClient()
-        ..failFilter = 'invalid_request';
-      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
-      await rig.hub.prepare(rig.database);
-      await rig.hub.ensureReady();
-      await expectLater(
-        rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.recording),
-        refused,
-      );
-      await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+    test(
+      'the request filter and the direct gate stop playback, never a chat',
+      () async {
+        final FakeHubClient client = FakeHubClient()
+          ..failFilter = 'invalid_request';
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
+        await expectLater(rig.hub.ensurePlayerSession(client), refused);
+        await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
 
-      client
-        ..failFilter = null
-        ..failDirect = 'invalid_request';
-      await expectLater(
-        rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.recording),
-        refused,
-      );
-      await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
+        client
+          ..failFilter = null
+          ..failDirect = 'invalid_request';
+        await expectLater(rig.hub.ensurePlayerSession(client), refused);
+        await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
 
-      client.failDirect = null;
-      await rig.hub.ensurePlayerSession(
-        client,
-        use: TwitchSessionUse.recording,
-      );
-    });
+        client.failDirect = null;
+        await rig.hub.ensurePlayerSession(client);
+      },
+    );
 
-    test('removing the last profile stops a live stream until a new worker '
-        'starts, and nothing else', () async {
-      final FakeHubClient client = FakeHubClient();
-      final _Rig rig = _rig(
-        prefs: <String, String>{
-          ..._withClientId,
-          kTwitchPlaybackSourceKey: '"customEndpoint"',
-        },
-        clientFactory: lend(client),
-      );
-      await rig.hub.prepare(rig.database);
-      await rig.hub.saveEndpointProfile(
-        const TwitchEndpointProfile(
-          id: 'main',
-          url: 'https://resolver.example',
-        ),
-      );
-      await rig.hub.ensureReady();
-      // The core cannot empty its resolver list in place.
-      client.failResolvers = 'invalid_request';
-      await rig.hub.removeEndpointProfile('main');
-      expect(rig.hub.restartNeeded, isTrue);
+    test(
+      'removing the last profile takes it out of the running worker',
+      () async {
+        final FakeHubClient client = FakeHubClient();
+        final _Rig rig = _rig(
+          prefs: <String, String>{
+            ..._withClientId,
+            kTwitchPlaybackSourceKey: '"customEndpoint"',
+          },
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.saveEndpointProfile(
+          const TwitchEndpointProfile(
+            id: 'main',
+            url: 'https://resolver.example',
+          ),
+        );
+        await rig.hub.ensureReady();
+        expect(client.pushedEndpoints!.single.id, 'main');
 
-      await expectLater(rig.hub.ensurePlayerSession(client), refused);
-      await rig.hub.ensurePlayerSession(
-        client,
-        use: TwitchSessionUse.recording,
-      );
-      await rig.hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
-    });
+        await rig.hub.removeEndpointProfile('main');
+        expect(client.pushedEndpoints, isEmpty);
+        expect(rig.hub.restartNeeded, isFalse);
+        await rig.hub.ensurePlayerSession(client);
+      },
+    );
 
     test('a provider toggle refused once never blocks a live stream, and the '
         'same owner turning it on again clears the error', () async {
@@ -1645,21 +1710,26 @@ void main() {
       },
     );
 
-    test('the internal-API step clears its refusal as soon as it is '
-        'accepted', () async {
-      final FakeHubClient client = FakeHubClient();
-      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
-      await rig.hub.prepare(rig.database);
-      await rig.hub.ensureReady();
+    test(
+      'the direct gate clears its refusal as soon as it is accepted',
+      () async {
+        final FakeHubClient client = FakeHubClient();
+        final _Rig rig = _rig(
+          prefs: _withClientId,
+          clientFactory: lend(client),
+        );
+        await rig.hub.prepare(rig.database);
+        await rig.hub.ensureReady();
 
-      client.failDirect = 'invalid_request';
-      await rig.hub.setUseInternalApi(true);
-      expect(rig.hub.configErrorCode, 'invalid_request');
+        client.failDirect = 'invalid_request';
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
+        expect(rig.hub.configErrorCode, 'invalid_request');
 
-      client.failDirect = null;
-      await rig.hub.setUseInternalApi(false);
-      expect(rig.hub.configErrorCode, isNull);
-    });
+        client.failDirect = null;
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.twitch);
+        expect(rig.hub.configErrorCode, isNull);
+      },
+    );
 
     test('a step refused while a crashed worker restarts is applied again by '
         'the next session', () async {
@@ -1697,7 +1767,7 @@ void main() {
     });
 
     test(
-      'a chat pushes no configuration, a video does when it is behind',
+      'a chat pushes no configuration, playback does when it is behind',
       () async {
         final FakeHubClient client = FakeHubClient()
           ..failDirect = 'invalid_request';
@@ -1707,7 +1777,6 @@ void main() {
         );
         await rig.hub.prepare(rig.database);
         await rig.hub.ensureReady();
-        await rig.hub.setUseInternalApi(true);
         expect(rig.hub.configErrorCode, 'invalid_request');
         client.failDirect = null;
 
@@ -1719,10 +1788,7 @@ void main() {
           reason: 'a pass rebuilds the resolvers: a chat leaves them alone',
         );
 
-        await rig.hub.ensurePlayerSession(
-          client,
-          use: TwitchSessionUse.recording,
-        );
+        await rig.hub.ensurePlayerSession(client);
         expect(client.calls.length, greaterThan(before));
         expect(client.directPlayback, isTrue);
         expect(rig.hub.configErrorCode, isNull);

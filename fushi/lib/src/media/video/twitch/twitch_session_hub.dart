@@ -103,21 +103,14 @@ enum TwitchSessionState {
 enum _ConfigStep { resolvers, filter, direct, provider }
 
 /// What a player session relies on in the worker's configuration, so that its
-/// readiness is judged on that alone: a proxy profile the core rejected says
-/// nothing about a video that plays straight from Twitch, and a chat needs no
-/// configuration at all.
+/// readiness is judged on that alone: a chat needs no configuration at all.
 enum TwitchSessionUse {
-  /// A live stream resolved by the core: the user's endpoints, then (when the
-  /// user switched it on) Twitch's internal API. Relies on the endpoint
-  /// profiles, the request filter and the internal-API switch. Not on the
-  /// provider flag: that only gates the core's endpoint health probes, and
-  /// resolving never reads it.
-  liveStream,
-
-  /// A video or a clip straight from Twitch's internal API: no proxy is asked,
-  /// so the endpoint profiles do not matter. The request filter and the
-  /// internal-API switch do.
-  recording,
+  /// A live stream, a video or a clip resolved by the core. Relies on the
+  /// request filter and on whether Twitch may be asked directly. Not on the
+  /// proxy or endpoint list: a list the core refused leaves it with none, and
+  /// Twitch itself answers. Not on the provider flag: that only gates the
+  /// core's endpoint health probes, and resolving never reads it.
+  playback,
 
   /// A live chat: only a ready worker. Nothing of the configuration is used, so
   /// none is applied for it either (a pass rebuilds the resolvers).
@@ -126,22 +119,20 @@ enum TwitchSessionUse {
 
 /// The configuration steps [use] relies on.
 Set<_ConfigStep> _stepsOf(TwitchSessionUse use) => switch (use) {
-  TwitchSessionUse.liveStream => const <_ConfigStep>{
-    _ConfigStep.resolvers,
-    _ConfigStep.filter,
-    _ConfigStep.direct,
-  },
-  TwitchSessionUse.recording => const <_ConfigStep>{
+  TwitchSessionUse.playback => const <_ConfigStep>{
     _ConfigStep.filter,
     _ConfigStep.direct,
   },
   TwitchSessionUse.chat => const <_ConfigStep>{},
 };
 
-/// The steps some session relies on: a refusal of one of these leaves the worker
-/// behind, so that the next player session applies the configuration again.
-final Set<_ConfigStep> _sessionSteps = <_ConfigStep>{
-  for (final TwitchSessionUse use in TwitchSessionUse.values) ..._stepsOf(use),
+/// The steps whose refusal leaves the worker behind, so that the next player
+/// session applies the configuration again. The proxy or endpoint list is one
+/// although no session waits for it: a list the core refused is pushed again.
+const Set<_ConfigStep> _resentSteps = <_ConfigStep>{
+  _ConfigStep.resolvers,
+  _ConfigStep.filter,
+  _ConfigStep.direct,
 };
 
 /// Codes of [TwitchHubException].
@@ -342,11 +333,6 @@ class TwitchSessionHub extends ChangeNotifier {
   /// the refusals came in. [TwitchSessionUse] says which steps a session needs.
   final Map<_ConfigStep, String> _configErrors = <_ConfigStep, String>{};
 
-  /// The resolver list could not be emptied in place (the last profile was
-  /// removed), so a live stream would still ask the removed profile until a new
-  /// worker starts. Nothing else is stale: a video, a clip and a chat never
-  /// touch the resolver list.
-  bool _resolversStale = false;
   Future<TwitchClient>? _starting;
   Future<void>? _loading;
   TwitchDeviceLogin? _login;
@@ -439,82 +425,64 @@ class TwitchSessionHub extends ChangeNotifier {
   /// The sign-in in progress (or the last one), or null.
   TwitchDeviceLogin? get login => _login;
 
-  /// A setting changed that only a new worker picks up (the event transport,
-  /// the removal of the last profile).
+  /// A setting changed that only a new worker picks up (the event transport).
   bool get restartNeeded => _restartNeeded;
 
   /// The latest endpoint health the core reported.
   List<EndpointHealthStatus> get health => _health;
 
-  /// Selected live playback source (Automatic libmpv via proxy by default).
+  /// Where Twitch is played from (straight from Twitch by default).
   TwitchPlaybackSource get playbackSource =>
-      _prefs?.playbackSource ?? TwitchPlaybackSource.automatic;
+      _prefs?.playbackSource ?? TwitchPlaybackSource.twitch;
 
-  /// The user's opt-in to Twitch's internal API for direct playback (default
-  /// off). Off, the native core makes no request of that kind at all.
-  bool get useInternalApi =>
-      _prefs?.useInternalApi ?? kTwitchUseInternalApiDefault;
+  /// Whether Twitch may be asked for a stream, a video or a clip: every source
+  /// but the official player, which contacts nothing but Twitch's own embed.
+  bool get directPlaybackAllowed => playbackSource.allowsDirectPlayback;
 
-  /// Whether the direct internal-API path may play something now: the user
-  /// switched it on and did not choose the official player, which contacts
-  /// nothing but Twitch's own embed.
-  bool get internalApiInUse =>
-      useInternalApi && playbackSource != TwitchPlaybackSource.officialPlayer;
+  /// Whether the source asks proxies or endpoints before Twitch itself, so that
+  /// Twitch answering means they did not.
+  bool get hasActiveResolverEndpoints => effectiveResolverConfig().profiles.any(
+    (TwitchEndpointProfile p) => p.enabled,
+  );
 
-  /// Whether the active playback source has at least one enabled resolver
-  /// profile for the native Rust core.
-  bool get hasActiveResolverEndpoints => switch (playbackSource) {
-    TwitchPlaybackSource.automatic || TwitchPlaybackSource.proxyPreset => true,
-    TwitchPlaybackSource.officialPlayer => false,
-    TwitchPlaybackSource.customEndpoint => twitchApplicableProfiles(
-      _endpoints?.profiles ?? const <TwitchEndpointProfile>[],
-    ).any((TwitchEndpointProfile p) => p.enabled),
-  };
-
-  /// The resolver profiles and routing policy currently applied to the native
-  /// core for the active playback source.
+  /// The resolver profiles and routing policy the native core is given for the
+  /// active playback source: none unless the user picked a proxy or chose their
+  /// own endpoints.
   ({List<TwitchEndpointProfile> profiles, TwitchEndpointPolicy policy})
   effectiveResolverConfig() {
     final TwitchPrefsStore? prefs = _prefs;
-    final TwitchPlaybackSource source =
-        prefs?.playbackSource ?? TwitchPlaybackSource.automatic;
     final TwitchEndpointPolicy basePolicy =
         prefs?.policy ?? const TwitchEndpointPolicy();
-    if (source == TwitchPlaybackSource.automatic ||
-        source == TwitchPlaybackSource.proxyPreset) {
-      final String? preferredId = prefs?.selectedProxyPreset?.id;
-      final String? lastWorkingId = prefs?.lastWorkingProxyPreset?.id;
-      final List<TwitchEndpointProfile> ordered = twitchOrderedProxyProfiles(
-        preferredPresetId: preferredId,
-        lastWorkingPresetId: lastWorkingId,
-      );
-      // The remembered preset is only the starting order of a worker (second,
-      // after the pinned one). While the worker runs, its resolver remembers
-      // what worked last by itself and tries it first, behind the pinned preset
-      // only when one is chosen: that is why a pinned preset is the resolver's
-      // manual selection, which the memory never overtakes.
-      final TwitchEndpointPolicy automatic = basePolicy.copyWith(
-        autoFailover: true,
-        maxRetries: 0,
-        failureThreshold: 2,
-        cooldownMs: 30000,
-      );
-      return (
-        profiles: ordered,
-        policy: preferredId == null
-            ? automatic.copyWith(clearSelectedProfile: true)
-            : automatic.copyWith(selectedProfile: preferredId),
-      );
+    switch (playbackSource) {
+      case TwitchPlaybackSource.proxy:
+        final String choice = prefs?.proxyChoice ?? kTwitchProxyNone;
+        // The remembered preset is only the starting order of a worker: while
+        // it runs, its resolver remembers what worked last by itself.
+        final List<TwitchEndpointProfile> profiles = twitchProxyProfilesFor(
+          choice,
+          lastWorkingPresetId: prefs?.lastWorkingProxyPreset?.id,
+        );
+        return (
+          profiles: profiles,
+          policy: basePolicy.copyWith(
+            autoFailover: choice == kTwitchProxyAutomatic,
+            maxRetries: 0,
+            failureThreshold: 2,
+            cooldownMs: 30000,
+            clearSelectedProfile: true,
+          ),
+        );
+      case TwitchPlaybackSource.customEndpoint:
+        return (
+          profiles: twitchApplicableProfiles(
+            _endpoints?.profiles ?? const <TwitchEndpointProfile>[],
+          ),
+          policy: basePolicy,
+        );
+      case TwitchPlaybackSource.twitch:
+      case TwitchPlaybackSource.officialPlayer:
+        return (profiles: const <TwitchEndpointProfile>[], policy: basePolicy);
     }
-    if (source == TwitchPlaybackSource.officialPlayer) {
-      return (profiles: const <TwitchEndpointProfile>[], policy: basePolicy);
-    }
-    return (
-      profiles: twitchApplicableProfiles(
-        _endpoints?.profiles ?? const <TwitchEndpointProfile>[],
-      ),
-      policy: basePolicy,
-    );
   }
 
   /// Code of why the last redirect sign-in failed, or null.
@@ -618,17 +586,15 @@ class TwitchSessionHub extends ChangeNotifier {
   /// reconnect a stale player to a different account or a replaced client.
   ///
   /// [use] says what the session relies on: only that part of the worker's
-  /// configuration has to be applied and accepted. A live stream (the default)
-  /// asks for the endpoint profiles, the request filter and the internal-API
-  /// switch, a video or a clip for the last two, a chat for nothing.
+  /// configuration has to be applied and accepted. Playback (the default) asks
+  /// for the request filter and the direct gate, a chat for nothing.
   ///
   /// Throws [TwitchException]: `closed` for a client that is not the hub's,
   /// `worker_crashed` when it cannot be started, `configuration_required` when
-  /// the core refused a step this [use] relies on (or, for a live stream, the
-  /// last endpoint profile could not be removed from the running worker).
+  /// the core refused a step this [use] relies on.
   Future<void> ensurePlayerSession(
     TwitchClient expected, {
-    TwitchSessionUse use = TwitchSessionUse.liveStream,
+    TwitchSessionUse use = TwitchSessionUse.playback,
   }) async {
     if (!identical(_client, expected) || !canStart) {
       throw const TwitchException('closed');
@@ -643,20 +609,51 @@ class TwitchSessionHub extends ChangeNotifier {
     // A pass pushes the whole configuration, which rebuilds the resolvers: a
     // session that uses none of it leaves it alone.
     if (_stepsOf(use).isNotEmpty && _appliedConfigVersion != _configVersion) {
-      await _applyConfig(expected, clearIfEmpty: false);
+      await _applyConfig(expected);
     }
-    if (!_isConfiguredFor(use)) {
+    if (_stepsOf(use).any(_configErrors.containsKey)) {
       throw const TwitchException('configuration_required');
     }
   }
 
-  /// Whether the core accepted every step [use] relies on.
-  bool _isConfiguredFor(TwitchSessionUse use) {
-    final Set<_ConfigStep> steps = _stepsOf(use);
-    for (final _ConfigStep step in steps) {
-      if (_configErrors.containsKey(step)) return false;
+  /// Resolves the live stream of [channel] with [client] as the video source
+  /// says at this moment. Start, reconnect and preview all come through here,
+  /// so none of them asks a proxy the user has since left.
+  ///
+  /// Throws what [ensurePlayerSession] and the core report, and
+  /// `authorization_required` under the official player.
+  Future<ResolvedPlaybackSource> resolveLive(
+    TwitchClient client,
+    String channel,
+  ) async {
+    await ensurePlayerSession(client);
+    final String? resolver = playbackSource.liveResolver;
+    if (resolver == null) {
+      throw const TwitchException('authorization_required');
     }
-    return !(steps.contains(_ConfigStep.resolvers) && _resolversStale);
+    final ResolvedPlaybackSource source = await client.resolve(
+      channel: channel,
+      resolver: resolver,
+    );
+    unawaited(recordWorkingProxyPreset(source.recovery.endpointId));
+    return source;
+  }
+
+  /// Resolves a past broadcast ([videoId]) or a clip ([clipId]) with [client].
+  /// Only Twitch itself holds them, so no proxy or endpoint is asked.
+  ///
+  /// Throws what [ensurePlayerSession] and the core report, and
+  /// `authorization_required` under the official player.
+  Future<ResolvedPlaybackSource> resolveRecording(
+    TwitchClient client, {
+    String? videoId,
+    String? clipId,
+  }) async {
+    await ensurePlayerSession(client);
+    if (!directPlaybackAllowed) {
+      throw const TwitchException('authorization_required');
+    }
+    return client.resolve(videoId: videoId, clipId: clipId, resolver: 'direct');
   }
 
   Future<TwitchClient> _start(
@@ -676,11 +673,11 @@ class TwitchSessionHub extends ChangeNotifier {
       // never end for a step the core always refuses: it leaves
       // [_appliedConfigVersion] behind for good. That refusal is reported in
       // [configErrorCode] and applied again by the next player session.
-      int passed = await _applyConfig(client, clearIfEmpty: false);
+      int passed = await _applyConfig(client);
       while (passed != _configVersion &&
           identical(client, _client) &&
           _runtime != TwitchHubStatus.crashed) {
-        passed = await _applyConfig(client, clearIfEmpty: false);
+        passed = await _applyConfig(client);
       }
       if (_runtime == TwitchHubStatus.crashed) {
         throw const TwitchHubException(TwitchHubCode.crashed);
@@ -700,7 +697,6 @@ class TwitchSessionHub extends ChangeNotifier {
       throw const TwitchHubException(TwitchHubCode.initFailed, cause: 'bridge');
     }
     _restartNeeded = false;
-    _resolversStale = false;
     _setRuntime(TwitchHubStatus.ready);
     return client;
   }
@@ -747,10 +743,7 @@ class TwitchSessionHub extends ChangeNotifier {
   /// Returns the configuration version this pass applied. A caller that wants
   /// the worker current compares it with [_configVersion] (changes that landed
   /// while the pass ran), never with whether the pass succeeded.
-  Future<int> _applyConfig(
-    TwitchClient client, {
-    required bool clearIfEmpty,
-  }) async {
+  Future<int> _applyConfig(TwitchClient client) async {
     final int targetVersion = _configVersion;
     final String? before = configErrorCode;
     _configErrors.clear();
@@ -758,30 +751,26 @@ class TwitchSessionHub extends ChangeNotifier {
     final ({List<TwitchEndpointProfile> profiles, TwitchEndpointPolicy policy})
     resolved = effectiveResolverConfig();
     final List<TwitchEndpointProfile> profiles = resolved.profiles;
-    if (profiles.isNotEmpty || clearIfEmpty) {
-      try {
-        await client.configureResolvers(
-          endpoints: <ResolverEndpointProfile>[
-            for (final TwitchEndpointProfile profile in profiles)
-              profile.toResolver(),
+    // Always pushed, empty included: the core replaces its list as a whole, so
+    // a proxy the user has left is gone from it.
+    final bool listed = await _runStep(
+      client,
+      _ConfigStep.resolvers,
+      () => client.configureResolvers(
+        endpoints: <ResolverEndpointProfile>[
+          for (final TwitchEndpointProfile profile in profiles)
+            profile.toResolver(),
+        ],
+        policy: resolved.policy.toResolver(
+          availableIds: <String>[
+            for (final TwitchEndpointProfile profile in profiles) profile.id,
           ],
-          policy: resolved.policy.toResolver(
-            availableIds: <String>[
-              for (final TwitchEndpointProfile profile in profiles) profile.id,
-            ],
-          ),
-        );
-      } on TwitchException catch (e) {
-        if (!identical(client, _client)) {
-          // A replaced worker has no say in what the current one holds.
-        } else if (profiles.isEmpty) {
-          // The core cannot clear its list in place: a new worker will.
-          _restartNeeded = true;
-          _resolversStale = true;
-        } else {
-          _configErrors[_ConfigStep.resolvers] = e.code;
-        }
-      }
+        ),
+      ),
+    );
+    // A core with no list left has no health to show.
+    if (identical(client, _client) && (!listed || profiles.isEmpty)) {
+      _health = const <EndpointHealthStatus>[];
     }
     await _runStep(
       client,
@@ -799,7 +788,7 @@ class TwitchSessionHub extends ChangeNotifier {
     // Written on both outcomes: a restarted worker keeps its client object, and
     // what was applied to the previous one says nothing about this one.
     if (identical(client, _client)) {
-      final bool behind = _configErrors.keys.any(_sessionSteps.contains);
+      final bool behind = _configErrors.keys.any(_resentSteps.contains);
       _appliedConfigVersion = behind ? -1 : targetVersion;
     }
     if (configErrorCode != before) _notify();
@@ -844,20 +833,18 @@ class TwitchSessionHub extends ChangeNotifier {
     if (!accepted && identical(client, _client)) _providerActive = null;
   }
 
-  /// What the core is told about Twitch's internal API: [internalApiInUse], not
-  /// the stored switch. The switch alone is not the answer (with the official
-  /// player chosen nothing but Twitch's own embed may be contacted), and the
-  /// core must refuse by itself, not only because each caller here asks first.
-  /// Every change of either input ends in this call: the switch
-  /// ([setUseInternalApi]) and the playback source (the configuration pass).
+  /// What the core is told about Twitch's own streams:
+  /// [directPlaybackAllowed]. Under the official player the core refuses by
+  /// itself, not only because each caller here asks first. Every change of the
+  /// video source ends in this call (the configuration pass).
   Future<void> _pushDirectPlayback(TwitchClient client) =>
-      client.setDirectPlayback(internalApiInUse);
+      client.setDirectPlayback(directPlaybackAllowed);
 
-  Future<void> _reapplyConfig({bool clearIfEmpty = true}) async {
+  Future<void> _reapplyConfig() async {
     _configVersion++;
     final TwitchClient? current = client;
     if (current == null) return;
-    await _applyConfig(current, clearIfEmpty: clearIfEmpty);
+    await _applyConfig(current);
     _notify();
   }
 
@@ -877,8 +864,23 @@ class TwitchSessionHub extends ChangeNotifier {
   }
 
   void _onHealth(EndpointHealthEvent event) {
-    _health = event.endpoints;
+    _health = _inUse(event.endpoints);
     _notify();
+  }
+
+  /// [reported] without the endpoints that are not configured any more: a
+  /// report queued, or a check started, before the list was replaced must not
+  /// bring them back.
+  List<EndpointHealthStatus> _inUse(List<EndpointHealthStatus> reported) {
+    final Set<String> ids = <String>{
+      for (final TwitchEndpointProfile profile
+          in effectiveResolverConfig().profiles)
+        profile.id,
+    };
+    return <EndpointHealthStatus>[
+      for (final EndpointHealthStatus status in reported)
+        if (ids.contains(status.id)) status,
+    ];
   }
 
   void _setRuntime(TwitchHubStatus next) {
@@ -1064,77 +1066,51 @@ class TwitchSessionHub extends ChangeNotifier {
     }
   }
 
-  /// Switches how live channels are played and updates the running worker's
-  /// resolver configuration when needed.
-  Future<void> setPlaybackSource(TwitchPlaybackSource source) async {
-    final TwitchPrefsStore? prefs = _prefs;
-    if (prefs == null) {
-      throw const TwitchHubException(TwitchHubCode.notAttached);
-    }
-    await loadSettings();
-    final TwitchPlaybackSource previous = prefs.playbackSource;
-    await prefs.setPlaybackSource(source);
-    if (previous != prefs.playbackSource) {
-      _health = const <EndpointHealthStatus>[];
-      _lastPlaybackFailure = null;
-      await _reapplyConfig(clearIfEmpty: false);
-      _notify();
-    }
-  }
+  /// Chooses where Twitch is played from. The proxy source is chosen through
+  /// [selectProxy], which picks the server along with it.
+  Future<void> setPlaybackSource(TwitchPlaybackSource source) => _changeSource(
+    (TwitchPrefsStore prefs) => prefs.setPlaybackSource(source),
+  );
 
-  /// The opt-in to Twitch's internal API for direct playback (default off).
-  /// Saved, then handed to the running worker on its own: nothing else in the
-  /// worker's configuration is rebuilt, so the resolvers keep their health. A
-  /// worker that is not ready yet picks the saved value up when it configures.
-  Future<void> setUseInternalApi(bool value) async {
+  /// Picks a proxy ([choice]: a built-in preset id, or
+  /// [kTwitchProxyAutomatic] for all of them in order) and plays through it, as
+  /// one change.
+  Future<void> selectProxy(String choice) =>
+      _changeSource((TwitchPrefsStore prefs) => prefs.selectProxy(choice));
+
+  /// One write to the video source. When it changed what plays, what was
+  /// learned about the old source is dropped (endpoint health, the last
+  /// playback failure) and the running worker gets the new endpoint list and
+  /// direct switch, so the old source is not asked again. [write] changes the
+  /// value in memory before it first waits, so the worker is told at once and
+  /// not after the value is stored: a stream resolved in between would still
+  /// ask the old source.
+  Future<void> _changeSource(
+    Future<void> Function(TwitchPrefsStore prefs) write,
+  ) async {
     final TwitchPrefsStore? prefs = _prefs;
     if (prefs == null) {
       throw const TwitchHubException(TwitchHubCode.notAttached);
     }
     await loadSettings();
-    final bool previous = prefs.useInternalApi;
-    await prefs.setUseInternalApi(value);
-    if (previous == prefs.useInternalApi) return;
-    _lastPlaybackFailure = null;
-    final TwitchClient? running = client;
-    if (running == null) {
-      // A worker that is still starting re-applies its configuration when the
-      // version moved; a later one starts with the saved value.
-      _configVersion++;
-    } else if (!await _runStep(
-      running,
-      _ConfigStep.direct,
-      () => _pushDirectPlayback(running),
-    )) {
-      _configVersion++;
+    final (TwitchPlaybackSource, String) before = (
+      prefs.playbackSource,
+      prefs.proxyChoice,
+    );
+    final Future<void> stored = write(prefs);
+    if (before == (prefs.playbackSource, prefs.proxyChoice)) {
+      await stored;
+      return;
     }
+    _health = const <EndpointHealthStatus>[];
+    _lastPlaybackFailure = null;
+    await Future.wait(<Future<void>>[_reapplyConfig(), stored]);
     _notify();
   }
 
-  /// Selects a preferred built-in third-party proxy preset (or empty string
-  /// for automatic order), enables Automatic proxy playback, and applies it to
-  /// the running worker.
-  Future<void> setProxyPreset(String presetId) async {
-    final TwitchPrefsStore? prefs = _prefs;
-    if (prefs == null) {
-      throw const TwitchHubException(TwitchHubCode.notAttached);
-    }
-    await loadSettings();
-    final String previousPreset = prefs.proxyPresetId;
-    final TwitchPlaybackSource previousSource = prefs.playbackSource;
-    await prefs.setProxyPresetId(presetId);
-    await prefs.setPlaybackSource(TwitchPlaybackSource.automatic);
-    if (previousPreset != prefs.proxyPresetId ||
-        previousSource != prefs.playbackSource) {
-      _health = const <EndpointHealthStatus>[];
-      _lastPlaybackFailure = null;
-      await _reapplyConfig(clearIfEmpty: false);
-      _notify();
-    }
-  }
-
-  /// Remembers the last built-in proxy preset that successfully resolved a
-  /// live stream, for the next worker: it starts with that preset first.
+  /// Remembers the last built-in proxy that resolved a live stream in the
+  /// automatic order, so the next worker tries it first. A picked server needs
+  /// no memory, and nothing is learned while the proxies are not the source.
   ///
   /// It is not a configuration change. The running worker's resolver already
   /// remembers what worked last and tries it first, so nothing is pushed to it:
@@ -1146,6 +1122,10 @@ class TwitchSessionHub extends ChangeNotifier {
     final TwitchProxyPreset? preset = twitchProxyPresetById(presetId);
     if (preset == null) return;
     await loadSettings();
+    if (prefs.playbackSource != TwitchPlaybackSource.proxy ||
+        prefs.proxyChoice != kTwitchProxyAutomatic) {
+      return;
+    }
     if (prefs.lastWorkingProxyPresetId == preset.id) return;
     await prefs.setLastWorkingProxyPresetId(preset.id);
     _notify();
@@ -1159,9 +1139,7 @@ class TwitchSessionHub extends ChangeNotifier {
       throw const TwitchHubException(TwitchHubCode.notAttached);
     }
     await store.upsert(profile);
-    await _reapplyConfig(
-      clearIfEmpty: playbackSource == TwitchPlaybackSource.customEndpoint,
-    );
+    await _reapplyConfig();
   }
 
   Future<void> removeEndpointProfile(String id) async {
@@ -1170,9 +1148,7 @@ class TwitchSessionHub extends ChangeNotifier {
       throw const TwitchHubException(TwitchHubCode.notAttached);
     }
     await store.remove(id);
-    await _reapplyConfig(
-      clearIfEmpty: playbackSource == TwitchPlaybackSource.customEndpoint,
-    );
+    await _reapplyConfig();
   }
 
   /// Saves the routing policy and applies it.
@@ -1202,7 +1178,7 @@ class TwitchSessionHub extends ChangeNotifier {
     final EndpointHealthReport report = await client.checkEndpoints(
       probe: probe,
     );
-    _health = report.endpoints;
+    _health = _inUse(report.endpoints);
     _notify();
     return report;
   }
@@ -1240,7 +1216,6 @@ class TwitchSessionHub extends ChangeNotifier {
     _runtime = TwitchHubStatus.idle;
     _errorCode = null;
     _configErrors.clear();
-    _resolversStale = false;
     _restartNeeded = false;
     _health = const <EndpointHealthStatus>[];
     _notify();

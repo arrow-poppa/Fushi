@@ -62,11 +62,9 @@ void main() {
           expect(preset.baseUrl, startsWith('https://'));
           expect(preset.baseUrl, isNot(contains('rhhhhhhh.live')));
         }
-        expect(twitchProxyPresetById(kDefaultTwitchProxyPresetId), isNotNull);
-        expect(
-          sanitizeTwitchProxyPresetId('unknown.preset'),
-          kDefaultTwitchProxyPresetId,
-        );
+        // The two stored ids that are not presets stay distinct from them.
+        expect(ids, isNot(contains(kTwitchProxyAutomatic)));
+        expect(ids, isNot(contains(kTwitchProxyNone)));
       },
     );
 
@@ -184,7 +182,7 @@ void main() {
       int resolveCalls = 0;
       final TwitchPlaybackPlan plan = await planTwitchPlayback(
         source: TwitchPlaybackSource.officialPlayer,
-        hasEnabledCustomEndpoint: true,
+        asksProxiesFirst: false,
         resolve: () async {
           resolveCalls++;
           return _validSource();
@@ -195,56 +193,79 @@ void main() {
       expect((plan as TwitchOfficialEmbedPlaybackPlan).isFallback, isFalse);
     });
 
+    test('a picked proxy is alone; the automatic order starts with what worked '
+        'last', () {
+      final List<TwitchEndpointProfile> picked = twitchProxyProfilesFor(
+        'preset.pp_na',
+        lastWorkingPresetId: 'preset.pp_sa',
+      );
+      expect(picked.single.id, 'preset.pp_na');
+      expect(picked.single.priority, 0);
+      expect(picked.single.connectTimeoutMs, kTwitchProxyTimeoutMs);
+
+      final List<TwitchEndpointProfile> automatic = twitchProxyProfilesFor(
+        kTwitchProxyAutomatic,
+      );
+      expect(automatic, hasLength(kTwitchProxyPresets.length));
+      expect(automatic.first.id, 'preset.luminous_eu');
+      expect(automatic.first.connectTimeoutMs, kTwitchProxyTimeoutMs);
+      final List<TwitchEndpointProfile> remembered = twitchProxyProfilesFor(
+        kTwitchProxyAutomatic,
+        lastWorkingPresetId: 'preset.pp_sa',
+      );
+      expect(remembered.first.id, 'preset.pp_sa');
+      expect(remembered[1].id, 'preset.luminous_eu');
+
+      for (final String none in <String>[kTwitchProxyNone, 'unknown.preset']) {
+        expect(twitchProxyProfilesFor(none), isEmpty, reason: none);
+        expect(sanitizeTwitchProxyChoice(none), kTwitchProxyNone);
+      }
+      expect(
+        sanitizeTwitchProxyChoice(kTwitchProxyAutomatic),
+        kTwitchProxyAutomatic,
+      );
+      expect(sanitizeTwitchProxyChoice('preset.pp_eu'), 'preset.pp_eu');
+    });
+
     test(
-      'automatic proxy ordering places preferred, then last working, then fast-failover defaults',
-      () {
-        final List<TwitchEndpointProfile> defaultOrder =
-            twitchOrderedProxyProfiles();
-        expect(defaultOrder, hasLength(kTwitchProxyPresets.length));
-        expect(defaultOrder.first.id, 'preset.luminous_eu');
-        expect(defaultOrder.first.connectTimeoutMs, kTwitchAutoProxyTimeoutMs);
-        expect(defaultOrder.first.priority, 0);
-
-        final List<TwitchEndpointProfile> remembered =
-            twitchOrderedProxyProfiles(lastWorkingPresetId: 'preset.pp_sa');
-        expect(remembered.first.id, 'preset.pp_sa');
-        expect(remembered[1].id, 'preset.luminous_eu');
-
-        final List<TwitchEndpointProfile> preferredAndRemembered =
-            twitchOrderedProxyProfiles(
-              preferredPresetId: 'preset.pp_na',
-              lastWorkingPresetId: 'preset.pp_sa',
-            );
-        expect(preferredAndRemembered[0].id, 'preset.pp_na');
-        expect(preferredAndRemembered[1].id, 'preset.pp_sa');
-        expect(preferredAndRemembered[2].id, 'preset.luminous_eu');
+      'every source but the official player uses libmpv when it resolves',
+      () async {
+        final ResolvedPlaybackSource resolved = _validSource();
+        for (final TwitchPlaybackSource source in <TwitchPlaybackSource>[
+          TwitchPlaybackSource.twitch,
+          TwitchPlaybackSource.proxy,
+          TwitchPlaybackSource.customEndpoint,
+        ]) {
+          final TwitchPlaybackPlan plan = await planTwitchPlayback(
+            source: source,
+            asksProxiesFirst: source != TwitchPlaybackSource.twitch,
+            resolve: () async => resolved,
+          );
+          expect(
+            (plan as TwitchLibmpvPlaybackPlan).initialSource,
+            same(resolved),
+            reason: source.name,
+          );
+        }
       },
     );
 
-    test('automatic mode uses libmpv when resolve succeeds', () async {
-      final ResolvedPlaybackSource resolved = _validSource();
+    test('custom mode with no enabled endpoint resolves all the same: Twitch '
+        'answers', () async {
       final TwitchPlaybackPlan plan = await planTwitchPlayback(
-        source: TwitchPlaybackSource.automatic,
-        hasEnabledCustomEndpoint: false,
-        resolve: () async => resolved,
+        source: TwitchPlaybackSource.customEndpoint,
+        asksProxiesFirst: false,
+        resolve: () async => _validSource(resolver: 'direct'),
       );
-      expect(plan, isA<TwitchLibmpvPlaybackPlan>());
-      expect((plan as TwitchLibmpvPlaybackPlan).initialSource, same(resolved));
-    });
-
-    test('proxy preset uses libmpv when resolve succeeds', () async {
-      final ResolvedPlaybackSource resolved = _validSource();
-      final TwitchPlaybackPlan plan = await planTwitchPlayback(
-        source: TwitchPlaybackSource.proxyPreset,
-        hasEnabledCustomEndpoint: false,
-        resolve: () async => resolved,
+      expect(
+        (plan as TwitchLibmpvPlaybackPlan).initialSource.recovery.resolver,
+        'direct',
       );
-      expect(plan, isA<TwitchLibmpvPlaybackPlan>());
-      expect((plan as TwitchLibmpvPlaybackPlan).initialSource, same(resolved));
     });
 
     test(
-      'proxy preset falls back to official player when resolve fails or returns invalid source',
+      'a proxy source falls back to the official player when resolve fails or '
+      'returns an invalid source',
       () async {
         for (final String code in <String>[
           'endpoint_failed',
@@ -255,8 +276,8 @@ void main() {
           'blocked_by_filter',
         ]) {
           final TwitchPlaybackPlan plan = await planTwitchPlayback(
-            source: TwitchPlaybackSource.proxyPreset,
-            hasEnabledCustomEndpoint: true,
+            source: TwitchPlaybackSource.proxy,
+            asksProxiesFirst: true,
             resolve: () async => throw TwitchException(code),
           );
           expect(plan, isA<TwitchOfficialEmbedPlaybackPlan>());
@@ -265,18 +286,14 @@ void main() {
           expect(embed.isFallback, isTrue);
           expect(embed.fallbackErrorCode, code);
           expect(
-            TwitchText.fallbackNotice(
-              customEndpoint: false,
-              noEnabledEndpoint: false,
-              errorCode: code,
-            ),
+            TwitchText.fallbackNotice(customEndpoint: false, errorCode: code),
             contains('official Twitch player'),
           );
         }
 
         final TwitchPlaybackPlan unsafePlan = await planTwitchPlayback(
-          source: TwitchPlaybackSource.proxyPreset,
-          hasEnabledCustomEndpoint: true,
+          source: TwitchPlaybackSource.proxy,
+          asksProxiesFirst: true,
           resolve: () async =>
               _validSource(headers: const <String, String>{'cookie': 'secret'}),
         );
@@ -285,27 +302,6 @@ void main() {
           (unsafePlan as TwitchOfficialEmbedPlaybackPlan).fallbackErrorCode,
           'invalid_source',
         );
-      },
-    );
-
-    test(
-      'custom endpoint mode falls back without resolving when no endpoint is enabled',
-      () async {
-        int resolveCalls = 0;
-        final TwitchPlaybackPlan plan = await planTwitchPlayback(
-          source: TwitchPlaybackSource.customEndpoint,
-          hasEnabledCustomEndpoint: false,
-          resolve: () async {
-            resolveCalls++;
-            return _validSource();
-          },
-        );
-        expect(resolveCalls, 0);
-        expect(plan, isA<TwitchOfficialEmbedPlaybackPlan>());
-        final TwitchOfficialEmbedPlaybackPlan embed =
-            plan as TwitchOfficialEmbedPlaybackPlan;
-        expect(embed.noEnabledEndpoint, isTrue);
-        expect(embed.isFallback, isTrue);
       },
     );
 
@@ -319,8 +315,8 @@ void main() {
         ]) {
           await expectLater(
             planTwitchPlayback(
-              source: TwitchPlaybackSource.proxyPreset,
-              hasEnabledCustomEndpoint: true,
+              source: TwitchPlaybackSource.proxy,
+              asksProxiesFirst: true,
               resolve: () async => throw TwitchException(code),
             ),
             throwsA(
@@ -339,8 +335,8 @@ void main() {
       'extracts specific endpoint failure reasons and HTTP status from endpoint_failed',
       () async {
         final TwitchPlaybackPlan blocked = await planTwitchPlayback(
-          source: TwitchPlaybackSource.proxyPreset,
-          hasEnabledCustomEndpoint: true,
+          source: TwitchPlaybackSource.proxy,
+          asksProxiesFirst: true,
           resolve: () async => throw const TwitchException(
             'endpoint_failed',
             message: 'preset.pp_sa:forbidden:403',
@@ -355,7 +351,6 @@ void main() {
         expect(
           TwitchText.fallbackNotice(
             customEndpoint: false,
-            noEnabledEndpoint: false,
             errorCode: blockedEmbed.fallbackErrorCode,
             httpStatus: blockedEmbed.fallbackHttpStatus,
           ),
@@ -363,8 +358,8 @@ void main() {
         );
 
         final TwitchPlaybackPlan timedOut = await planTwitchPlayback(
-          source: TwitchPlaybackSource.proxyPreset,
-          hasEnabledCustomEndpoint: true,
+          source: TwitchPlaybackSource.proxy,
+          asksProxiesFirst: true,
           resolve: () async => throw const TwitchException(
             'endpoint_failed',
             message: 'preset.luminous_eu:timeout',
@@ -377,15 +372,14 @@ void main() {
         expect(
           TwitchText.fallbackNotice(
             customEndpoint: false,
-            noEnabledEndpoint: false,
             errorCode: timedOutEmbed.fallbackErrorCode,
           ),
           contains('timed out'),
         );
 
         final TwitchPlaybackPlan invalidPlaylist = await planTwitchPlayback(
-          source: TwitchPlaybackSource.proxyPreset,
-          hasEnabledCustomEndpoint: true,
+          source: TwitchPlaybackSource.proxy,
+          asksProxiesFirst: true,
           resolve: () async => throw const TwitchException(
             'endpoint_failed',
             message: 'preset.luminous_eu:playlist_invalid',
@@ -397,15 +391,14 @@ void main() {
         expect(
           TwitchText.fallbackNotice(
             customEndpoint: false,
-            noEnabledEndpoint: false,
             errorCode: invalidEmbed.fallbackErrorCode,
           ),
           contains('invalid playlist'),
         );
 
         final TwitchPlaybackPlan serverErr = await planTwitchPlayback(
-          source: TwitchPlaybackSource.proxyPreset,
-          hasEnabledCustomEndpoint: true,
+          source: TwitchPlaybackSource.proxy,
+          asksProxiesFirst: true,
           resolve: () async => throw const TwitchException(
             'endpoint_failed',
             message: 'preset.luminous_eu:server_error:502',
@@ -419,7 +412,6 @@ void main() {
         expect(
           TwitchText.fallbackNotice(
             customEndpoint: false,
-            noEnabledEndpoint: false,
             errorCode: serverEmbed.fallbackErrorCode,
             httpStatus: serverEmbed.fallbackHttpStatus,
           ),
@@ -429,7 +421,7 @@ void main() {
     );
   });
 
-  group("playback with Twitch's internal API", () {
+  group('playback straight from Twitch', () {
     test('Twitch\'s own streams are playable; the test fixtures are not', () {
       expect(isValidTwitchPlaybackSource(_validSource()), isTrue);
       expect(
@@ -468,65 +460,13 @@ void main() {
       );
     });
 
-    test('official mode contacts nothing, even with the switch on', () async {
-      int resolveCalls = 0;
-      final TwitchPlaybackPlan plan = await planTwitchPlayback(
-        source: TwitchPlaybackSource.officialPlayer,
-        hasEnabledCustomEndpoint: false,
-        useInternalApi: true,
-        resolve: () async {
-          resolveCalls++;
-          return _validSource(resolver: 'direct');
-        },
-      );
-      expect(resolveCalls, 0);
-      expect(plan, isA<TwitchOfficialEmbedPlaybackPlan>());
-      expect((plan as TwitchOfficialEmbedPlaybackPlan).isFallback, isFalse);
-    });
-
     test(
-      'custom mode without a profile resolves only when the switch is on',
-      () async {
-        int resolveCalls = 0;
-        Future<ResolvedPlaybackSource> resolve() async {
-          resolveCalls++;
-          return _validSource(resolver: 'direct');
-        }
-
-        final TwitchPlaybackPlan off = await planTwitchPlayback(
-          source: TwitchPlaybackSource.customEndpoint,
-          hasEnabledCustomEndpoint: false,
-          resolve: resolve,
-        );
-        expect(
-          (off as TwitchOfficialEmbedPlaybackPlan).noEnabledEndpoint,
-          isTrue,
-        );
-        expect(resolveCalls, 0);
-
-        final TwitchPlaybackPlan on = await planTwitchPlayback(
-          source: TwitchPlaybackSource.customEndpoint,
-          hasEnabledCustomEndpoint: false,
-          useInternalApi: true,
-          resolve: resolve,
-        );
-        expect(resolveCalls, 1);
-        expect(on, isA<TwitchLibmpvPlaybackPlan>());
-        expect(
-          (on as TwitchLibmpvPlaybackPlan).initialSource.recovery.resolver,
-          'direct',
-        );
-      },
-    );
-
-    test(
-      'automatic mode plays what the core resolved, from either source',
+      'a proxy source plays what the core resolved, from either place',
       () async {
         for (final String resolver in <String>['custom', 'direct']) {
           final TwitchPlaybackPlan plan = await planTwitchPlayback(
-            source: TwitchPlaybackSource.automatic,
-            hasEnabledCustomEndpoint: true,
-            useInternalApi: true,
+            source: TwitchPlaybackSource.proxy,
+            asksProxiesFirst: true,
             resolve: () async => _validSource(resolver: resolver),
           );
           expect(plan, isA<TwitchLibmpvPlaybackPlan>(), reason: resolver);
@@ -534,62 +474,61 @@ void main() {
       },
     );
 
-    test(
-      'a failed internal-API step is what the fallback notice names',
-      () async {
-        // Both sources failed: the proxies, then Twitch's own streams.
-        final TwitchPlaybackPlan both = await planTwitchPlayback(
-          source: TwitchPlaybackSource.automatic,
-          hasEnabledCustomEndpoint: true,
-          useInternalApi: true,
-          resolve: () async => throw const TwitchException(
-            'endpoint_failed',
-            message: 'custom:endpoint_failed direct:integrity_required',
+    test('a failed Twitch step is what the fallback notice names', () async {
+      // Both failed: the proxies, then Twitch itself.
+      final TwitchPlaybackPlan both = await planTwitchPlayback(
+        source: TwitchPlaybackSource.proxy,
+        asksProxiesFirst: true,
+        resolve: () async => throw const TwitchException(
+          'endpoint_failed',
+          message: 'custom:endpoint_failed direct:integrity_required',
+        ),
+      );
+      final TwitchOfficialEmbedPlaybackPlan bothEmbed =
+          both as TwitchOfficialEmbedPlaybackPlan;
+      expect(bothEmbed.fallbackErrorCode, 'integrity_required');
+      expect(
+        bothEmbed.fallbackDetail,
+        'direct:integrity_required',
+        reason: 'value-free: a source name and a code',
+      );
+
+      // Only Twitch was asked.
+      for (final String code in <String>[
+        'integrity_required',
+        'direct_unavailable',
+      ]) {
+        final TwitchPlaybackPlan alone = await planTwitchPlayback(
+          source: TwitchPlaybackSource.twitch,
+          asksProxiesFirst: false,
+          resolve: () async => throw TwitchException(code),
+        );
+        final TwitchOfficialEmbedPlaybackPlan embed =
+            alone as TwitchOfficialEmbedPlaybackPlan;
+        expect(embed.fallbackErrorCode, code);
+        expect(embed.fallbackFromTwitch, isTrue);
+        expect(
+          TwitchText.fallbackNotice(
+            customEndpoint: false,
+            errorCode: code,
+            fromTwitch: embed.fallbackFromTwitch,
+          ),
+          allOf(
+            contains('Twitch'),
+            contains('official Twitch player'),
+            isNot(contains('proxy')),
           ),
         );
-        final TwitchOfficialEmbedPlaybackPlan bothEmbed =
-            both as TwitchOfficialEmbedPlaybackPlan;
-        expect(bothEmbed.fallbackErrorCode, 'integrity_required');
-        expect(
-          bothEmbed.fallbackDetail,
-          'direct:integrity_required',
-          reason: 'value-free: a source name and a code',
-        );
-
-        // Only Twitch's own streams were tried.
-        for (final String code in <String>[
-          'integrity_required',
-          'direct_unavailable',
-        ]) {
-          final TwitchPlaybackPlan alone = await planTwitchPlayback(
-            source: TwitchPlaybackSource.customEndpoint,
-            hasEnabledCustomEndpoint: false,
-            useInternalApi: true,
-            resolve: () async => throw TwitchException(code),
-          );
-          final TwitchOfficialEmbedPlaybackPlan embed =
-              alone as TwitchOfficialEmbedPlaybackPlan;
-          expect(embed.fallbackErrorCode, code);
-          expect(
-            TwitchText.fallbackNotice(
-              customEndpoint: true,
-              noEnabledEndpoint: false,
-              errorCode: code,
-            ),
-            allOf(contains('internal API'), contains('official Twitch player')),
-          );
-        }
-      },
-    );
+      }
+    });
 
     test(
       'a failure Twitch reported is worded as Twitch’s, not as a proxy’s',
       () async {
         Future<TwitchOfficialEmbedPlaybackPlan> fail(String message) async =>
             await planTwitchPlayback(
-                  source: TwitchPlaybackSource.automatic,
-                  hasEnabledCustomEndpoint: true,
-                  useInternalApi: true,
+                  source: TwitchPlaybackSource.proxy,
+                  asksProxiesFirst: true,
                   resolve: () async => throw TwitchException(
                     'endpoint_failed',
                     message: message,
@@ -599,7 +538,6 @@ void main() {
         String notice(TwitchOfficialEmbedPlaybackPlan plan) =>
             TwitchText.fallbackNotice(
               customEndpoint: false,
-              noEnabledEndpoint: false,
               errorCode: plan.fallbackErrorCode,
               httpStatus: plan.fallbackHttpStatus,
               fromTwitch: plan.fallbackFromTwitch,
@@ -612,7 +550,7 @@ void main() {
         expect(twitch.fallbackErrorCode, 'forbidden');
         expect(twitch.fallbackHttpStatus, 403);
         expect(twitch.fallbackFromTwitch, isTrue);
-        expect(notice(twitch), contains('Twitch’s internal API blocked'));
+        expect(notice(twitch), contains('Twitch’s direct stream blocked'));
         expect(notice(twitch), isNot(contains('proxy')));
 
         // The proxy is the one that refused; Twitch only failed less.
@@ -623,22 +561,24 @@ void main() {
         expect(proxy.fallbackFromTwitch, isFalse);
         expect(notice(proxy), contains('The proxy blocked this request'));
 
-        // Only Twitch's streams were asked, so whatever failed was Twitch's.
+        // Only Twitch was asked, so whatever failed was Twitch's.
         final TwitchPlaybackPlan alone = await planTwitchPlayback(
-          source: TwitchPlaybackSource.customEndpoint,
-          hasEnabledCustomEndpoint: false,
-          useInternalApi: true,
+          source: TwitchPlaybackSource.twitch,
+          asksProxiesFirst: false,
           resolve: () async => throw const TwitchException('timeout'),
         );
         final TwitchOfficialEmbedPlaybackPlan aloneEmbed =
             alone as TwitchOfficialEmbedPlaybackPlan;
         expect(aloneEmbed.fallbackFromTwitch, isTrue);
-        expect(notice(aloneEmbed), contains('Twitch’s internal API timed out'));
+        expect(
+          notice(aloneEmbed),
+          contains('Twitch’s direct stream timed out'),
+        );
 
-        // With the switch off nothing of Twitch's was asked.
+        // A proxy source whose failure names nobody stays the proxy's.
         final TwitchPlaybackPlan proxiesOnly = await planTwitchPlayback(
-          source: TwitchPlaybackSource.automatic,
-          hasEnabledCustomEndpoint: true,
+          source: TwitchPlaybackSource.proxy,
+          asksProxiesFirst: true,
           resolve: () async => throw const TwitchException('timeout'),
         );
         expect(
@@ -649,23 +589,56 @@ void main() {
     );
 
     test('every failure the core can report has a sentence of its own', () {
-      for (final String code in <String>[
-        'authorization_required',
-        'direct_unavailable',
-        'integrity_required',
-      ]) {
-        final String sentence = TwitchText.errorFor(code);
-        expect(
-          sentence,
-          isNot(TwitchText.errorFor(TwitchText.unexpected)),
-          reason: code,
-        );
-        expect(
-          sentence,
-          anyOf(contains('internal API'), contains('integrity')),
-          reason: code,
-        );
-      }
+      final List<String> sentences = <String>[
+        for (final String code in <String>[
+          'authorization_required',
+          'direct_unavailable',
+          'integrity_required',
+        ])
+          TwitchText.errorFor(code),
+      ];
+      expect(sentences.toSet(), hasLength(3));
+      expect(
+        sentences,
+        isNot(contains(TwitchText.errorFor(TwitchText.unexpected))),
+      );
+    });
+  });
+
+  group('the takeover notice', () {
+    test('says once that Twitch took over, and again only after the proxy came '
+        'back', () {
+      final TwitchTakeoverWatch watch = TwitchTakeoverWatch();
+      bool observe(String resolver) => watch.observe(
+        _validSource(resolver: resolver),
+        asksProxiesFirst: true,
+      );
+      expect(observe('custom'), isFalse);
+      expect(observe('direct'), isTrue);
+      expect(observe('direct'), isFalse, reason: 'the same takeover');
+      expect(observe('custom'), isFalse);
+      expect(observe('direct'), isTrue, reason: 'a new takeover');
+    });
+
+    test('says nothing when no proxy or endpoint was asked', () {
+      expect(
+        TwitchTakeoverWatch().observe(
+          _validSource(resolver: 'direct'),
+          asksProxiesFirst: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('names what did not answer', () {
+      expect(
+        TwitchText.takeoverNotice(customEndpoint: false),
+        contains('proxy'),
+      );
+      expect(
+        TwitchText.takeoverNotice(customEndpoint: true),
+        contains('endpoints'),
+      );
     });
   });
 }

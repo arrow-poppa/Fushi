@@ -14,10 +14,9 @@
 /// and never test the platform themselves (guard:
 /// `test/build/ios_store_compliance_guard_test.dart`).
 ///
-/// This gate only decides whether the Twitch front end exists. Playing
-/// Twitch's own streams without a proxy is a separate, runtime opt-in of the
-/// user (`TwitchPrefsStore.useInternalApi`, off by default); no build flag
-/// enables it.
+/// This gate only decides whether the Twitch front end exists. What plays a
+/// stream is the user's video source (`TwitchPrefsStore.playbackSource`, Twitch
+/// itself by default); no build flag changes it.
 library;
 
 import 'package:fushi/src/models/store_compliance.dart';

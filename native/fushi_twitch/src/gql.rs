@@ -491,7 +491,7 @@ fn clip_source(
     })
 }
 
-/// The direct playback provider the resolver hub calls once the switch is on.
+/// The direct playback provider the resolver hub calls while direct playback is allowed.
 pub struct DirectPlayback {
     shared: Arc<Shared>,
     filter: Arc<RequestFilter>,

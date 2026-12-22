@@ -23,9 +23,9 @@ bool _isAllowedStreamUrl(String url) {
       uri.userInfo.isEmpty;
 }
 
-/// The native resolvers whose answer may be played: the user's endpoints and
-/// Twitch's own streams (opt-in, the hub's `useInternalApi`). Anything else
-/// (the test fixture resolver) is refused.
+/// The native resolvers whose answer may be played: the picked proxy or the
+/// user's endpoints, and Twitch's own streams. Anything else (the test fixture
+/// resolver) is refused.
 const Set<String> _kPlayableResolvers = <String>{'custom', 'direct'};
 
 /// Validates a resolved source returned by the native Rust resolver before
@@ -61,9 +61,12 @@ final class TwitchVideoClient
         RemoteVideoClient,
         RemoteVideoStreamHeaders,
         RemoteVideoStreamVariants,
+        RemoteVideoStreamNotice,
         RemoteVideoPlaybackCapabilities,
         RemoteVideoClientConnections,
         VideoLiveChatSource {
+  /// [noticeFor] says what the player should tell the viewer about a source it
+  /// is playing, or null; it keeps track of what it has said.
   TwitchVideoClient({
     required String channel,
     required String title,
@@ -73,6 +76,7 @@ final class TwitchVideoClient
     Future<HlsPlaylistInfo> Function(String)? probe,
     VideoLiveChatController Function(ValueListenable<int?>)? chat,
     ResolvedPlaybackSource? initialSource,
+    String? Function(ResolvedPlaybackSource source)? noticeFor,
   }) : this._(
          kind: TwitchVideoKind.live,
          id: 'twitch:live:${channel.toLowerCase()}',
@@ -83,6 +87,7 @@ final class TwitchVideoClient
          probe: probe,
          chat: chat,
          initialSource: initialSource,
+         noticeFor: noticeFor,
        );
 
   /// A past broadcast ([TwitchVideoKind.vod], [mediaId] is the video id) or a
@@ -119,6 +124,7 @@ final class TwitchVideoClient
     required this.probe,
     required this.chat,
     ResolvedPlaybackSource? initialSource,
+    this.noticeFor,
   }) : _pendingInitialSource = initialSource,
        info = RemoteVideoInfo(
          id: id,
@@ -132,6 +138,13 @@ final class TwitchVideoClient
   final Future<ResolvedPlaybackSource> Function() resolve;
   final Future<HlsPlaylistInfo> Function(String)? probe;
   final VideoLiveChatController Function(ValueListenable<int?>)? chat;
+  final String? Function(ResolvedPlaybackSource source)? noticeFor;
+  @override
+  String? takeStreamNotice() {
+    final ResolvedPlaybackSource? source = _source;
+    return source == null ? null : noticeFor?.call(source);
+  }
+
   @override
   VideoLiveChatController? createLiveChat(ValueListenable<int?> position) =>
       chat?.call(position);

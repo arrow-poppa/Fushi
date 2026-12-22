@@ -28,6 +28,7 @@ import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_push_aside_column.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
+import 'package:fushi/src/utils/components/fushi_icon_button.dart';
 import 'package:fushi/src/utils/components/fushi_inline_notice.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
 import 'package:fushi/src/utils/components/fushi_motion_tokens.dart';
@@ -485,23 +486,24 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
       extendBodyBehindHeader: false,
       actions: <Widget>[
         if (chat != null)
-          FushiIconButtonControl(
+          FushiIconButton(
             tooltip: TwitchText.embedToggleChat,
-            onPressed: () => setState(() => _chatVisible = !_chatVisible),
-            icon: FushiIcon(
-              FushiIcons.forum,
-              color: _chatVisible ? theme.colorScheme.primary : null,
-            ),
+            selected: _chatVisible,
+            enabledColor: _chatVisible ? theme.colorScheme.primary : null,
+            onTap: () => setState(() => _chatVisible = !_chatVisible),
+            icon: FushiIcons.forum,
           ),
-        FushiIconButtonControl(
+        FushiIconButton(
           tooltip: TwitchText.embedReload,
-          onPressed: embedUri == null ? null : _reloadPlayer,
-          icon: const FushiIcon(FushiIcons.refresh),
+          enabled: embedUri != null,
+          onTap: embedUri == null ? null : _reloadPlayer,
+          icon: FushiIcons.refresh,
         ),
-        FushiIconButtonControl(
+        FushiIconButton(
           tooltip: TwitchText.embedOpenExternal,
-          onPressed: embedUri == null ? null : () => unawaited(_openExternal()),
-          icon: const FushiIcon(FushiIcons.openInNew),
+          enabled: embedUri != null,
+          onTap: embedUri == null ? null : _openExternal,
+          icon: FushiIcons.openInNew,
         ),
       ],
       body: embedUri == null

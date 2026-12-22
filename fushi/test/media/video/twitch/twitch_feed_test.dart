@@ -214,6 +214,8 @@ void main() {
       ),
     );
     Future<void> choose(String label) async {
+      await tester.ensureVisible(find.text(label));
+      await tester.pumpAndSettle();
       await tester.tap(find.text(label));
       await tester.pumpAndSettle();
     }
@@ -553,9 +555,9 @@ void main() {
       expect(cursors, <String?>[null]);
       expect(find.text('EnglishStream'), findsNothing);
       expect(find.text('No matches on this page.'), findsOneWidget);
-      expect(find.text('Load more'), findsOneWidget);
+      expect(find.text('More'), findsOneWidget);
 
-      await tester.tap(find.text('Load more'));
+      await tester.tap(find.text('More'));
       await tester.pumpAndSettle();
 
       expect(cursors, <String?>[null, 'page-2']);

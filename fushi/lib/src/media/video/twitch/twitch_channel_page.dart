@@ -1552,62 +1552,71 @@ class _PinnedChannelTabBarDelegate extends SliverPersistentHeaderDelegate {
     bool overlapsContent,
   ) {
     final ThemeData theme = Theme.of(context);
-    return ColoredBox(
-      key: const ValueKey<String>('twitch-channel-tab-bar'),
-      color: palette.background,
-      child: Padding(
-        padding: EdgeInsets.only(top: topSafePadding),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(color: palette.border, width: 0.75),
+    return SizedBox.expand(
+      child: ColoredBox(
+        key: const ValueKey<String>('twitch-channel-tab-bar'),
+        color: palette.background,
+        child: Padding(
+          padding: EdgeInsets.only(top: topSafePadding),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(color: palette.border, width: 0.75),
+              ),
             ),
-          ),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
-              children: <Widget>[
-                for (final TwitchChannelTab tab in TwitchChannelTab.values)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 22),
-                    child: Semantics(
-                      selected: tab == selected,
-                      button: true,
-                      child: FushiPlainButton(
-                        key: ValueKey<String>('twitch-channel-tab-${tab.name}'),
-                        onPressed: () => onSelect(tab),
-                        borderRadius: BorderRadius.zero,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            border: Border(
-                              bottom: BorderSide(
-                                width: 2.5,
-                                color: tab == selected
-                                    ? palette.accentText
-                                    : Colors.transparent,
-                              ),
+            child: Align(
+              alignment: Alignment.bottomLeft,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Row(
+                  children: <Widget>[
+                    for (final TwitchChannelTab tab in TwitchChannelTab.values)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 22),
+                        child: Semantics(
+                          selected: tab == selected,
+                          button: true,
+                          child: FushiPlainButton(
+                            key: ValueKey<String>(
+                              'twitch-channel-tab-${tab.name}',
                             ),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 11),
-                            child: Text(
-                              tab.label,
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: tab == selected
-                                    ? FontWeight.w700
-                                    : FontWeight.w600,
-                                color: tab == selected
-                                    ? palette.accentText
-                                    : palette.textSecondary,
+                            onPressed: () => onSelect(tab),
+                            borderRadius: BorderRadius.zero,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                border: Border(
+                                  bottom: BorderSide(
+                                    width: 2.5,
+                                    color: tab == selected
+                                        ? palette.accentText
+                                        : Colors.transparent,
+                                  ),
+                                ),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 11,
+                                ),
+                                child: Text(
+                                  tab.label,
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    fontWeight: tab == selected
+                                        ? FontWeight.w700
+                                        : FontWeight.w600,
+                                    color: tab == selected
+                                        ? palette.accentText
+                                        : palette.textSecondary,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-              ],
+                  ],
+                ),
+              ),
             ),
           ),
         ),

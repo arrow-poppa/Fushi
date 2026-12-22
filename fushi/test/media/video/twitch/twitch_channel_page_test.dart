@@ -213,9 +213,12 @@ void main() {
       expect(find.textContaining('4.9K viewers'), findsOneWidget);
       expect(find.textContaining('2.5M'), findsOneWidget);
       expect(find.text('Tokyo evening walk'), findsOneWidget);
-      expect(find.text("CreatorLive's streams by category"), findsOneWidget);
 
       // Tap live preview -> plays through Task 1 playback chain.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey<String>('twitch-channel-live-preview')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const ValueKey<String>('twitch-channel-live-preview')),
       );
@@ -223,6 +226,10 @@ void main() {
       expect(playedChannel, 'creator');
 
       // Tap Subscribe on Twitch -> opens https://www.twitch.tv/creator externally.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey<String>('twitch-channel-subscribe-button')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const ValueKey<String>('twitch-channel-subscribe-button')),
       );
@@ -242,7 +249,23 @@ void main() {
           .dy;
       expect(tabBarTop, closeTo(0, 1));
 
+      // Scroll further to reveal streams-by-category section on Home tab.
+      await tester.scrollUntilVisible(
+        find.text("CreatorLive's streams by category"),
+        250,
+        scrollable: find.descendant(
+          of: find.byKey(const ValueKey<String>('twitch-channel-scroll')),
+          matching: find.byType(Scrollable),
+        ).first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text("CreatorLive's streams by category"), findsOneWidget);
+
       // Tap "Show All" on Featured Clips -> switches to Clips tab and loads clips.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey<String>('twitch-featured-clips-show-all')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const ValueKey<String>('twitch-featured-clips-show-all')),
       );
@@ -253,11 +276,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(playedClip?.id, 'BestMomentClip');
 
+      Future<void> tapTab(String keyName) async {
+        final Finder tabFinder = find.byKey(ValueKey<String>(keyName));
+        await tester.ensureVisible(tabFinder);
+        await tester.pumpAndSettle();
+        await tester.tap(tabFinder);
+        await tester.pumpAndSettle();
+      }
+
       // Switch to Videos tab -> loads and taps VOD.
-      await tester.tap(
-        find.byKey(const ValueKey<String>('twitch-channel-tab-videos')),
-      );
-      await tester.pumpAndSettle();
+      await tapTab('twitch-channel-tab-videos');
       expect(ds.videosCalls, 1);
       expect(find.text('Day 3 archive'), findsOneWidget);
       await tester.tap(find.text('Day 3 archive'));
@@ -265,18 +293,12 @@ void main() {
       expect(playedVod?.id, '9001');
 
       // Switch to Schedule tab -> displays upcoming stream.
-      await tester.tap(
-        find.byKey(const ValueKey<String>('twitch-channel-tab-schedule')),
-      );
-      await tester.pumpAndSettle();
+      await tapTab('twitch-channel-tab-schedule');
       expect(find.text('Morning study session'), findsOneWidget);
       expect(find.text('Recurring'), findsOneWidget);
 
       // Switch to About tab -> displays bio and Partner status.
-      await tester.tap(
-        find.byKey(const ValueKey<String>('twitch-channel-tab-about')),
-      );
-      await tester.pumpAndSettle();
+      await tapTab('twitch-channel-tab-about');
       expect(find.text('Twitch Partner'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
@@ -318,9 +340,12 @@ void main() {
         findsNothing,
       );
 
-      await tester.tap(
-        find.byKey(const ValueKey<String>('twitch-channel-tab-schedule')),
+      final Finder scheduleTab = find.byKey(
+        const ValueKey<String>('twitch-channel-tab-schedule'),
       );
+      await tester.ensureVisible(scheduleTab);
+      await tester.pumpAndSettle();
+      await tester.tap(scheduleTab);
       await tester.pumpAndSettle();
       expect(find.text('No upcoming streams scheduled.'), findsOneWidget);
     },

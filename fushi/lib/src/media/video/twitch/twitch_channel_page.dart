@@ -1568,27 +1568,33 @@ class _PinnedChannelTabBarDelegate extends SliverPersistentHeaderDelegate {
               alignment: Alignment.bottomLeft,
               child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
+                padding: const EdgeInsets.symmetric(horizontal: 14),
                 child: Row(
                   children: <Widget>[
-                    for (final TwitchChannelTab tab in TwitchChannelTab.values)
+                    for (int i = 0; i < TwitchChannelTab.values.length; i++)
                       Padding(
-                        padding: const EdgeInsets.only(right: 22),
+                        padding: EdgeInsets.only(
+                          right: i == TwitchChannelTab.values.length - 1
+                              ? 0
+                              : 18,
+                        ),
                         child: Semantics(
-                          selected: tab == selected,
+                          selected: TwitchChannelTab.values[i] == selected,
                           button: true,
                           child: FushiPlainButton(
                             key: ValueKey<String>(
-                              'twitch-channel-tab-${tab.name}',
+                              'twitch-channel-tab-${TwitchChannelTab.values[i].name}',
                             ),
-                            onPressed: () => onSelect(tab),
+                            onPressed: () =>
+                                onSelect(TwitchChannelTab.values[i]),
                             borderRadius: BorderRadius.zero,
                             child: DecoratedBox(
                               decoration: BoxDecoration(
                                 border: Border(
                                   bottom: BorderSide(
                                     width: 2.5,
-                                    color: tab == selected
+                                    color:
+                                        TwitchChannelTab.values[i] == selected
                                         ? palette.accentText
                                         : Colors.transparent,
                                   ),
@@ -1599,12 +1605,14 @@ class _PinnedChannelTabBarDelegate extends SliverPersistentHeaderDelegate {
                                   vertical: 11,
                                 ),
                                 child: Text(
-                                  tab.label,
+                                  TwitchChannelTab.values[i].label,
                                   style: theme.textTheme.titleSmall?.copyWith(
-                                    fontWeight: tab == selected
+                                    fontWeight:
+                                        TwitchChannelTab.values[i] == selected
                                         ? FontWeight.w700
                                         : FontWeight.w600,
-                                    color: tab == selected
+                                    color:
+                                        TwitchChannelTab.values[i] == selected
                                         ? palette.accentText
                                         : palette.textSecondary,
                                   ),

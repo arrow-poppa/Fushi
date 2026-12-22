@@ -271,7 +271,6 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
           tryPlayClip: _clipHook(widget.onPlayRecording, client),
           sessionListenable: _hub,
           isSessionActive: () => _hub.holdsSession(client),
-          onOpenSettings: _settings,
         ),
       ),
     );
@@ -772,7 +771,6 @@ class _CatalogState extends State<_Catalog> {
           tryPlayClip: _clipHook(widget.onPlayRecording, widget.client),
           sessionListenable: widget.hub,
           isSessionActive: () => widget.hub.holdsSession(widget.client),
-          onOpenSettings: widget.settings,
         ),
       ),
     );

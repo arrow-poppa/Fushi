@@ -223,6 +223,12 @@ abstract final class TwitchText {
   static const String clipExpand = 'Expand clip';
   static String clipViews(String count) => '$count views';
 
+  // ── channel page ─────────────────────────────────────────────────────────
+  /// The follow button's two states. It opens the channel on Twitch, where the
+  /// following is done, and the label says so.
+  static const String followOnTwitch = 'Follow on Twitch';
+  static const String followingOnTwitch = 'Following on Twitch';
+
   // ── playback source ──────────────────────────────────────────────────────
 
   static const String playbackSection = 'Playback';

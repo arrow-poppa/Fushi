@@ -1,5 +1,6 @@
 /// Twitch-style channel page built on Fushi's design system and Helix native
-/// core (`channelPage`, `videos`, `clips`, `schedule`, `follow`, `unfollow`).
+/// core (`channelPage`, `videos`, `clips`, `schedule`). Following and
+/// subscribing open the channel on Twitch, which offers neither to other apps.
 ///
 /// Layout mirrors the official Twitch Android channel screen:
 /// full-width banner (degrading cleanly when Helix has no banner image),
@@ -22,7 +23,6 @@ import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
 import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi/src/utils/components/fushi_hover_lift.dart';
-import 'package:fushi/src/utils/components/fushi_inline_notice.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
 import 'package:fushi/src/utils/components/fushi_motion_tokens.dart';
 import 'package:fushi/src/utils/components/fushi_press_scale.dart';
@@ -37,7 +37,6 @@ import 'package:url_launcher/url_launcher.dart';
 /// Narrow channel data contract backed by the native Rust Helix core in
 /// production and by deterministic offline fixtures in widget/capture tests.
 abstract interface class TwitchChannelDataSource {
-  bool get hasFollowScope;
   Future<TwitchChannelPageData> loadChannelPage(String login);
   Future<TwitchPage<TwitchVod>> videos(String userId, {String? cursor});
   Future<TwitchPage<TwitchClip>> clips(String broadcasterId, {String? cursor});
@@ -45,8 +44,6 @@ abstract interface class TwitchChannelDataSource {
     String broadcasterId, {
     String? cursor,
   });
-  Future<void> follow(String broadcasterId);
-  Future<void> unfollow(String broadcasterId);
 }
 
 /// Production implementation delegating strictly to [TwitchClient].
@@ -55,13 +52,13 @@ final class ClientTwitchChannelDataSource implements TwitchChannelDataSource {
 
   final TwitchClient client;
 
-  @override
-  bool get hasFollowScope =>
+  /// Whether the sign-in can say if the user follows a channel.
+  bool get _canReadFollows =>
       client.authenticated && client.auth.scopes.contains('user:read:follows');
 
   @override
   Future<TwitchChannelPageData> loadChannelPage(String login) =>
-      client.channelPage(login: login, includeFollow: hasFollowScope);
+      client.channelPage(login: login, includeFollow: _canReadFollows);
 
   @override
   Future<TwitchPage<TwitchVod>> videos(String userId, {String? cursor}) =>
@@ -78,12 +75,6 @@ final class ClientTwitchChannelDataSource implements TwitchChannelDataSource {
     String broadcasterId, {
     String? cursor,
   }) => client.schedule(broadcasterId, cursor: cursor);
-
-  @override
-  Future<void> follow(String broadcasterId) => client.follow(broadcasterId);
-
-  @override
-  Future<void> unfollow(String broadcasterId) => client.unfollow(broadcasterId);
 }
 
 enum TwitchChannelTab {
@@ -113,7 +104,6 @@ class TwitchChannelPage extends StatefulWidget {
     required this.onPlayLive,
     this.sessionListenable,
     this.isSessionActive,
-    this.onOpenSettings,
     this.onPlayVod,
     this.onPlayClip,
     this.tryPlayVod,
@@ -131,10 +121,6 @@ class TwitchChannelPage extends StatefulWidget {
   /// notice immediately.
   final Listenable? sessionListenable;
   final bool Function()? isSessionActive;
-
-  /// Optional shortcut to Twitch settings (e.g. to re-sign-in when follow scope
-  /// is missing).
-  final VoidCallback? onOpenSettings;
 
   /// Optional override for VOD playback (default: official VOD embed player).
   final Future<void> Function(BuildContext context, TwitchVod vod)? onPlayVod;
@@ -176,12 +162,6 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
   String? _loadError;
   bool _loading = true;
   TwitchChannelTab _tab = TwitchChannelTab.home;
-
-  bool? _followingOverride;
-  bool _followBusy = false;
-  String? _actionNotice;
-  bool _actionNeedsReSignIn = false;
-  bool _actionOfferTwitchLink = false;
 
   // Paged Clips tab state.
   final List<TwitchClip> _pagedClips = <TwitchClip>[];
@@ -233,7 +213,6 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
       if (!mounted) return;
       setState(() {
         _data = data;
-        _followingOverride = data.following?.following;
         _loading = false;
       });
     } on Object catch (e) {
@@ -324,58 +303,6 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
       return;
     }
     await launchUrl(uri, mode: LaunchMode.externalApplication);
-  }
-
-  Future<void> _toggleFollow() async {
-    final TwitchChannelPageData? data = _data;
-    if (data == null || _followBusy) return;
-    if (!widget.dataSource.hasFollowScope || data.followScopeMissing) {
-      setState(() {
-        _actionNotice =
-            'Sign in again in Twitch settings to grant follow access.';
-        _actionNeedsReSignIn = true;
-        _actionOfferTwitchLink = false;
-      });
-      return;
-    }
-    final bool currentlyFollowing = _followingOverride ?? false;
-    setState(() {
-      _followBusy = true;
-      _actionNotice = null;
-      _actionNeedsReSignIn = false;
-      _actionOfferTwitchLink = false;
-    });
-    try {
-      if (currentlyFollowing) {
-        await widget.dataSource.unfollow(data.user.id);
-      } else {
-        await widget.dataSource.follow(data.user.id);
-      }
-      if (!mounted) return;
-      setState(() => _followingOverride = !currentlyFollowing);
-    } on TwitchException catch (e) {
-      if (!mounted) return;
-      if (e.code == 'unsupported_by_helix_api') {
-        setState(() {
-          _actionNotice =
-              'Twitch requires following or unfollowing directly on twitch.tv.';
-          _actionOfferTwitchLink = true;
-        });
-      } else if (e.code == 'unauthorized' || e.code == 'forbidden') {
-        setState(() {
-          _actionNotice =
-              'Sign in again in Twitch settings to update follow status.';
-          _actionNeedsReSignIn = true;
-        });
-      } else {
-        setState(() => _actionNotice = describeTwitchError(e));
-      }
-    } on Object catch (e) {
-      if (!mounted) return;
-      setState(() => _actionNotice = describeTwitchError(e));
-    } finally {
-      if (mounted) setState(() => _followBusy = false);
-    }
   }
 
   String _channelLogin(TwitchChannelPageData data) =>
@@ -590,18 +517,11 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
               child: _ChannelHeader(
                 data: data,
                 topInset: topInset,
-                following: _followingOverride ?? false,
-                followBusy: _followBusy,
-                actionNotice: _actionNotice,
-                actionNeedsReSignIn: _actionNeedsReSignIn,
-                actionOfferTwitchLink: _actionOfferTwitchLink,
+                following: data.following?.following ?? false,
                 onBack: () => Navigator.of(context).maybePop(),
-                onFollow: _toggleFollow,
-                onSubscribe: () => _openExternalUrl(
+                onOpenChannel: () => _openExternalUrl(
                   'https://www.twitch.tv/${_channelLogin(data)}',
                 ),
-                onOpenSettings: widget.onOpenSettings,
-                onDismissNotice: () => setState(() => _actionNotice = null),
               ),
             ),
             SliverPersistentHeader(
@@ -1223,29 +1143,18 @@ class _ChannelHeader extends StatelessWidget {
     required this.data,
     required this.topInset,
     required this.following,
-    required this.followBusy,
-    required this.actionNotice,
-    required this.actionNeedsReSignIn,
-    required this.actionOfferTwitchLink,
     required this.onBack,
-    required this.onFollow,
-    required this.onSubscribe,
-    required this.onOpenSettings,
-    required this.onDismissNotice,
+    required this.onOpenChannel,
   });
 
   final TwitchChannelPageData data;
   final double topInset;
   final bool following;
-  final bool followBusy;
-  final String? actionNotice;
-  final bool actionNeedsReSignIn;
-  final bool actionOfferTwitchLink;
   final VoidCallback onBack;
-  final VoidCallback onFollow;
-  final VoidCallback onSubscribe;
-  final VoidCallback? onOpenSettings;
-  final VoidCallback onDismissNotice;
+
+  /// Opens the channel on Twitch. Following and subscribing happen there: Twitch
+  /// offers neither to other apps.
+  final VoidCallback onOpenChannel;
 
   @override
   Widget build(BuildContext context) {
@@ -1336,7 +1245,7 @@ class _ChannelHeader extends StatelessWidget {
                         ),
                         child: FushiIconButtonControl(
                           tooltip: TwitchText.embedOpenExternal,
-                          onPressed: onSubscribe,
+                          onPressed: onOpenChannel,
                           icon: const FushiIcon(
                             FushiIcons.openInNew,
                             color: Colors.white,
@@ -1509,8 +1418,12 @@ class _ChannelHeader extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
               ],
-              // Action row matching Twitch: Follow pill + wide purple Subscribe button
-              Row(
+              // Twitch's pair of actions. Both are links, since Twitch lets no
+              // other app follow or subscribe. They share a line where they
+              // fit and take one each where they do not.
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
                 children: <Widget>[
                   DecoratedBox(
                     decoration: BoxDecoration(
@@ -1526,7 +1439,7 @@ class _ChannelHeader extends StatelessWidget {
                       key: const ValueKey<String>(
                         'twitch-channel-follow-button',
                       ),
-                      onPressed: followBusy ? null : onFollow,
+                      onPressed: onOpenChannel,
                       borderRadius: const BorderRadius.all(Radius.circular(8)),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
@@ -1545,13 +1458,17 @@ class _ChannelHeader extends StatelessWidget {
                                   : palette.textPrimary,
                             ),
                             const SizedBox(width: 6),
-                            Text(
-                              following ? 'Following' : 'Follow',
-                              style: theme.textTheme.labelLarge?.copyWith(
-                                fontWeight: FontWeight.w700,
-                                color: following
-                                    ? palette.accentText
-                                    : palette.textPrimary,
+                            Flexible(
+                              child: Text(
+                                following
+                                    ? TwitchText.followingOnTwitch
+                                    : TwitchText.followOnTwitch,
+                                style: theme.textTheme.labelLarge?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: following
+                                      ? palette.accentText
+                                      : palette.textPrimary,
+                                ),
                               ),
                             ),
                           ],
@@ -1559,82 +1476,47 @@ class _ChannelHeader extends StatelessWidget {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: palette.accent,
-                        borderRadius: const BorderRadius.all(
-                          Radius.circular(8),
-                        ),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: palette.accent,
+                      borderRadius: const BorderRadius.all(Radius.circular(8)),
+                    ),
+                    child: FushiPlainButton(
+                      key: const ValueKey<String>(
+                        'twitch-channel-subscribe-button',
                       ),
-                      child: FushiPlainButton(
-                        key: const ValueKey<String>(
-                          'twitch-channel-subscribe-button',
+                      onPressed: onOpenChannel,
+                      borderRadius: const BorderRadius.all(Radius.circular(8)),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
                         ),
-                        onPressed: onSubscribe,
-                        borderRadius: const BorderRadius.all(
-                          Radius.circular(8),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: <Widget>[
-                              const FushiIcon(
-                                FushiIcons.star,
-                                size: 18,
-                                color: Colors.white,
-                              ),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  'Subscribe on Twitch',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelLarge?.copyWith(
-                                    fontWeight: FontWeight.w700,
-                                    color: Colors.white,
-                                  ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            const FushiIcon(
+                              FushiIcons.star,
+                              size: 18,
+                              color: Colors.white,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                'Subscribe on Twitch',
+                                style: theme.textTheme.labelLarge?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
                                 ),
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ),
                 ],
               ),
-              if (actionNotice != null) ...<Widget>[
-                const SizedBox(height: 10),
-                FushiInlineNotice(
-                  key: const ValueKey<String>('twitch-channel-action-notice'),
-                  severity: actionNeedsReSignIn
-                      ? FushiNoticeSeverity.warning
-                      : FushiNoticeSeverity.info,
-                  message: actionNotice!,
-                  actions: <Widget>[
-                    if (actionNeedsReSignIn && onOpenSettings != null)
-                      FushiTextButton(
-                        onPressed: onOpenSettings,
-                        child: const Text(TwitchText.feedSettings),
-                      ),
-                    if (actionOfferTwitchLink)
-                      FushiTextButton(
-                        onPressed: onSubscribe,
-                        child: const Text(TwitchText.feedOpenTwitch),
-                      ),
-                    FushiTextButton(
-                      onPressed: onDismissNotice,
-                      child: const Text(TwitchText.dismiss),
-                    ),
-                  ],
-                ),
-              ],
             ],
           ),
         ),

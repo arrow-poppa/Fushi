@@ -759,8 +759,6 @@ final class _PreviewChannelDataSource implements TwitchChannelDataSource {
   final TwitchChannelPageData _data;
 
   @override
-  bool get hasFollowScope => true;
-  @override
   Future<TwitchChannelPageData> loadChannelPage(String login) async => _data;
   @override
   Future<TwitchPage<TwitchVod>> videos(String userId, {String? cursor}) async =>
@@ -775,8 +773,4 @@ final class _PreviewChannelDataSource implements TwitchChannelDataSource {
     String broadcasterId, {
     String? cursor,
   }) async => TwitchPage(_data.schedule, null);
-  @override
-  Future<void> follow(String broadcasterId) async {}
-  @override
-  Future<void> unfollow(String broadcasterId) async {}
 }

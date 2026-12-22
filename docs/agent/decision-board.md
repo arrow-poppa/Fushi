@@ -117,3 +117,8 @@ node scripts/decisions.mjs show <id>
   - 现有登录做不到的原因：`gql.twitch.tv` 对本应用自己的 Client ID 返回 HTTP 400 `The "Client-ID" header is invalid`（与随便编的 id 一样；架构评审 2026-12-22 匿名实测），只接受 Twitch 自家 id，所以需要 twitch.tv 网页会话。「认证请求对订阅者无广告」出自第三方项目 StreamNook 的源码（PolyForm Noncommercial，与 GPL-3.0 不兼容，不得复制其代码、文字或常量），**未经我们验证**，只有用户手机能确认。
   - 规则：默认关闭，附明确警告（该会话等同于在浏览器里登录 twitch.tv，Twitch 不向其他应用提供此能力）。用户在 WebView 里的 Twitch 真实登录页登录，不注入脚本、不读取表单、不改 User-Agent；登录完成后只读取 twitch.tv 的会话 cookie，随后把 twitch.tv 的 cookie 从共享 WebView 容器删除，官方嵌入保持登出。单独一条安全存储，绝不进偏好、备份、同步、导出、日志、诊断或错误文本。只发给 `gql.twitch.tv` 换播放 token（以及 Twitch 自家 validate 接口核对账号归属），绝不发给代理、自定义端点、usher、Helix、CDN 或嵌入。关闭功能、登出或收到 401 即删除。失败或 `integrity_required` 回退匿名请求并给一句简短提示，不做任何完整性 token 生成。
   - 不启用关注（follow）功能；关注维持现状，等它自己的拍板。
+- **Twitch 频道页「关注 / 取关」要不要在应用内完成** — 来源：架构评审转述的第三方信息（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，2026-12-22）；拍板结果：**待拍**（架构评审正在问用户；在此之前按现状）。
+  - 现状：Helix 没有关注 / 取关接口。频道页按钮写明「Follow on Twitch」/「Following on Twitch」，点了打开 `https://www.twitch.tv/<频道>`；两种文案取哪个仍经 Helix（`user:read:follows`）读取。应用内不发任何关注请求。
+  - 已实测（架构评审 2026-12-22 匿名）：`gql.twitch.tv` 对本应用自己的 Client ID 返回 HTTP 400（`The "Client-ID" header is invalid`），现有登录在该接口上用不了。
+  - 第三方项目 StreamNook 源码的说法（**未经我们验证**）：它用 Twitch 官方 Android 应用的 Client ID 另做一次设备码登录来关注（据称该客户端不被要求完整性 token），另在隐藏的 twitch.tv 页面里为网页端生成完整性 token。两种做法都是把应用冒充成 Twitch 自家客户端。StreamNook 是 PolyForm Noncommercial，与本仓库 GPL-3.0 不兼容，不得复制其代码、文字或常量。
+  - 要拍：A. 保持现状，关注在 Twitch 上做（建议）；B. 做应用内关注，接受以 Twitch 自家应用身份另登录一次（需另立凭据规则；账号与服务条款风险，Twitch 随时可改）。

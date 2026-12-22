@@ -48,6 +48,9 @@ pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(30);
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 8;
+/// Initial connection failures before giving up and surfacing the error to the UI,
+/// so a broken handshake does not leave the user staring at a spinner for minutes.
+pub const INITIAL_MAX_FAILURES: u32 = 3;
 pub const RECONNECT_BASE_MS: u64 = 1_000;
 pub const RECONNECT_CAP_MS: u64 = 30_000;
 pub const MAX_SYNTHETIC_BURST: u64 = 20_000;
@@ -430,34 +433,66 @@ async fn connect(env: &SessionEnv, url: &str) -> Result<Ws, Outcome> {
     .await;
     match attempt {
         Ok(Ok((ws, _))) => Ok(ws),
-        _ => Err(Outcome::Reconnect {
+        Err(_) => Err(Outcome::Reconnect {
+            reason: "connect_timeout",
+            healthy: false,
+        }),
+        Ok(Err(WsError::Http(_))) => Err(Outcome::Reconnect {
+            reason: "connect_http_error",
+            healthy: false,
+        }),
+        Ok(Err(_)) => Err(Outcome::Reconnect {
             reason: "connect_failed",
             healthy: false,
         }),
     }
 }
 
-/// Waits for `session_welcome` on a fresh socket, ignoring nothing else: anything before the
-/// welcome is a protocol error.
+/// Waits for `session_welcome` on a fresh socket. WebSocket control frames
+/// (`Ping`/`Pong`, classified as `Next::Idle`) are skipped until the welcome
+/// deadline because Twitch's live EventSub server sends a leading `Ping`
+/// frame before `session_welcome`; any unexpected data frame is a protocol
+/// error.
 async fn read_welcome(env: &mut SessionEnv, ws: &mut Ws) -> Result<(String, u64), Outcome> {
-    match next_event(ws, WELCOME_TIMEOUT, &mut env.stop).await {
-        Next::Frame(Frame {
-            kind:
-                FrameKind::Welcome {
-                    session_id,
-                    keepalive_s,
-                },
-            ..
-        }) => Ok((session_id, keepalive_s)),
-        Next::Stopped => Err(Outcome::Stopped),
-        Next::Closed(close) => Err(Outcome::Reconnect {
-            reason: close_reason(close),
-            healthy: false,
-        }),
-        _ => Err(Outcome::Reconnect {
-            reason: "no_welcome",
-            healthy: false,
-        }),
+    let deadline = tokio::time::Instant::now() + WELCOME_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(Outcome::Reconnect {
+                reason: "welcome_timeout",
+                healthy: false,
+            });
+        }
+        match next_event(ws, remaining, &mut env.stop).await {
+            Next::Idle => continue,
+            Next::Frame(Frame {
+                kind:
+                    FrameKind::Welcome {
+                        session_id,
+                        keepalive_s,
+                    },
+                ..
+            }) => return Ok((session_id, keepalive_s)),
+            Next::Stopped => return Err(Outcome::Stopped),
+            Next::Timeout => {
+                return Err(Outcome::Reconnect {
+                    reason: "welcome_timeout",
+                    healthy: false,
+                });
+            }
+            Next::Closed(close) => {
+                return Err(Outcome::Reconnect {
+                    reason: close_reason(close),
+                    healthy: false,
+                });
+            }
+            _ => {
+                return Err(Outcome::Reconnect {
+                    reason: "no_welcome",
+                    healthy: false,
+                });
+            }
+        }
     }
 }
 
@@ -556,6 +591,10 @@ async fn serve(env: &mut SessionEnv, url: &str) -> Outcome {
                     detail: "chat subscription was rejected; sign in again with chat access"
                         .to_string(),
                 },
+                code::INVALID_REQUEST => Outcome::Fatal {
+                    code: error.code,
+                    detail: "chat subscription request was rejected by Twitch".to_string(),
+                },
                 _ => Outcome::Reconnect {
                     reason: "subscribe_failed",
                     healthy: false,
@@ -630,6 +669,7 @@ async fn serve(env: &mut SessionEnv, url: &str) -> Outcome {
 async fn run_session(mut env: SessionEnv, base_url: String) {
     let generation = env.generation;
     let mut failures: u32 = 0;
+    let mut ever_connected = false;
     loop {
         env.state("connecting", None);
         match serve(&mut env, &base_url).await {
@@ -643,12 +683,19 @@ async fn run_session(mut env: SessionEnv, base_url: String) {
                 return;
             }
             Outcome::Reconnect { reason, healthy } => {
+                if healthy {
+                    ever_connected = true;
+                }
                 env.hub.note_reconnect();
                 failures = if healthy { 0 } else { failures + 1 };
-                if failures > MAX_CONSECUTIVE_FAILURES {
-                    env.state("error", Some("too many consecutive connection failures"));
-                    env.hub
-                        .end_session(generation, Some("too_many_failures"), mono_ms());
+                let max_failures = if ever_connected {
+                    MAX_CONSECUTIVE_FAILURES
+                } else {
+                    INITIAL_MAX_FAILURES
+                };
+                if failures > max_failures {
+                    env.state("error", Some(&format!("chat connection failed ({reason})")));
+                    env.hub.end_session(generation, Some(reason), mono_ms());
                     return;
                 }
                 env.state("reconnecting", Some(reason));
@@ -1223,5 +1270,48 @@ mod tests {
         let out = chat.hub().poll(1_000_000, 64);
         assert_eq!(out.metrics.delivered, 100);
         assert_eq!(chat.metrics()["queueDepth"], 0);
+    }
+
+    #[tokio::test]
+    async fn read_welcome_skips_leading_websocket_ping_frames() {
+        use futures_util::SinkExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Reproduce live Twitch EventSub behavior: a Ping control frame
+            // arrives immediately before session_welcome.
+            ws.send(Message::Ping(Default::default())).await.unwrap();
+            ws.send(Message::Text(welcome(json!(15)).into())).await.unwrap();
+            let _ = ws.next().await;
+        });
+
+        let shared = Shared::new().unwrap();
+        shared
+            .configure(&json!({"allowLocalOverrides": true}))
+            .unwrap();
+        let ctx = shared.ctx();
+        let helix = Helix::new(AuthManager::new());
+        let hub = Arc::new(EventHub::new(64, 32, 33));
+        let generation = hub.begin_session("demo");
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let mut env = SessionEnv {
+            ctx,
+            helix,
+            hub,
+            generation,
+            broadcaster_id: "100".to_string(),
+            user_id: "42".to_string(),
+            stop: stop_rx,
+        };
+        let url = format!("ws://{addr}/ws");
+        let mut ws = connect(&env, &url).await.unwrap();
+        let (session_id, keepalive_s) = read_welcome(&mut env, &mut ws).await.unwrap();
+        assert_eq!(session_id, "AQo");
+        assert_eq!(keepalive_s, 15);
+        close_quietly(&mut ws).await;
+        let _ = server.await;
     }
 }

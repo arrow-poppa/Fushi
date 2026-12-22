@@ -364,6 +364,7 @@ import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
@@ -1066,14 +1067,38 @@ Future<void> playTwitchLive(
   ).read(appProvider);
   final TwitchSessionHub hub = TwitchSessionHub.instance;
   Future<void> ensureSession() => hub.ensurePlayerSession(client);
+  final bool signedIn = client.authenticated;
   final bool canReadChat =
-      client.authenticated && client.auth.scopes.contains('user:read:chat');
+      signedIn && client.auth.scopes.contains('user:read:chat');
+  void openReSignIn() {
+    if (!navigator.mounted) return;
+    unawaited(
+      navigator.push(
+        adaptivePageRoute<void>(
+          context: navigator.context,
+          builder: (_) => TwitchSettingsPage(database: app.database),
+        ),
+      ),
+    );
+  }
+
   final TwitchPlayerChannelInfo resolvedInfo =
       channelInfo ??
       TwitchPlayerChannelInfo(
         login: channel,
         displayName: channel,
         title: title,
+      );
+
+  TwitchLiveChatController buildLiveChat(ValueListenable<int?> position) =>
+      TwitchLiveChatController(
+        transport: ClientChatTransport(client, ensureSession: ensureSession),
+        channel: channel,
+        position: position,
+        channelInfo: resolvedInfo,
+        onOpenChannel: onOpenChannel,
+        missingChatScope: !canReadChat,
+        onReSignIn: openReSignIn,
       );
 
   bool retryRequested = true;
@@ -1114,18 +1139,7 @@ Future<void> playTwitchLive(
             return resolved;
           },
           probe: client.fetchPlaylist,
-          chat: canReadChat
-              ? (ValueListenable<int?> position) => TwitchLiveChatController(
-                  transport: ClientChatTransport(
-                    client,
-                    ensureSession: ensureSession,
-                  ),
-                  channel: channel,
-                  position: position,
-                  channelInfo: resolvedInfo,
-                  onOpenChannel: onOpenChannel,
-                )
-              : null,
+          chat: signedIn ? buildLiveChat : null,
         );
         await navigator.push(
           adaptivePageRoute<void>(
@@ -1152,17 +1166,8 @@ Future<void> playTwitchLive(
           );
         }
         final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
-        final TwitchLiveChatController? chat = canReadChat
-            ? TwitchLiveChatController(
-                transport: ClientChatTransport(
-                  client,
-                  ensureSession: ensureSession,
-                ),
-                channel: channel,
-                position: livePosition,
-                channelInfo: resolvedInfo,
-                onOpenChannel: onOpenChannel,
-              )
+        final TwitchLiveChatController? chat = signedIn
+            ? buildLiveChat(livePosition)
             : null;
         final String? notice = plan.isFallback
             ? TwitchText.fallbackNotice(

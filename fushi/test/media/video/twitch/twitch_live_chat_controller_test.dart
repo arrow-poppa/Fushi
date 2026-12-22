@@ -242,4 +242,172 @@ void main() {
       expect(transport.gaps.hasListener, isFalse);
     },
   );
+
+  test(
+    'early session events emitted during join are captured and missing chat scope prompts re-sign-in',
+    () async {
+      final transport = _Transport();
+      final position = ValueNotifier<int?>(0);
+      final List<ChatSessionEvent> emitted = <ChatSessionEvent>[];
+      // Simulate TwitchClient.joinChat flushing 'connected' before returning.
+      final _EarlySessionTransport earlyTransport = _EarlySessionTransport(
+        transport,
+        emitted,
+      );
+      final chat = TwitchLiveChatController(
+        transport: earlyTransport,
+        channel: 'livechan',
+        position: position,
+      );
+      addTearDown(() async {
+        chat.dispose();
+        position.dispose();
+        await transport.close();
+      });
+
+      chat.attachViewer();
+      await Future<void>.value();
+      expect(chat.status, LiveChatStatus.ready);
+      expect(chat.statusMessage, isNull);
+      expect(emitted, hasLength(1));
+
+      // Unauthorized fatal EventSub rejection sets needsReSignIn.
+      transport.updates.add(
+        const ChatSessionEvent.local(
+          sessionId: 's',
+          generation: 1,
+          channel: 'livechan',
+          state: 'error',
+          detail: 'unauthorized: chat subscription was rejected',
+        ),
+      );
+      expect(chat.status, LiveChatStatus.failed);
+      expect(chat.needsReSignIn, isTrue);
+      expect(chat.statusMessage, contains('Sign in again'));
+
+      // Missing chat scope fails immediately without joining EventSub.
+      int reSignInCalls = 0;
+      final missingScopeChat = TwitchLiveChatController(
+        transport: transport,
+        channel: 'livechan',
+        position: position,
+        missingChatScope: true,
+        onReSignIn: () => reSignInCalls++,
+      );
+      addTearDown(missingScopeChat.dispose);
+      missingScopeChat.attachViewer();
+      expect(transport.joins, 1);
+      expect(missingScopeChat.status, LiveChatStatus.failed);
+      expect(missingScopeChat.needsReSignIn, isTrue);
+      missingScopeChat.onReSignIn?.call();
+      expect(reSignInCalls, 1);
+    },
+  );
+
+  testWidgets(
+    'realtime VideoLiveChatPanel shows live connecting copy and re-sign-in button instead of replay copy',
+    (WidgetTester tester) async {
+      final transport = _Transport();
+      final position = ValueNotifier<int?>(0);
+      int reSignInTapped = 0;
+      final chat = TwitchLiveChatController(
+        transport: transport,
+        channel: 'livechan',
+        position: position,
+        onReSignIn: () => reSignInTapped++,
+      );
+      addTearDown(() async {
+        chat.dispose();
+        position.dispose();
+        await transport.close();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (BuildContext context) => VideoLiveChatPanel(
+                chat: chat,
+                width: 400,
+                colorScheme: Theme.of(context).colorScheme,
+                onLookup: (_, _, _) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('Connecting to live chat'), findsOneWidget);
+      expect(find.textContaining('replay'), findsNothing);
+
+      transport.updates.add(
+        const ChatSessionEvent.local(
+          sessionId: 's',
+          generation: 1,
+          channel: 'livechan',
+          state: 'connected',
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('Connected to live chat'), findsOneWidget);
+
+      transport.updates.add(
+        const ChatSessionEvent.local(
+          sessionId: 's',
+          generation: 1,
+          channel: 'livechan',
+          state: 'error',
+          detail: 'unauthorized: sign in again',
+        ),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey<String>('video-live-chat-resign-in')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey<String>('video-live-chat-resign-in')),
+      );
+      await tester.pump();
+      expect(reSignInTapped, 1);
+    },
+  );
+}
+
+final class _EarlySessionTransport implements TwitchChatTransport {
+  _EarlySessionTransport(this.inner, this.recorded);
+
+  final _Transport inner;
+  final List<ChatSessionEvent> recorded;
+
+  @override
+  Stream<ChatBatchEvent> get batches => inner.batches;
+  @override
+  Stream<ChatSessionEvent> get sessions => inner.sessions;
+  @override
+  Stream<ChatResyncEvent> get resyncs => inner.resyncs;
+  @override
+  bool get writable => inner.writable;
+
+  @override
+  Future<ChatSession> join(String channel) async {
+    final ChatSession session = await inner.join(channel);
+    final ChatSessionEvent connected = ChatSessionEvent.local(
+      sessionId: session.sessionId,
+      generation: session.generation,
+      channel: session.channel,
+      state: 'connected',
+    );
+    recorded.add(connected);
+    inner.updates.add(connected);
+    return session;
+  }
+
+  @override
+  Future<void> leave(ChatSession session) => inner.leave(session);
+  @override
+  Future<String> refresh(String channel) => inner.refresh(channel);
+  @override
+  Future<bool> send(String broadcaster, String text) =>
+      inner.send(broadcaster, text);
 }

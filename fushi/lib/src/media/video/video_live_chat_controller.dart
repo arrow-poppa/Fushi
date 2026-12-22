@@ -17,6 +17,9 @@ abstract class VideoLiveChatController extends ChangeNotifier {
   void retry();
   bool get realtime => false;
   String? get contextTitle => null;
+  String? get statusMessage => null;
+  bool get needsReSignIn => false;
+  VoidCallback? get onReSignIn => null;
   bool get gap => false;
   bool get canSend => false;
   Future<bool> send(String text) async => false;

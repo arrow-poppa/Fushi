@@ -205,14 +205,25 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     required this.position,
     this.channelInfo,
     this.onOpenChannel,
+    this.missingChatScope = false,
+    this.onReSignIn,
   });
   final TwitchChatTransport transport;
   final String channel;
   final TwitchPlayerChannelInfo? channelInfo;
   final VoidCallback? onOpenChannel;
+  final bool missingChatScope;
+  @override
+  final VoidCallback? onReSignIn;
   int? _refreshing;
   @override
   String? contextTitle;
+  String? _statusMessage;
+  @override
+  String? get statusMessage => _statusMessage;
+  bool _needsReSignIn = false;
+  @override
+  bool get needsReSignIn => _needsReSignIn;
   @override
   final ValueListenable<int?> position;
   final TwitchChatWindow _window = TwitchChatWindow();
@@ -278,7 +289,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
 
   @override
   void retry() {
-    if (_viewers > 0 && status == LiveChatStatus.failed) {
+    if (_viewers > 0 && status == LiveChatStatus.failed && !missingChatScope) {
       _stop();
       unawaited(_join());
       notifyListeners();
@@ -290,6 +301,97 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       _viewers > 0 &&
       id == _session?.sessionId &&
       generation == _session?.generation;
+
+  static bool _isAuthRejection(String? detail) {
+    if (detail == null || detail.isEmpty) return false;
+    final String lower = detail.toLowerCase();
+    return lower.contains('unauthorized') ||
+        lower.contains('forbidden') ||
+        lower.contains('sign in') ||
+        lower.contains('revoked');
+  }
+
+  static String _describeSessionFailure(String? detail) {
+    if (detail == null || detail.isEmpty) {
+      return 'Could not connect to live chat.';
+    }
+    if (_isAuthRejection(detail)) {
+      return 'Live chat access was rejected. Sign in again to grant chat access.';
+    }
+    final String lower = detail.toLowerCase();
+    if (lower.contains('timeout')) {
+      return 'Timed out connecting to live chat.';
+    }
+    if (lower.contains('worker_crashed')) {
+      return 'Twitch background worker stopped. Tap retry to reconnect.';
+    }
+    return 'Could not connect to live chat.';
+  }
+
+  void _handleBatch(ChatBatchEvent batch) {
+    if (!_accept(batch.sessionId, batch.generation)) return;
+    bool changed = false;
+    if (status == LiveChatStatus.loading || status == LiveChatStatus.idle) {
+      status = LiveChatStatus.ready;
+      _statusMessage = null;
+      _needsReSignIn = false;
+      changed = true;
+    }
+    if (_window.apply(
+      batch.items,
+      frozen: _holds.isNotEmpty,
+      positionMs: positionMs,
+    )) {
+      changed = true;
+    }
+    if (changed) notifyListeners();
+  }
+
+  void _handleResync(ChatResyncEvent event, int epoch) {
+    if (!_accept(event.sessionId, event.generation)) return;
+    _window.markGap();
+    unawaited(_refreshMetadata(epoch));
+    notifyListeners();
+  }
+
+  void _handleSession(ChatSessionEvent event) {
+    if (!_accept(event.sessionId, event.generation)) return;
+    if (event.detail == 'worker_crashed') _window.markGap();
+    switch (event.state) {
+      case 'connected':
+        status = LiveChatStatus.ready;
+        _statusMessage = null;
+        _needsReSignIn = false;
+      case 'reconnecting':
+        status = LiveChatStatus.loading;
+        _statusMessage = 'Reconnecting to live chat…';
+        _needsReSignIn = false;
+      case 'connecting':
+        status = LiveChatStatus.loading;
+        _statusMessage = 'Connecting to live chat…';
+        _needsReSignIn = false;
+      case 'error' || 'closed':
+        status = LiveChatStatus.failed;
+        if (_isAuthRejection(event.detail)) {
+          _needsReSignIn = true;
+          _statusMessage = _describeSessionFailure(event.detail);
+        } else if (!_needsReSignIn) {
+          // Keep the more specific error detail if an 'error' event preceded
+          // the terminal 'closed' event.
+          _statusMessage =
+              event.state == 'closed' &&
+                  _statusMessage != null &&
+                  _statusMessage != 'Connecting to live chat…' &&
+                  _statusMessage != 'Reconnecting to live chat…'
+              ? _statusMessage
+              : _describeSessionFailure(event.detail);
+        }
+      default:
+        status = LiveChatStatus.loading;
+        _statusMessage = 'Connecting to live chat…';
+    }
+    notifyListeners();
+  }
 
   Future<void> _refreshMetadata(int epoch) async {
     if (_refreshing == epoch) return;
@@ -308,7 +410,55 @@ final class TwitchLiveChatController extends VideoLiveChatController {
 
   Future<void> _join() async {
     final int epoch = ++_epoch;
+    if (missingChatScope) {
+      status = LiveChatStatus.failed;
+      _needsReSignIn = true;
+      _statusMessage =
+          'Your Twitch sign-in does not include chat access. Sign in again to load live chat.';
+      notifyListeners();
+      return;
+    }
     status = LiveChatStatus.loading;
+    _statusMessage = 'Connecting to live chat…';
+    _needsReSignIn = false;
+    notifyListeners();
+
+    // Subscribe BEFORE invoking `transport.join(channel)` so early session
+    // events flushed by `TwitchClient.joinChat` before the Future completes
+    // are buffered and replayed instead of dropped by the broadcast stream.
+    final List<ChatBatchEvent> pendingBatches = <ChatBatchEvent>[];
+    final List<ChatResyncEvent> pendingResyncs = <ChatResyncEvent>[];
+    final List<ChatSessionEvent> pendingSessions = <ChatSessionEvent>[];
+    bool joined = false;
+
+    _subscriptions.add(
+      transport.batches.listen((ChatBatchEvent batch) {
+        if (!joined) {
+          pendingBatches.add(batch);
+        } else {
+          _handleBatch(batch);
+        }
+      }),
+    );
+    _subscriptions.add(
+      transport.resyncs.listen((ChatResyncEvent event) {
+        if (!joined) {
+          pendingResyncs.add(event);
+        } else {
+          _handleResync(event, epoch);
+        }
+      }),
+    );
+    _subscriptions.add(
+      transport.sessions.listen((ChatSessionEvent event) {
+        if (!joined) {
+          pendingSessions.add(event);
+        } else {
+          _handleSession(event);
+        }
+      }),
+    );
+
     try {
       final ChatSession session = await transport.join(channel);
       if (_disposed || epoch != _epoch) {
@@ -318,42 +468,35 @@ final class TwitchLiveChatController extends VideoLiveChatController {
         return;
       }
       _session = session;
-      status = LiveChatStatus.ready;
-      _subscriptions.add(
-        transport.batches.listen((batch) {
-          if (_accept(batch.sessionId, batch.generation) &&
-              _window.apply(
-                batch.items,
-                frozen: _holds.isNotEmpty,
-                positionMs: positionMs,
-              )) {
-            notifyListeners();
-          }
-        }),
-      );
-      _subscriptions.add(
-        transport.resyncs.listen((event) {
-          if (!_accept(event.sessionId, event.generation)) return;
-          _window.markGap();
-          unawaited(_refreshMetadata(epoch));
-          notifyListeners();
-        }),
-      );
-      _subscriptions.add(
-        transport.sessions.listen((event) {
-          if (!_accept(event.sessionId, event.generation)) return;
-          if (event.detail == 'worker_crashed') _window.markGap();
-          status = switch (event.state) {
-            'closed' || 'error' => LiveChatStatus.failed,
-            'connected' => LiveChatStatus.ready,
-            _ => LiveChatStatus.loading,
-          };
-          notifyListeners();
-        }),
-      );
-    } on TwitchException {
+      joined = true;
+      for (final ChatSessionEvent event in pendingSessions) {
+        _handleSession(event);
+      }
+      for (final ChatResyncEvent event in pendingResyncs) {
+        _handleResync(event, epoch);
+      }
+      for (final ChatBatchEvent batch in pendingBatches) {
+        _handleBatch(batch);
+      }
+      if (transport is ClientChatTransport) {
+        final ChatSessionEvent? latest =
+            (transport as ClientChatTransport).client.lastChatSessionEvent;
+        if (latest != null && pendingSessions.isEmpty) {
+          _handleSession(latest);
+        }
+      }
+    } on TwitchException catch (error) {
       if (_disposed || epoch != _epoch) return;
+      for (final StreamSubscription<Object> sub in _subscriptions) {
+        unawaited(sub.cancel());
+      }
+      _subscriptions.clear();
       status = LiveChatStatus.failed;
+      _needsReSignIn =
+          error.code == 'unauthorized' || error.code == 'forbidden';
+      _statusMessage = _needsReSignIn
+          ? 'Live chat access was rejected. Sign in again to grant chat access.'
+          : 'Could not connect to live chat.';
     }
     notifyListeners();
   }

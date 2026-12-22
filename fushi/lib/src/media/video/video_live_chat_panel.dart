@@ -511,11 +511,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     if (shown == 0) {
       final bool loading =
           status == LiveChatStatus.loading || status == LiveChatStatus.idle;
-      return _buildHint(
-        cs,
-        loading ? t.video_live_chat_loading : t.video_live_chat_empty,
-        loading: loading,
-      );
+      final String message = widget.chat.realtime
+          ? (loading
+                ? (widget.chat.statusMessage ?? 'Connecting to live chat…')
+                : 'Connected to live chat — waiting for messages.')
+          : (loading ? t.video_live_chat_loading : t.video_live_chat_empty);
+      return _buildHint(cs, message, loading: loading);
     }
     final int pos = widget.chat.positionMs;
     final TextStyle textStyle = TextStyle(
@@ -736,6 +737,11 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   }
 
   Widget _buildFailed(ColorScheme cs) {
+    final String message = widget.chat.realtime
+        ? (widget.chat.statusMessage ?? 'Could not connect to live chat.')
+        : t.video_live_chat_failed;
+    final VoidCallback? onReSignIn =
+        widget.chat.needsReSignIn ? widget.chat.onReSignIn : null;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -743,7 +749,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             Text(
-              t.video_live_chat_failed,
+              message,
               textAlign: TextAlign.center,
               style: TextStyle(
                 color: cs.onSurfaceVariant,
@@ -751,12 +757,28 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
               ),
             ),
             const SizedBox(height: 12),
-            FushiPressScale(
-              child: FushiFilledButton.tonal(
-                key: const ValueKey<String>('video-live-chat-retry'),
-                onPressed: widget.chat.retry,
-                child: Text(t.retry),
-              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: <Widget>[
+                if (onReSignIn != null)
+                  FushiPressScale(
+                    child: FushiFilledButton(
+                      key: const ValueKey<String>('video-live-chat-resign-in'),
+                      onPressed: onReSignIn,
+                      child: const Text('Sign in again'),
+                    ),
+                  ),
+                if (!widget.chat.needsReSignIn)
+                  FushiPressScale(
+                    child: FushiFilledButton.tonal(
+                      key: const ValueKey<String>('video-live-chat-retry'),
+                      onPressed: widget.chat.retry,
+                      child: Text(t.retry),
+                    ),
+                  ),
+              ],
             ),
           ],
         ),
@@ -765,24 +787,36 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   }
 
   Widget _buildFailedBanner(ColorScheme cs) {
+    final String message = widget.chat.realtime
+        ? (widget.chat.statusMessage ?? 'Could not connect to live chat.')
+        : t.video_live_chat_failed;
+    final VoidCallback? onReSignIn =
+        widget.chat.needsReSignIn ? widget.chat.onReSignIn : null;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
       child: Row(
         children: <Widget>[
           Expanded(
             child: Text(
-              t.video_live_chat_failed,
+              message,
               style: TextStyle(
                 color: cs.onSurfaceVariant,
                 fontSize: widget.fontSize - 1,
               ),
             ),
           ),
-          FushiTextButton(
-            key: const ValueKey<String>('video-live-chat-retry'),
-            onPressed: widget.chat.retry,
-            child: Text(t.retry),
-          ),
+          if (onReSignIn != null)
+            FushiTextButton(
+              key: const ValueKey<String>('video-live-chat-resign-in'),
+              onPressed: onReSignIn,
+              child: const Text('Sign in again'),
+            )
+          else
+            FushiTextButton(
+              key: const ValueKey<String>('video-live-chat-retry'),
+              onPressed: widget.chat.retry,
+              child: Text(t.retry),
+            ),
         ],
       ),
     );

@@ -22,6 +22,22 @@ final class FakeHubClient extends Fake implements TwitchClient {
   /// Every command, in order.
   final List<String> calls = <String>[];
 
+  /// The most commands one test may send. A hub that keeps sending more is not
+  /// converging, and a loop that only awaits these already-complete futures
+  /// never lets the event loop run, so it would hang the whole run, timeout
+  /// included, instead of failing the test. Past the limit the command throws.
+  int callLimit = 200;
+
+  void _record(String call) {
+    calls.add(call);
+    if (calls.length > callLimit) {
+      throw StateError(
+        'more than $callLimit commands were sent to the worker: the hub is '
+        'not converging (last: $call)',
+      );
+    }
+  }
+
   /// While set, `initialize` waits for it: a start held open on purpose.
   Completer<void>? initializeGate;
 
@@ -73,7 +89,7 @@ final class FakeHubClient extends Fake implements TwitchClient {
 
   @override
   Future<void> initialize() async {
-    calls.add('initialize');
+    _record('initialize');
     final Completer<void>? gate = initializeGate;
     if (gate != null) await gate.future;
     final String? code = failInitialize;
@@ -87,7 +103,7 @@ final class FakeHubClient extends Fake implements TwitchClient {
     List<ResolverEndpointProfile>? endpoints,
     ResolverPolicy policy = const ResolverPolicy(),
   }) async {
-    calls.add('resolvers:${endpoints?.length ?? 0}');
+    _record('resolvers:${endpoints?.length ?? 0}');
     final String? code = failResolvers;
     if (code != null) throw TwitchException(code);
     return ResolverSummary.fromJson(<String, dynamic>{
@@ -97,7 +113,7 @@ final class FakeHubClient extends Fake implements TwitchClient {
 
   @override
   Future<RequestFilterStats> configureFilter(RequestFilterConfig config) async {
-    calls.add('filter');
+    _record('filter');
     final String? code = failFilter;
     if (code != null) throw TwitchException(code);
     return RequestFilterStats.fromJson(const <String, dynamic>{});
@@ -105,7 +121,7 @@ final class FakeHubClient extends Fake implements TwitchClient {
 
   @override
   Future<bool> setDirectPlayback(bool enabled) async {
-    calls.add('direct:${enabled ? 'on' : 'off'}');
+    _record('direct:${enabled ? 'on' : 'off'}');
     final String? code = failDirect;
     if (code != null) throw TwitchException(code);
     directPlayback = enabled;
@@ -114,7 +130,7 @@ final class FakeHubClient extends Fake implements TwitchClient {
 
   @override
   Future<ResolverSummary> setProviderActive(bool active) async {
-    calls.add('provider:${active ? 'on' : 'off'}');
+    _record('provider:${active ? 'on' : 'off'}');
     final Completer<void>? gate = providerGate;
     if (gate != null) await gate.future;
     final String? code = failProvider;
@@ -157,7 +173,7 @@ final class FakeHubClient extends Fake implements TwitchClient {
 
   @override
   Future<void> dispose() async {
-    calls.add('dispose');
+    _record('dispose');
     disposed = true;
     await _events.close();
     await _health.close();

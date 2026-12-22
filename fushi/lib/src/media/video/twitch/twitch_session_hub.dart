@@ -578,11 +578,17 @@ class TwitchSessionHub extends ChangeNotifier {
     try {
       client = _client ?? _createClient(clientId, transport);
       await client.initialize();
-      await _applyConfig(client, clearIfEmpty: false);
-      while (_appliedConfigVersion != _configVersion &&
+      // A change that lands while the worker configures (the user flips a
+      // switch) moves the version, and one more pass picks it up. Only that
+      // moves the loop. Asking whether the applied version is current would
+      // never end for a step the core always refuses: it leaves
+      // [_appliedConfigVersion] behind for good. That refusal is reported in
+      // [configErrorCode] and applied again by the next player session.
+      int passed = await _applyConfig(client, clearIfEmpty: false);
+      while (passed != _configVersion &&
           identical(client, _client) &&
           _runtime != TwitchHubStatus.crashed) {
-        await _applyConfig(client, clearIfEmpty: false);
+        passed = await _applyConfig(client, clearIfEmpty: false);
       }
       if (_runtime == TwitchHubStatus.crashed) {
         throw const TwitchHubException(TwitchHubCode.crashed);
@@ -644,7 +650,11 @@ class TwitchSessionHub extends ChangeNotifier {
   /// Applies the resolver profiles, the routing policy, the request filter and
   /// the provider flag to a freshly initialized (or running) client. A step the
   /// core refuses is recorded in [configErrorCode]; the others still run.
-  Future<void> _applyConfig(
+  ///
+  /// Returns the configuration version this pass applied. A caller that wants
+  /// the worker current compares it with [_configVersion] (changes that landed
+  /// while the pass ran), never with whether the pass succeeded.
+  Future<int> _applyConfig(
     TwitchClient client, {
     required bool clearIfEmpty,
   }) async {
@@ -698,6 +708,7 @@ class TwitchSessionHub extends ChangeNotifier {
     if (identical(client, _client) && _configError == null) {
       _appliedConfigVersion = targetVersion;
     }
+    return targetVersion;
   }
 
   Future<void> _reapplyConfig({bool clearIfEmpty = true}) async {

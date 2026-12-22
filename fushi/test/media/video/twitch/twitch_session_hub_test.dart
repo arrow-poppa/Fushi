@@ -135,6 +135,12 @@ _Rig _rig({
   return rig;
 }
 
+/// A client factory that always hands out [client].
+TwitchClient Function(String, TwitchEventTransport) lend(
+  FakeHubClient client,
+) =>
+    (String id, TwitchEventTransport transport) => client;
+
 Matcher _hubError(String code) => throwsA(
   isA<TwitchHubException>().having(
     (TwitchHubException e) => e.code,
@@ -1080,11 +1086,6 @@ void main() {
   });
 
   group("Twitch's internal API switch", () {
-    TwitchClient Function(String, TwitchEventTransport) lend(
-      FakeHubClient client,
-    ) =>
-        (String id, TwitchEventTransport transport) => client;
-
     test(
       'is off until the user turns it on, and the choice is stored',
       () async {
@@ -1245,6 +1246,125 @@ void main() {
       expect(rig.hub.lastPlaybackFailure, isNotNull);
       await rig.hub.setUseInternalApi(true);
       expect(rig.hub.lastPlaybackFailure, isNull);
+    });
+  });
+
+  // The start applies the configuration again only when a change landed while
+  // it was applying. It used to ask "is the applied version current?", which is
+  // never true for a step the core always refuses, so such a start never ended.
+  // The fake worker throws past its call limit, so a hub that loops again fails
+  // these tests instead of hanging the run.
+  group('the configuration of a worker that is starting', () {
+    Future<void> waitFor(FakeHubClient client, String call) async {
+      for (int i = 0; i < 200 && client.count(call) == 0; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(client.count(call), greaterThan(0), reason: 'never sent: $call');
+    }
+
+    test('a step the core always refuses does not keep the start from '
+        'finishing', () async {
+      final FakeHubClient client = FakeHubClient()
+        ..failFilter = 'invalid_request';
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+
+      await rig.hub.ensureReady();
+      expect(rig.hub.status, TwitchHubStatus.ready);
+      expect(rig.hub.configErrorCode, 'invalid_request');
+      expect(client.count('filter'), 1, reason: 'one pass, not a loop');
+      expect(client.countPrefix('resolvers:'), 1);
+      expect(client.count('provider:off'), 1, reason: 'the other steps ran');
+    });
+
+    test('every step refused still ends in one pass', () async {
+      final FakeHubClient client = FakeHubClient()
+        ..failResolvers = 'invalid_request'
+        ..failFilter = 'invalid_request'
+        ..failDirect = 'invalid_request'
+        ..failProvider = 'invalid_request';
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+
+      await rig.hub.ensureReady();
+      expect(rig.hub.status, TwitchHubStatus.ready);
+      expect(rig.hub.configErrorCode, 'invalid_request');
+      expect(client.calls, <String>[
+        'initialize',
+        'resolvers:${kTwitchProxyPresets.length}',
+        'filter',
+        'direct:off',
+        'provider:off',
+      ]);
+    });
+
+    test('a change that lands while it configures gets one more pass, '
+        'whether or not the first pass succeeded', () async {
+      final FakeHubClient client = FakeHubClient()
+        ..failFilter = 'invalid_request'
+        ..providerGate = Completer<void>();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      final Future<TwitchClient> starting = rig.hub.ensureReady();
+      await waitFor(client, 'provider:off');
+
+      await rig.hub.setUseInternalApi(true);
+      client.providerGate!.complete();
+      await starting;
+      expect(rig.hub.status, TwitchHubStatus.ready);
+      expect(client.directPlayback, isTrue, reason: 'the change arrived');
+      expect(
+        client.count('filter'),
+        2,
+        reason: 'the first pass, then one more',
+      );
+      expect(rig.hub.configErrorCode, 'invalid_request');
+    });
+
+    test('a change that lands while it configures still converges when '
+        'nothing is refused', () async {
+      final FakeHubClient client = FakeHubClient()
+        ..providerGate = Completer<void>();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      final Future<TwitchClient> starting = rig.hub.ensureReady();
+      await waitFor(client, 'provider:off');
+
+      await rig.hub.setUseInternalApi(true);
+      client.providerGate!.complete();
+      await starting;
+      expect(client.directPlayback, isTrue);
+      expect(client.count('filter'), 2);
+      expect(rig.hub.configErrorCode, isNull);
+    });
+
+    test('a refusal that stays is applied again by each player session, and '
+        'ends when the core accepts it', () async {
+      final FakeHubClient client = FakeHubClient()
+        ..failFilter = 'invalid_request';
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      expect(client.count('filter'), 1);
+
+      await expectLater(
+        rig.hub.ensurePlayerSession(client),
+        throwsA(
+          isA<TwitchException>().having(
+            (TwitchException e) => e.code,
+            'code',
+            'configuration_required',
+          ),
+        ),
+      );
+      expect(client.count('filter'), 2, reason: 'asked again, once');
+
+      client.failFilter = null;
+      await rig.hub.ensurePlayerSession(client);
+      expect(client.count('filter'), 3);
+      expect(rig.hub.configErrorCode, isNull);
+      await rig.hub.ensurePlayerSession(client);
+      expect(client.count('filter'), 3, reason: 'applied: nothing to redo');
     });
   });
 }

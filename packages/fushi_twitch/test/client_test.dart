@@ -1013,7 +1013,9 @@ void main() {
         client.resolve(channel: 'somechannel', resolver: 'custom'),
       );
       expect(refused.code, 'endpoint_failed');
-      expect(refused.message, contains('a:server_error'));
+      // The wire shape is `endpointId:code[:httpStatus]`.
+      expect(refused.message, 'a:server_error:500');
+      expect(refused.status, 500);
       expect(twitch.mock.count('GET /b/live/somechannel'), 0);
 
       await client.configureResolvers(
@@ -1025,7 +1027,7 @@ void main() {
         resolver: 'custom',
       );
       expect(source.recovery.endpointId, 'b');
-      expect(source.recovery.failoverFrom, ['a:server_error']);
+      expect(source.recovery.failoverFrom, ['a:server_error:500']);
       expect(source.recovery.attempts, 2);
       expect(source.sourceUri, contains('/b/live/somechannel'));
 

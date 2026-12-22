@@ -302,10 +302,13 @@ pub fn ingest_notification(
 
 // ---------------------------------------------------------------------------- the session
 
+/// How one connection ended. The `code` of a `Fatal` and the `reason` of a `Reconnect` become the
+/// `code` of the session events Dart reads, so they are words of one closed vocabulary
+/// (`unauthorized`, `keepalive_timeout`, ...) and `&'static str`, never text built at run time.
 #[derive(Debug)]
 enum Outcome {
     Stopped,
-    Fatal { code: &'static str, detail: String },
+    Fatal { code: &'static str },
     Reconnect { reason: &'static str, healthy: bool },
 }
 
@@ -321,7 +324,7 @@ enum Next {
 
 enum Handled {
     Continue,
-    Fatal(&'static str, String),
+    Fatal(&'static str),
     Handoff(String),
 }
 
@@ -336,9 +339,11 @@ struct SessionEnv {
 }
 
 impl SessionEnv {
-    fn state(&self, state: &str, detail: Option<&str>) {
+    /// Publishes a session transition. `code` says why, from the closed vocabulary; being
+    /// `&'static str`, it cannot be prose assembled from an error message.
+    fn state(&self, state: &str, code: Option<&'static str>) {
         self.hub
-            .push_session(self.generation, state, detail, mono_ms());
+            .push_session(self.generation, state, code, mono_ms());
     }
 
     fn handle(&self, frame: Frame) -> Handled {
@@ -360,12 +365,8 @@ impl SessionEnv {
             }
             FrameKind::Reconnect { reconnect_url } => Handled::Handoff(reconnect_url),
             FrameKind::Revocation {
-                subscription_type,
-                status,
-            } if revocation_is_fatal(&subscription_type) => Handled::Fatal(
-                code::UNAUTHORIZED,
-                format!("subscription revoked: {status}"),
-            ),
+                subscription_type, ..
+            } if revocation_is_fatal(&subscription_type) => Handled::Fatal(code::UNAUTHORIZED),
             _ => Handled::Continue,
         }
     }
@@ -419,10 +420,8 @@ async fn close_quietly(ws: &mut Ws) {
 }
 
 async fn connect(env: &SessionEnv, url: &str) -> Result<Ws, Outcome> {
-    let parsed = parse_url(url, env.ctx.allow_local(), true).map_err(|error| Outcome::Fatal {
-        code: error.code,
-        detail: "the EventSub url is not allowed".to_string(),
-    })?;
+    let parsed = parse_url(url, env.ctx.allow_local(), true)
+        .map_err(|error| Outcome::Fatal { code: error.code })?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES));
@@ -576,25 +575,14 @@ async fn serve(env: &mut SessionEnv, url: &str) -> Outcome {
     };
     match subscribed {
         Ok(Ok(missing)) if missing.is_empty() => env.state("connected", None),
-        Ok(Ok(missing)) => env.state(
-            "connected",
-            Some(&format!(
-                "missing optional subscriptions: {}",
-                missing.join(",")
-            )),
-        ),
+        Ok(Ok(_)) => env.state("connected", Some("optional_subscriptions_missing")),
         Ok(Err(error)) => {
             close_quietly(&mut ws).await;
             return match error.code {
-                code::UNAUTHORIZED | code::FORBIDDEN | code::NOT_CONFIGURED => Outcome::Fatal {
-                    code: error.code,
-                    detail: "chat subscription was rejected; sign in again with chat access"
-                        .to_string(),
-                },
-                code::INVALID_REQUEST => Outcome::Fatal {
-                    code: error.code,
-                    detail: "chat subscription request was rejected by Twitch".to_string(),
-                },
+                code::UNAUTHORIZED
+                | code::FORBIDDEN
+                | code::NOT_CONFIGURED
+                | code::INVALID_REQUEST => Outcome::Fatal { code: error.code },
                 _ => Outcome::Reconnect {
                     reason: "subscribe_failed",
                     healthy: false,
@@ -642,15 +630,15 @@ async fn serve(env: &mut SessionEnv, url: &str) -> Outcome {
             Next::Idle => {}
             Next::Frame(frame) => match env.handle(frame) {
                 Handled::Continue => {}
-                Handled::Fatal(code, detail) => {
+                Handled::Fatal(code) => {
                     close_quietly(&mut ws).await;
-                    return Outcome::Fatal { code, detail };
+                    return Outcome::Fatal { code };
                 }
                 Handled::Handoff(next_url) => match handoff(env, &mut ws, &next_url).await {
                     Ok((fresh, next_keepalive)) => {
                         ws = fresh;
                         keepalive = keepalive_timeout(next_keepalive);
-                        env.state("connected", Some("reconnected without resubscribing"));
+                        env.state("connected", Some("reconnect_handoff"));
                     }
                     Err(Outcome::Stopped) => {
                         close_quietly(&mut ws).await;
@@ -677,8 +665,8 @@ async fn run_session(mut env: SessionEnv, base_url: String) {
                 env.hub.end_session(generation, Some("left"), mono_ms());
                 return;
             }
-            Outcome::Fatal { code, detail } => {
-                env.state("error", Some(&format!("{code}: {detail}")));
+            Outcome::Fatal { code } => {
+                env.state("error", Some(code));
                 env.hub.end_session(generation, Some(code), mono_ms());
                 return;
             }
@@ -694,7 +682,7 @@ async fn run_session(mut env: SessionEnv, base_url: String) {
                     INITIAL_MAX_FAILURES
                 };
                 if failures > max_failures {
-                    env.state("error", Some(&format!("chat connection failed ({reason})")));
+                    env.state("error", Some(reason));
                     env.hub.end_session(generation, Some(reason), mono_ms());
                     return;
                 }
@@ -1137,6 +1125,66 @@ mod tests {
             assert_eq!(close_reason(Some(value)), reason);
         }
         assert_eq!(close_reason(None), "connection_lost");
+    }
+
+    /// Dart switches on the `code` of a session event, so every code the session loop can send is
+    /// a word of the closed vocabulary, and the hub must hand it on unchanged: its text scrubber
+    /// reads any 24-character run of letters as a token, which once turned
+    /// `client_sent_inbound_traffic` into `[redacted]`.
+    #[test]
+    fn every_code_a_session_reports_is_a_word_the_hub_hands_on_untouched() {
+        // The `reason: "..."` literals of the production code, read from its own source so that a
+        // reason added later is covered without anyone remembering to list it here.
+        let source = include_str!("eventsub.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let mut codes: Vec<String> = production
+            .split("reason: \"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .map(str::to_string)
+            .collect();
+        assert!(codes.len() >= 10, "the scan found the reasons: {codes:?}");
+        for value in [
+            1000u16, 1006, 4000, 4001, 4002, 4003, 4004, 4005, 4006, 4007,
+        ] {
+            codes.push(close_reason(Some(value)).to_string());
+        }
+        codes.push(close_reason(None).to_string());
+        // The rest of what the loop sends: how a session ended, what is fatal, and the note of a
+        // `connected` that is not the plain case.
+        for fixed in [
+            "left",
+            "shutdown",
+            "optional_subscriptions_missing",
+            "reconnect_handoff",
+            code::UNAUTHORIZED,
+            code::FORBIDDEN,
+            code::NOT_CONFIGURED,
+            code::INVALID_REQUEST,
+            code::INSECURE_URL,
+        ] {
+            codes.push(fixed.to_string());
+        }
+
+        let hub = EventHub::new(32, 64, 33);
+        let generation = hub.begin_session("channel");
+        for sent in &codes {
+            assert!(crate::error::is_code(sent), "{sent:?} is not a code word");
+            hub.push_session(generation, "reconnecting", Some(sent), 0);
+            let received =
+                hub.poll_typed(1_000, 64)
+                    .events
+                    .into_iter()
+                    .find_map(|event| match event {
+                        crate::chat::HubEvent::Session { code: received, .. } => received,
+                        _ => None,
+                    });
+            assert_eq!(
+                received.as_deref(),
+                Some(sent.as_str()),
+                "the hub changed {sent}"
+            );
+        }
     }
 
     // --------------------------------------------------------------- ingestion

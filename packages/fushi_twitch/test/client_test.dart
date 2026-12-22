@@ -1699,7 +1699,7 @@ void _nativeChat(TwitchEventTransport transport) {
           (e) =>
               e.sessionId == first.sessionId &&
               e.state == 'closed' &&
-              e.detail == 'switched',
+              e.code == 'switched',
         ),
         isTrue,
       );
@@ -1750,12 +1750,14 @@ void _nativeChat(TwitchEventTransport transport) {
           reason: 'session ended',
         );
         expect(
-          rig.sessions.firstWhere((e) => e.state == 'error').detail,
-          contains('forbidden'),
+          rig.sessions.firstWhere((e) => e.state == 'error').code,
+          'forbidden',
         );
         await Future<void>.delayed(const Duration(seconds: 3));
         expect(rig.mock.sockets, hasLength(1));
         expect(rig.sessions.last.state, 'closed');
+        // The refusal travels as a code on both events, not as a sentence to search.
+        expect(rig.sessions.last.code, 'forbidden');
       },
     );
 
@@ -1786,6 +1788,17 @@ void _nativeChat(TwitchEventTransport transport) {
       await _until(
         () => rig.client.chatSession == null,
         reason: 'session ended',
+      );
+      await _until(
+        () => rig.sessions.any((e) => e.state == 'closed'),
+        reason: 'closed',
+      );
+      // A revocation is an authorization failure, said as a code on both events.
+      expect(
+        rig.sessions
+            .where((e) => e.state == 'error' || e.state == 'closed')
+            .map((e) => e.code),
+        everyElement('unauthorized'),
       );
     });
 

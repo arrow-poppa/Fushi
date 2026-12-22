@@ -188,11 +188,11 @@ option.
   formatting are not compared. The A and B JSON bytes and the B2 / C payloads are never byte-compared
   with each other.
 * **Typed state, one drain.** `poll()` and `poll_typed()` call the same `HubState::drain` with a
-  different renderer, and session events are stored typed, so the session `detail` goes through the
-  same `sanitize`.
+  different renderer, and session events are stored typed, so the session `code` goes through the
+  same `sanitize_code`.
 * **`verify`** runs the golden corpus (Japanese, ASCII, ZWJ emoji and flags, combining marks, mixed
   direction text; emotes, a native gif, cheermotes, mentions, links, unknown fragments, badges, a
-  reply; deletion, user and room clear, notice; session transitions with a token-shaped detail, a
+  reply; deletion, user and room clear, notice; session transitions with a token-shaped code, a
   retained overflow with `resyncRequired`, a health event, a terminal `closed`) through each variant's
   **real driver** (timer, port, stream) in its own process, and compares the decoded model sequences
   and the last metrics with a deep structural comparison. Any difference, a missing A, B or B2, or

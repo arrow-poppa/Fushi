@@ -224,13 +224,14 @@ fn to_event_dto(event: &HubEvent) -> EventDto {
             generation,
             channel,
             state,
-            detail,
+            code,
             ..
         } => EventDto {
             generation: *generation as i64,
             channel: channel.clone(),
             state: state.clone(),
-            detail: detail.clone(),
+            // The bridge DTO keeps its own field name; only the core's `code` is copied into it.
+            detail: code.clone(),
             ..empty_event(3)
         },
         HubEvent::Health(value) => EventDto {

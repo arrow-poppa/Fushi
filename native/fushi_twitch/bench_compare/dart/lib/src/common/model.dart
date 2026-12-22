@@ -414,7 +414,7 @@ sealed class PollEvent {
           generation: _i(j['generation']),
           channel: _s(j['channel']),
           state: _s(j['state']),
-          detail: _so(j['detail']),
+          code: _so(j['code']),
         );
       default:
         return HealthEvent(j);
@@ -465,11 +465,13 @@ final class SessionEvent extends PollEvent {
     required this.generation,
     required this.channel,
     required this.state,
-    this.detail,
+    this.code,
   });
   final int generation;
   final String channel, state;
-  final String? detail;
+
+  /// Why the session is in this state: a word of a closed vocabulary, never prose.
+  final String? code;
   @override
   Json toCanonical() => {
     'type': 'session',
@@ -477,7 +479,7 @@ final class SessionEvent extends PollEvent {
     'generation': generation,
     'channel': channel,
     'state': state,
-    'detail': ?detail,
+    'code': ?code,
   };
 }
 

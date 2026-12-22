@@ -286,7 +286,7 @@ while `closing` after a confirmation is expected; anything else is unexpected. O
 * every pending request fails with `TwitchException('worker_crashed')` (fail-fast, never hangs);
 * `TwitchClient` stops the poll timer, resets `_ready`, `_restored` and the chat session, emits
   `TwitchEvent('worker', error: 'worker_crashed')` and a synthetic `ChatSessionEvent(state: 'closed',
-  detail: 'worker_crashed')` if chat was active; its public broadcast streams stay open;
+  code: 'worker_crashed')` if chat was active; its public broadcast streams stay open;
 * the bridge keeps its port open until the **exit** is observed (also after `onError`, which can
   arrive first). Only then is the worker known to hold no native frame, and, if it never confirmed
   `ftw_close` and the bridge had opened a handle (always: `start()` records it before the spawn), the

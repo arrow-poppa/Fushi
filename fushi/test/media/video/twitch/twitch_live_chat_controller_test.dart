@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:material_ui/material_ui.dart';
@@ -17,6 +18,9 @@ final class _Transport implements TwitchChatTransport {
   int joins = 0, leaves = 0, refreshes = 0;
   final List<String> sent = [];
 
+  /// When set, `join` fails with it, as the real client does when the worker is gone.
+  TwitchException? joinError;
+
   @override
   bool writable = false;
   @override
@@ -26,12 +30,17 @@ final class _Transport implements TwitchChatTransport {
   @override
   Stream<ChatResyncEvent> get resyncs => gaps.stream;
   @override
-  Future<ChatSession> join(String channel) async => ChatSession.fromJson({
-    'sessionId': 's',
-    'generation': ++joins,
-    'channel': channel,
-    'broadcasterId': '42',
-  });
+  Future<ChatSession> join(String channel) async {
+    final TwitchException? error = joinError;
+    if (error != null) throw error;
+    return ChatSession.fromJson({
+      'sessionId': 's',
+      'generation': ++joins,
+      'channel': channel,
+      'broadcasterId': '42',
+    });
+  }
+
   @override
   Future<void> leave(ChatSession session) async {
     leaves++;
@@ -229,10 +238,11 @@ void main() {
           generation: 1,
           channel: 'language',
           state: 'closed',
-          detail: 'worker_crashed',
+          code: 'worker_crashed',
         ),
       );
       expect(chat.status, LiveChatStatus.failed);
+      expect(chat.notice, LiveChatNotice.connectionStopped);
       expect(chat.canSend, isFalse);
       chat.detachViewer();
       expect(transport.leaves, 0);
@@ -268,7 +278,7 @@ void main() {
       chat.attachViewer();
       await Future<void>.value();
       expect(chat.status, LiveChatStatus.ready);
-      expect(chat.statusMessage, isNull);
+      expect(chat.notice, isNull);
       expect(emitted, hasLength(1));
 
       // Unauthorized fatal EventSub rejection sets needsReSignIn.
@@ -278,12 +288,12 @@ void main() {
           generation: 1,
           channel: 'livechan',
           state: 'error',
-          detail: 'unauthorized: chat subscription was rejected',
+          code: 'unauthorized',
         ),
       );
       expect(chat.status, LiveChatStatus.failed);
       expect(chat.needsReSignIn, isTrue);
-      expect(chat.statusMessage, contains('Sign in again'));
+      expect(chat.notice, LiveChatNotice.accessRejected);
 
       // Missing chat scope fails immediately without joining EventSub.
       int reSignInCalls = 0;
@@ -298,30 +308,245 @@ void main() {
       missingScopeChat.attachViewer();
       expect(transport.joins, 1);
       expect(missingScopeChat.status, LiveChatStatus.failed);
+      expect(missingScopeChat.notice, LiveChatNotice.scopeMissing);
       expect(missingScopeChat.needsReSignIn, isTrue);
       missingScopeChat.onReSignIn?.call();
       expect(reSignInCalls, 1);
     },
   );
 
-  testWidgets(
-    'realtime VideoLiveChatPanel shows live connecting copy and re-sign-in button instead of replay copy',
-    (WidgetTester tester) async {
-      final transport = _Transport();
-      final position = ValueNotifier<int?>(0);
-      int reSignInTapped = 0;
-      final chat = TwitchLiveChatController(
+  group('the notice of a live chat that is not showing messages', () {
+    late _Transport transport;
+    late ValueNotifier<int?> position;
+    late TwitchLiveChatController chat;
+
+    Future<void> settle() => Future<void>.delayed(Duration.zero);
+
+    ChatSessionEvent session(
+      String state, {
+      String? code,
+      int generation = 1,
+    }) => ChatSessionEvent.local(
+      sessionId: 's',
+      generation: generation,
+      channel: 'livechan',
+      state: state,
+      code: code,
+    );
+
+    /// A controller that has joined, with its session `connected`.
+    Future<void> joined() async {
+      chat.attachViewer();
+      await settle();
+      transport.updates.add(session('connected'));
+      expect(chat.status, LiveChatStatus.ready);
+      expect(chat.notice, isNull);
+    }
+
+    setUp(() {
+      transport = _Transport();
+      position = ValueNotifier<int?>(0);
+      chat = TwitchLiveChatController(
         transport: transport,
         channel: 'livechan',
         position: position,
-        onReSignIn: () => reSignInTapped++,
       );
-      addTearDown(() async {
-        chat.dispose();
-        position.dispose();
-        await transport.close();
-      });
+    });
+    tearDown(() async {
+      chat.dispose();
+      position.dispose();
+      await transport.close();
+    });
 
+    test('is connecting until the session says it is connected', () async {
+      chat.attachViewer();
+      expect(chat.status, LiveChatStatus.loading);
+      expect(chat.notice, LiveChatNotice.connecting);
+      await settle();
+      transport.updates.add(session('connecting'));
+      expect(chat.notice, LiveChatNotice.connecting);
+      transport.updates.add(session('connected'));
+      expect(chat.status, LiveChatStatus.ready);
+      expect(chat.notice, isNull);
+    });
+
+    test(
+      'is reconnecting while the connection is made again, whatever dropped it',
+      () async {
+        await joined();
+        for (final String code in <String>[
+          'keepalive_timeout',
+          'socket_error',
+          'unauthorized',
+        ]) {
+          transport.updates.add(session('reconnecting', code: code));
+          expect(chat.status, LiveChatStatus.loading, reason: code);
+          expect(chat.notice, LiveChatNotice.reconnecting, reason: code);
+          expect(chat.needsReSignIn, isFalse, reason: code);
+        }
+        transport.updates.add(session('connected', code: 'reconnect_handoff'));
+        expect(chat.notice, isNull);
+      },
+    );
+
+    // The vocabulary is the one the native core speaks (the fatal codes and `reason`s of
+    // eventsub.rs, plus the two the Dart client adds) and the `code` of a TwitchException. Each is
+    // compared exactly.
+    const Map<String, LiveChatNotice> byCode = <String, LiveChatNotice>{
+      'unauthorized': LiveChatNotice.accessRejected,
+      'forbidden': LiveChatNotice.accessRejected,
+      'not_configured': LiveChatNotice.accessRejected,
+      'timeout': LiveChatNotice.timedOut,
+      'connect_timeout': LiveChatNotice.timedOut,
+      'welcome_timeout': LiveChatNotice.timedOut,
+      'subscribe_timeout': LiveChatNotice.timedOut,
+      'handoff_timeout': LiveChatNotice.timedOut,
+      'keepalive_timeout': LiveChatNotice.timedOut,
+      'network_timeout': LiveChatNotice.timedOut,
+      'worker_crashed': LiveChatNotice.connectionStopped,
+      'invalid_request': LiveChatNotice.failed,
+      'insecure_url': LiveChatNotice.failed,
+      'socket_error': LiveChatNotice.failed,
+      'connect_failed': LiveChatNotice.failed,
+      'server_error': LiveChatNotice.failed,
+      'client_sent_inbound_traffic': LiveChatNotice.failed,
+      'left': LiveChatNotice.failed,
+      'switched': LiveChatNotice.failed,
+      'a_code_a_newer_core_adds': LiveChatNotice.failed,
+    };
+
+    for (final MapEntry<String, LiveChatNotice> entry in byCode.entries) {
+      for (final String state in <String>['error', 'closed']) {
+        test('a ${entry.key} ($state) says ${entry.value.name}', () async {
+          await joined();
+          transport.updates.add(session(state, code: entry.key));
+          expect(chat.status, LiveChatStatus.failed);
+          expect(chat.notice, entry.value);
+          expect(chat.needsReSignIn, entry.value.signInRequired);
+        });
+      }
+    }
+
+    test('an error and the closed after it say the same thing', () async {
+      await joined();
+      for (final String code in <String>['forbidden', 'keepalive_timeout']) {
+        transport.updates.add(session('error', code: code));
+        final LiveChatNotice? first = chat.notice;
+        transport.updates.add(session('closed', code: code));
+        expect(chat.notice, first, reason: code);
+        expect(chat.status, LiveChatStatus.failed);
+        transport.updates.add(session('connected'));
+      }
+    });
+
+    test(
+      'a code is compared, never searched: prose and a missing code are a plain failure',
+      () async {
+        await joined();
+        for (final String? code in <String?>[
+          null,
+          '',
+          'Unauthorized',
+          'unauthorized: chat subscription was rejected',
+          'please sign in again',
+          'the authorization was revoked',
+          'forbidden by the server',
+          'a timeout happened',
+          'worker_crashed twice',
+        ]) {
+          transport.updates.add(session('error', code: code));
+          expect(chat.notice, LiveChatNotice.failed, reason: '$code');
+          expect(chat.needsReSignIn, isFalse, reason: '$code');
+          transport.updates.add(session('connected'));
+        }
+      },
+    );
+
+    test('a worker that died leaves a gap in what was read', () async {
+      await joined();
+      transport.emit('before');
+      expect(chat.gap, isFalse);
+      transport.updates.add(session('closed', code: 'worker_crashed'));
+      expect(chat.notice, LiveChatNotice.connectionStopped);
+      expect(chat.gap, isTrue);
+    });
+
+    test('retrying after a failure starts over from connecting', () async {
+      await joined();
+      transport.updates.add(session('error', code: 'connect_timeout'));
+      expect(chat.notice, LiveChatNotice.timedOut);
+      chat.retry();
+      expect(chat.status, LiveChatStatus.loading);
+      expect(chat.notice, LiveChatNotice.connecting);
+      await settle();
+      expect(transport.joins, 2);
+      transport.updates.add(session('connected', generation: 2));
+      expect(chat.notice, isNull);
+      expect(chat.status, LiveChatStatus.ready);
+    });
+
+    test('a first batch of messages means the chat is up', () async {
+      chat.attachViewer();
+      await settle();
+      expect(chat.notice, LiveChatNotice.connecting);
+      transport.emit('first');
+      expect(chat.status, LiveChatStatus.ready);
+      expect(chat.notice, isNull);
+    });
+
+    const Map<String, LiveChatNotice> byJoinError = <String, LiveChatNotice>{
+      'unauthorized': LiveChatNotice.accessRejected,
+      'forbidden': LiveChatNotice.accessRejected,
+      'not_configured': LiveChatNotice.accessRejected,
+      'timeout': LiveChatNotice.timedOut,
+      'worker_crashed': LiveChatNotice.connectionStopped,
+      'network': LiveChatNotice.failed,
+      'not_ready': LiveChatNotice.failed,
+      'closed': LiveChatNotice.failed,
+    };
+
+    for (final MapEntry<String, LiveChatNotice> entry in byJoinError.entries) {
+      test(
+        'a join that fails with ${entry.key} says ${entry.value.name}',
+        () async {
+          transport.joinError = TwitchException(entry.key);
+          chat.attachViewer();
+          await settle();
+          expect(chat.status, LiveChatStatus.failed);
+          expect(chat.notice, entry.value);
+          expect(chat.needsReSignIn, entry.value.signInRequired);
+        },
+      );
+    }
+
+    test(
+      'a sign-in without chat access is missing its scope and never joins',
+      () async {
+        final TwitchLiveChatController noScope = TwitchLiveChatController(
+          transport: transport,
+          channel: 'livechan',
+          position: position,
+          missingChatScope: true,
+        );
+        addTearDown(noScope.dispose);
+        noScope.attachViewer();
+        await settle();
+        expect(noScope.status, LiveChatStatus.failed);
+        expect(noScope.notice, LiveChatNotice.scopeMissing);
+        expect(noScope.needsReSignIn, isTrue);
+        noScope.retry();
+        expect(noScope.notice, LiveChatNotice.scopeMissing);
+        expect(transport.joins, 0);
+      },
+    );
+  });
+
+  group('the panel words each notice in the language of the app', () {
+    // Chinese: were the panel to keep an English sentence of its own, none of these would match.
+    setUp(() => LocaleSettings.setLocale(AppLocale.zhCn));
+    tearDown(() => LocaleSettings.setLocale(AppLocale.en));
+
+    Future<void> show(WidgetTester tester, VideoLiveChatController chat) async {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -337,41 +562,246 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(find.textContaining('Connecting to live chat'), findsOneWidget);
-      expect(find.textContaining('replay'), findsNothing);
+    }
 
-      transport.updates.add(
-        const ChatSessionEvent.local(
-          sessionId: 's',
-          generation: 1,
-          channel: 'livechan',
-          state: 'connected',
-        ),
-      );
-      await tester.pump();
-      expect(find.textContaining('Connected to live chat'), findsOneWidget);
+    String wordsOf(LiveChatNotice notice) => switch (notice) {
+      LiveChatNotice.connecting => t.video_live_chat_connecting,
+      LiveChatNotice.reconnecting => t.video_live_chat_reconnecting,
+      LiveChatNotice.failed => t.video_live_chat_connect_failed,
+      LiveChatNotice.timedOut => t.video_live_chat_timed_out,
+      LiveChatNotice.connectionStopped => t.video_live_chat_stopped,
+      LiveChatNotice.accessRejected => t.video_live_chat_access_rejected,
+      LiveChatNotice.scopeMissing => t.video_live_chat_scope_missing,
+    };
 
-      transport.updates.add(
-        const ChatSessionEvent.local(
-          sessionId: 's',
-          generation: 1,
+    bool isEnglish(String text) => RegExp('[A-Za-z]{3,}').hasMatch(text);
+
+    test('the words are the app\'s language, not English', () {
+      expect(t.video_live_chat_sign_in_again, '重新登录');
+      for (final LiveChatNotice notice in LiveChatNotice.values) {
+        expect(isEnglish(wordsOf(notice)), isFalse, reason: notice.name);
+      }
+      expect(isEnglish(t.video_live_chat_waiting), isFalse);
+      expect(isEnglish(t.video_live_chat_sign_in_again), isFalse);
+    });
+
+    for (final LiveChatNotice notice in LiveChatNotice.values) {
+      testWidgets('${notice.name} is shown in the app\'s language', (
+        tester,
+      ) async {
+        final bool loading =
+            notice == LiveChatNotice.connecting ||
+            notice == LiveChatNotice.reconnecting;
+        int signIns = 0;
+        final _NoticeChat chat = _NoticeChat(
+          status: loading ? LiveChatStatus.loading : LiveChatStatus.failed,
+          notice: notice,
+          onReSignIn: () => signIns++,
+        );
+        addTearDown(chat.dispose);
+        await show(tester, chat);
+        expect(find.text(wordsOf(notice)), findsOneWidget);
+        const ValueKey<String> resignIn = ValueKey<String>(
+          'video-live-chat-resign-in',
+        );
+        const ValueKey<String> retry = ValueKey<String>(
+          'video-live-chat-retry',
+        );
+        if (notice.signInRequired) {
+          expect(find.byKey(resignIn), findsOneWidget);
+          expect(find.byKey(retry), findsNothing);
+          expect(find.text(t.video_live_chat_sign_in_again), findsOneWidget);
+          await tester.tap(find.byKey(resignIn));
+          await tester.pump();
+          expect(signIns, 1);
+        } else if (loading) {
+          expect(find.byKey(resignIn), findsNothing);
+          expect(find.byKey(retry), findsNothing);
+        } else {
+          expect(find.byKey(resignIn), findsNothing);
+          expect(find.byKey(retry), findsOneWidget);
+          expect(find.text(t.retry), findsOneWidget);
+        }
+      });
+    }
+
+    testWidgets('a connected chat with no messages yet says it is waiting', (
+      tester,
+    ) async {
+      final _NoticeChat chat = _NoticeChat(status: LiveChatStatus.ready);
+      addTearDown(chat.dispose);
+      await show(tester, chat);
+      expect(find.text(t.video_live_chat_waiting), findsOneWidget);
+    });
+
+    testWidgets(
+      'a chat that fails without saying why says it could not connect',
+      (tester) async {
+        final _NoticeChat chat = _NoticeChat(status: LiveChatStatus.failed);
+        addTearDown(chat.dispose);
+        await show(tester, chat);
+        expect(find.text(t.video_live_chat_connect_failed), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'a chat that is being connected says so before the session speaks',
+      (tester) async {
+        final _NoticeChat chat = _NoticeChat(status: LiveChatStatus.idle);
+        addTearDown(chat.dispose);
+        await show(tester, chat);
+        expect(find.text(t.video_live_chat_connecting), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'the real controller drives the panel from connecting to re-sign-in',
+      (tester) async {
+        final _Transport transport = _Transport();
+        final ValueNotifier<int?> position = ValueNotifier<int?>(0);
+        int reSignInTapped = 0;
+        final TwitchLiveChatController chat = TwitchLiveChatController(
+          transport: transport,
           channel: 'livechan',
-          state: 'error',
-          detail: 'unauthorized: sign in again',
-        ),
-      );
-      await tester.pump();
-      expect(
-        find.byKey(const ValueKey<String>('video-live-chat-resign-in')),
-        findsOneWidget,
-      );
-      await tester.tap(
-        find.byKey(const ValueKey<String>('video-live-chat-resign-in')),
-      );
-      await tester.pump();
-      expect(reSignInTapped, 1);
-    },
-  );
+          position: position,
+          onReSignIn: () => reSignInTapped++,
+        );
+        addTearDown(() async {
+          chat.dispose();
+          position.dispose();
+          await transport.close();
+        });
+
+        await show(tester, chat);
+        expect(find.text(t.video_live_chat_connecting), findsOneWidget);
+        // Not the words of a chat replay, which has its own.
+        expect(find.text(t.video_live_chat_loading), findsNothing);
+
+        transport.updates.add(
+          const ChatSessionEvent.local(
+            sessionId: 's',
+            generation: 1,
+            channel: 'livechan',
+            state: 'reconnecting',
+            code: 'keepalive_timeout',
+          ),
+        );
+        await tester.pump();
+        expect(find.text(t.video_live_chat_reconnecting), findsOneWidget);
+
+        transport.updates.add(
+          const ChatSessionEvent.local(
+            sessionId: 's',
+            generation: 1,
+            channel: 'livechan',
+            state: 'connected',
+          ),
+        );
+        await tester.pump();
+        expect(find.text(t.video_live_chat_waiting), findsOneWidget);
+
+        transport.updates.add(
+          const ChatSessionEvent.local(
+            sessionId: 's',
+            generation: 1,
+            channel: 'livechan',
+            state: 'error',
+            code: 'unauthorized',
+          ),
+        );
+        await tester.pump();
+        expect(find.text(t.video_live_chat_access_rejected), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('video-live-chat-resign-in')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('video-live-chat-resign-in')),
+        );
+        await tester.pump();
+        expect(reSignInTapped, 1);
+      },
+    );
+
+    testWidgets(
+      'messages already on screen keep their list under a banner that says why it stopped',
+      (tester) async {
+        final _Transport transport = _Transport();
+        final ValueNotifier<int?> position = ValueNotifier<int?>(0);
+        final TwitchLiveChatController chat = TwitchLiveChatController(
+          transport: transport,
+          channel: 'livechan',
+          position: position,
+          onReSignIn: () {},
+        );
+        addTearDown(() async {
+          chat.dispose();
+          position.dispose();
+          await transport.close();
+        });
+
+        await show(tester, chat);
+        transport.emit('first');
+        await tester.pump();
+        expect(find.text(t.video_live_chat_access_rejected), findsNothing);
+
+        transport.updates.add(
+          const ChatSessionEvent.local(
+            sessionId: 's',
+            generation: 1,
+            channel: 'livechan',
+            state: 'closed',
+            code: 'forbidden',
+          ),
+        );
+        await tester.pump();
+        expect(find.text(t.video_live_chat_access_rejected), findsOneWidget);
+        expect(find.text(t.video_live_chat_sign_in_again), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('video-live-chat-list')),
+          findsOneWidget,
+        );
+      },
+    );
+  });
+}
+
+/// A chat that only reports a status and a notice, so that the panel's wording is tested
+/// without any transport.
+final class _NoticeChat extends VideoLiveChatController {
+  _NoticeChat({required this.status, this.notice, this.onReSignIn});
+
+  @override
+  final LiveChatStatus status;
+  @override
+  final LiveChatNotice? notice;
+  @override
+  final VoidCallback? onReSignIn;
+  @override
+  final ValueNotifier<int?> position = ValueNotifier<int?>(0);
+
+  @override
+  String get videoId => 'twitch:live:notice';
+  @override
+  List<LiveChatEntry> get messages => const <LiveChatEntry>[];
+  @override
+  bool get probeFailed => false;
+  @override
+  int get positionMs => 0;
+  @override
+  bool get realtime => true;
+  @override
+  void attachViewer() {}
+  @override
+  void detachViewer() {}
+  @override
+  void retry() {}
+
+  @override
+  void dispose() {
+    position.dispose();
+    super.dispose();
+  }
 }
 
 final class _EarlySessionTransport implements TwitchChatTransport {

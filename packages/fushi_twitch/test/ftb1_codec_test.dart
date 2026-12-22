@@ -152,7 +152,7 @@ void main() {
             'replaySupported': false,
           },
           _health(),
-          _session(3, 'closed', detail: 'left'),
+          _session(3, 'closed', code: 'left'),
         ],
         active: false,
         nextPollMs: 250,
@@ -163,7 +163,7 @@ void main() {
 
     test('an empty optional string is the same as an absent one', () {
       _expectEquivalent([
-        _session(4, 'error', detail: ''),
+        _session(4, 'error', code: ''),
         _batch(4, [
           _message(
             'm',
@@ -1005,7 +1005,7 @@ void _putEvent(_W w, Map<String, Object?> e) {
           .u64(e['generation'] as int)
           .str(e['channel'] as String)
           .str(e['state'] as String)
-          .optStr(e['detail']);
+          .optStr(e['code']);
     case 'health':
       w.u8(4).str(jsonEncode(e));
     default:
@@ -1015,15 +1015,14 @@ void _putEvent(_W w, Map<String, Object?> e) {
 
 // ---------------------------------------------------------------- scenarios
 
-Map<String, Object?> _session(int generation, String state, {String? detail}) =>
-    {
-      'type': 'session',
-      'sessionId': 'chat-$generation',
-      'generation': generation,
-      'channel': 'somechannel',
-      'state': state,
-      'detail': detail,
-    };
+Map<String, Object?> _session(int generation, String state, {String? code}) => {
+  'type': 'session',
+  'sessionId': 'chat-$generation',
+  'generation': generation,
+  'channel': 'somechannel',
+  'state': state,
+  'code': code,
+};
 
 Map<String, Object?> _batch(int generation, List<Map<String, Object?>> items) =>
     {

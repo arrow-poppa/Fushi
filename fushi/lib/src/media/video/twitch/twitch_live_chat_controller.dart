@@ -218,12 +218,9 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   int? _refreshing;
   @override
   String? contextTitle;
-  String? _statusMessage;
+  LiveChatNotice? _notice;
   @override
-  String? get statusMessage => _statusMessage;
-  bool _needsReSignIn = false;
-  @override
-  bool get needsReSignIn => _needsReSignIn;
+  LiveChatNotice? get notice => _notice;
   @override
   final ValueListenable<int?> position;
   final TwitchChatWindow _window = TwitchChatWindow();
@@ -302,39 +299,34 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       id == _session?.sessionId &&
       generation == _session?.generation;
 
-  static bool _isAuthRejection(String? detail) {
-    if (detail == null || detail.isEmpty) return false;
-    final String lower = detail.toLowerCase();
-    return lower.contains('unauthorized') ||
-        lower.contains('forbidden') ||
-        lower.contains('sign in') ||
-        lower.contains('revoked');
-  }
-
-  static String _describeSessionFailure(String? detail) {
-    if (detail == null || detail.isEmpty) {
-      return 'Could not connect to live chat.';
-    }
-    if (_isAuthRejection(detail)) {
-      return 'Live chat access was rejected. Sign in again to grant chat access.';
-    }
-    final String lower = detail.toLowerCase();
-    if (lower.contains('timeout')) {
-      return 'Timed out connecting to live chat.';
-    }
-    if (lower.contains('worker_crashed')) {
-      return 'Twitch background worker stopped. Tap retry to reconnect.';
-    }
-    return 'Could not connect to live chat.';
-  }
+  /// The notice for a connection that failed, from the one vocabulary of codes the native core
+  /// speaks: a [ChatSessionEvent.code] when a session ended, a [TwitchException.code] when it
+  /// could not even be joined. Codes are compared exactly, never searched; one this does not
+  /// know is a plain failure.
+  ///
+  /// `not_configured` is grouped with the refusals because the way out is the same place: the
+  /// Twitch settings, which `onReSignIn` opens and which show a missing client id.
+  static LiveChatNotice _failureNotice(String? code) => switch (code) {
+    'unauthorized' ||
+    'forbidden' ||
+    'not_configured' => LiveChatNotice.accessRejected,
+    'timeout' ||
+    'connect_timeout' ||
+    'welcome_timeout' ||
+    'subscribe_timeout' ||
+    'handoff_timeout' ||
+    'keepalive_timeout' ||
+    'network_timeout' => LiveChatNotice.timedOut,
+    'worker_crashed' => LiveChatNotice.connectionStopped,
+    _ => LiveChatNotice.failed,
+  };
 
   void _handleBatch(ChatBatchEvent batch) {
     if (!_accept(batch.sessionId, batch.generation)) return;
     bool changed = false;
     if (status == LiveChatStatus.loading || status == LiveChatStatus.idle) {
       status = LiveChatStatus.ready;
-      _statusMessage = null;
-      _needsReSignIn = false;
+      _notice = null;
       changed = true;
     }
     if (_window.apply(
@@ -354,41 +346,25 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     notifyListeners();
   }
 
+  /// An `error` and the `closed` that follows it carry the same code, so either one says the
+  /// same thing and the later one needs no memory of the earlier.
   void _handleSession(ChatSessionEvent event) {
     if (!_accept(event.sessionId, event.generation)) return;
-    if (event.detail == 'worker_crashed') _window.markGap();
+    if (event.code == 'worker_crashed') _window.markGap();
     switch (event.state) {
       case 'connected':
         status = LiveChatStatus.ready;
-        _statusMessage = null;
-        _needsReSignIn = false;
+        _notice = null;
       case 'reconnecting':
         status = LiveChatStatus.loading;
-        _statusMessage = 'Reconnecting to live chat…';
-        _needsReSignIn = false;
-      case 'connecting':
-        status = LiveChatStatus.loading;
-        _statusMessage = 'Connecting to live chat…';
-        _needsReSignIn = false;
+        _notice = LiveChatNotice.reconnecting;
       case 'error' || 'closed':
         status = LiveChatStatus.failed;
-        if (_isAuthRejection(event.detail)) {
-          _needsReSignIn = true;
-          _statusMessage = _describeSessionFailure(event.detail);
-        } else if (!_needsReSignIn) {
-          // Keep the more specific error detail if an 'error' event preceded
-          // the terminal 'closed' event.
-          _statusMessage =
-              event.state == 'closed' &&
-                  _statusMessage != null &&
-                  _statusMessage != 'Connecting to live chat…' &&
-                  _statusMessage != 'Reconnecting to live chat…'
-              ? _statusMessage
-              : _describeSessionFailure(event.detail);
-        }
+        _notice = _failureNotice(event.code);
       default:
+        // `connecting`, and a state a newer core may add: still waiting for the connection.
         status = LiveChatStatus.loading;
-        _statusMessage = 'Connecting to live chat…';
+        _notice = LiveChatNotice.connecting;
     }
     notifyListeners();
   }
@@ -412,20 +388,20 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     final int epoch = ++_epoch;
     if (missingChatScope) {
       status = LiveChatStatus.failed;
-      _needsReSignIn = true;
-      _statusMessage =
-          'Your Twitch sign-in does not include chat access. Sign in again to load live chat.';
+      _notice = LiveChatNotice.scopeMissing;
       notifyListeners();
       return;
     }
     status = LiveChatStatus.loading;
-    _statusMessage = 'Connecting to live chat…';
-    _needsReSignIn = false;
+    _notice = LiveChatNotice.connecting;
     notifyListeners();
 
     // Subscribe BEFORE invoking `transport.join(channel)` so early session
     // events flushed by `TwitchClient.joinChat` before the Future completes
     // are buffered and replayed instead of dropped by the broadcast stream.
+    // This is the only way events reach the controller: the client keeps no
+    // "latest event" to ask for afterwards, because `joinChat` starts a new
+    // session and everything the session says comes through these streams.
     final List<ChatBatchEvent> pendingBatches = <ChatBatchEvent>[];
     final List<ChatResyncEvent> pendingResyncs = <ChatResyncEvent>[];
     final List<ChatSessionEvent> pendingSessions = <ChatSessionEvent>[];
@@ -478,13 +454,6 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       for (final ChatBatchEvent batch in pendingBatches) {
         _handleBatch(batch);
       }
-      if (transport is ClientChatTransport) {
-        final ChatSessionEvent? latest =
-            (transport as ClientChatTransport).client.lastChatSessionEvent;
-        if (latest != null && pendingSessions.isEmpty) {
-          _handleSession(latest);
-        }
-      }
     } on TwitchException catch (error) {
       if (_disposed || epoch != _epoch) return;
       for (final StreamSubscription<Object> sub in _subscriptions) {
@@ -492,11 +461,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       }
       _subscriptions.clear();
       status = LiveChatStatus.failed;
-      _needsReSignIn =
-          error.code == 'unauthorized' || error.code == 'forbidden';
-      _statusMessage = _needsReSignIn
-          ? 'Live chat access was rejected. Sign in again to grant chat access.'
-          : 'Could not connect to live chat.';
+      _notice = _failureNotice(error.code);
     }
     notifyListeners();
   }

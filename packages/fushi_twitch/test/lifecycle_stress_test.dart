@@ -302,7 +302,7 @@ void main() {
           isTrue,
         );
         final closed = tap.sessions.lastWhere((e) => e.state == 'closed');
-        expect(closed.detail, 'worker_crashed');
+        expect(closed.code, 'worker_crashed');
         expect(closed.sessionId, session.sessionId);
         expect((await _fails(client.currentUser())).code, 'not_ready');
 

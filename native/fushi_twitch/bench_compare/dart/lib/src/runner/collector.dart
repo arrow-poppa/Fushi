@@ -97,9 +97,9 @@ final class Collector {
           }
         case ResyncEvent():
           resyncEvents++;
-        case SessionEvent(:final detail):
+        case SessionEvent(:final code):
           sessionEvents++;
-          if (detail == 'bye') sawEnd = true;
+          if (code == 'bye') sawEnd = true;
         case HealthEvent():
           healthEvents++;
       }

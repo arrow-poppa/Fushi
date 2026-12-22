@@ -1110,32 +1110,43 @@ final class ChatBatchEvent {
 }
 
 /// `state`: `connecting`, `connected`, `reconnecting`, `error` or `closed`.
+///
+/// [code] says why the session is in that state: `reconnecting`, `error` and `closed` always
+/// carry one. It is a word of a closed vocabulary, never prose, so it is compared (exactly,
+/// never searched for substrings) and never shown as it is:
+///
+/// * what Twitch or the account refused: `unauthorized`, `forbidden`, `not_configured`,
+///   `invalid_request`;
+/// * why a connection was lost and is being retried, or was given up on after too many
+///   attempts: `keepalive_timeout`, `connect_timeout`, `socket_error`, `server_error`, ...;
+/// * how a session ended: `left` (asked for), `switched` (another channel was joined),
+///   `worker_crashed` (the background worker died).
 final class ChatSessionEvent {
   ChatSessionEvent.fromJson(Map<String, dynamic> data)
     : sessionId = _s(data['sessionId']),
       generation = _i(data['generation']),
       channel = _s(data['channel']),
       state = _s(data['state']),
-      detail = _so(data['detail']);
+      code = _so(data['code']);
   const ChatSessionEvent.local({
     required this.sessionId,
     required this.generation,
     required this.channel,
     required this.state,
-    this.detail,
+    this.code,
   });
 
-  /// Built by the binary decoder; an empty `detail` is already `null`.
+  /// Built by the binary decoder; an empty `code` is already `null`.
   const ChatSessionEvent._({
     required this.sessionId,
     required this.generation,
     required this.channel,
     required this.state,
-    this.detail,
+    this.code,
   });
   final String sessionId, channel, state;
   final int generation;
-  final String? detail;
+  final String? code;
 }
 
 final class ChatSession {

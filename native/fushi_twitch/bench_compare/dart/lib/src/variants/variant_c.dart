@@ -131,7 +131,7 @@ PollEvent _event(rust.EventDto e) {
         generation: e.generation,
         channel: e.channel,
         state: e.state,
-        detail: e.detail,
+        code: e.detail,
       );
     case 4:
       return HealthEvent(jsonDecode(e.healthJson) as Json);

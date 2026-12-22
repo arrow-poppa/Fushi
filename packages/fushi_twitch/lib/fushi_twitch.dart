@@ -155,10 +155,6 @@ interface class TwitchClient {
   bool get authenticated => _auth.authenticated;
   ChatSession? _chatSession;
   ChatSession? get chatSession => _chatSession;
-  ChatSessionEvent? _lastChatSessionEvent;
-
-  /// Most recent lifecycle event observed for the active [chatSession], or null.
-  ChatSessionEvent? get lastChatSessionEvent => _lastChatSessionEvent;
   ChatSessionMetrics? _lastMetrics;
 
   /// Metrics from the most recent poll; see [chatMetrics] for a fresh read.
@@ -418,7 +414,6 @@ interface class TwitchClient {
     _ready = false;
     _restored = false;
     _chatSession = null;
-    _lastChatSessionEvent = null;
     _emit(const TwitchEvent('worker', loading: false, error: 'worker_crashed'));
     if (session != null && !_sessions.isClosed) {
       _sessions.add(
@@ -427,7 +422,7 @@ interface class TwitchClient {
           generation: session.generation,
           channel: session.channel,
           state: 'closed',
-          detail: 'worker_crashed',
+          code: 'worker_crashed',
         ),
       );
     }
@@ -698,7 +693,6 @@ interface class TwitchClient {
     ]);
     await _authTail;
     _chatSession = null;
-    _lastChatSessionEvent = null;
     await _events.close();
     await _batches.close();
     await _sessions.close();
@@ -794,7 +788,6 @@ interface class TwitchClient {
           _drain();
         } catch (_) {}
         _chatSession = null;
-        _lastChatSessionEvent = null;
       }
       try {
         await _call('logout');
@@ -1139,12 +1132,11 @@ interface class TwitchClient {
               generation: previous.generation,
               channel: previous.channel,
               state: 'closed',
-              detail: 'switched',
+              code: 'switched',
             ),
           );
         }
         _chatSession = session;
-        _lastChatSessionEvent = null;
         return session;
       } finally {
         _pollPaused = false;
@@ -1161,7 +1153,6 @@ interface class TwitchClient {
     await _call('chat_leave');
     _drain();
     _chatSession = null;
-    _lastChatSessionEvent = null;
   });
 
   Future<ChatSessionMetrics> chatMetrics() => _schedule(
@@ -1278,7 +1269,6 @@ interface class TwitchClient {
         case 'session':
           if (active != null && _s(event['sessionId']) == active) {
             final update = ChatSessionEvent.fromJson(event);
-            _lastChatSessionEvent = update;
             _sessions.add(update);
             // The core ended the session on its own (fatal error, left).
             if (update.state == 'closed') _chatSession = null;
@@ -1436,7 +1426,6 @@ interface class TwitchClient {
           }
         case ChatSessionEvent update:
           if (active != null && update.sessionId == active) {
-            _lastChatSessionEvent = update;
             _sessions.add(update);
             // The core ended the session on its own (fatal error, left).
             if (update.state == 'closed') _chatSession = null;

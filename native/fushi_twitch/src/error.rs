@@ -154,9 +154,68 @@ pub fn sanitize(text: &str) -> String {
     crate::util::truncate_chars(&joined, MAX_MESSAGE_CHARS)
 }
 
+/// The longest closed-vocabulary code that [`sanitize_code`] hands on untouched, in bytes.
+const MAX_CODE_BYTES: usize = 64;
+
+/// True for a closed-vocabulary code: lower-case ASCII words joined by `_`, so `unauthorized`
+/// or `client_sent_inbound_traffic`. Prose has spaces or punctuation and is never a code.
+pub fn is_code(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_CODE_BYTES
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// [`sanitize`] for a value that is a code, not prose. A code comes from a closed vocabulary
+/// and cannot hold a secret, but `sanitize` reads any 24-character run of letters, digits and
+/// `_` as a token and would replace a long code (`client_sent_inbound_traffic`) with
+/// `[redacted]`. A code-shaped value therefore passes untouched; anything else is scrubbed
+/// like every other text that leaves the core.
+pub fn sanitize_code(text: &str) -> String {
+    if is_code(text) {
+        text.to_string()
+    } else {
+        sanitize(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_code_keeps_a_long_code_and_still_scrubs_prose() {
+        // 27 and 30 characters: `sanitize` alone reads both as a token.
+        for code in [
+            "client_sent_inbound_traffic",
+            "optional_subscriptions_missing",
+        ] {
+            assert_eq!(sanitize(code), "[redacted]", "the premise: {code}");
+            assert!(is_code(code), "{code}");
+            assert_eq!(sanitize_code(code), code);
+        }
+        assert_eq!(sanitize_code("unauthorized"), "unauthorized");
+        // Not code-shaped: spaces, punctuation, upper case, empty or too long.
+        let too_long = "a".repeat(MAX_CODE_BYTES + 1);
+        for prose in [
+            "socket closed",
+            "https://id.example/oauth?access_token=abcdef0123456789abcdef",
+            "Unauthorized",
+            "",
+            too_long.as_str(),
+        ] {
+            assert!(!is_code(prose), "{prose}");
+        }
+        assert!(is_code(&"a".repeat(MAX_CODE_BYTES)));
+        let scrubbed =
+            sanitize_code("https://id.example/oauth?access_token=abcdef0123456789abcdef");
+        assert!(!scrubbed.contains("access_token"), "{scrubbed}");
+        assert_eq!(
+            sanitize_code("abcdefghijklmnopqrstuvwxyz0123 and more"),
+            "[redacted] and more"
+        );
+    }
 
     #[test]
     fn sanitize_cuts_query_strings_and_token_like_runs() {

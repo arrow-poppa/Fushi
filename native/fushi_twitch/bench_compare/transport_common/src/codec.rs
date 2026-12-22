@@ -12,7 +12,7 @@
 //!             reconnects, keepalive_timeouts, malformed, resync_epochs) resync_required:u8
 //! event    := 1 chatBatch  generation:u64 item_count:u32 item*
 //!           | 2 resync     generation:u64 epoch:u64 dropped_retained:u64 replay_supported:u8 str
-//!           | 3 session    generation:u64 channel:str state:str detail:opt_str
+//!           | 3 session    generation:u64 channel:str state:str code:opt_str
 //!           | 4 health     json:str
 //! item     := 0 message | 1 deletion | 2 clear | 3 notice   (fields in declaration order)
 //! str      := len:u32 utf8-bytes          opt_str := present:u8 [str]
@@ -296,14 +296,14 @@ pub fn encode_poll(output: &TypedPollOutput, buf: &mut Vec<u8>) {
                 generation,
                 channel,
                 state,
-                detail,
+                code,
                 ..
             } => {
                 w.u8(3);
                 w.u64(*generation);
                 w.str(channel);
                 w.str(state);
-                w.opt_str(detail);
+                w.opt_str(code);
             }
             HubEvent::Health(value) => {
                 w.u8(4);
@@ -564,7 +564,7 @@ pub fn decode_poll(bytes: &[u8]) -> Result<TypedPollOutput, CodecError> {
                     generation,
                     channel: r.str()?,
                     state: r.str()?,
-                    detail: r.opt_str()?,
+                    code: r.opt_str()?,
                 }
             }
             4 => {

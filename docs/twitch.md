@@ -124,6 +124,16 @@ A tap runs the shared `subtitleTranscriptLookupSpan` and `latin_word_lookup.dart
 
 The displayed window and frozen backlog are each bounded to 300 entries and 64,000 UTF-16 code units. Deletions and clears affect both immediately. Overflow and transport resync show a gap without clearing readable context. M2 uses styled text for static emotes. Animated assets and third-party emote sources remain in M3.
 
+#### Live chat status
+
+What the chat panel says while it has nothing to show, or after it stopped, is decided in three steps that each hold one kind of thing, so no step searches another's text:
+
+1. **The core says why, as a code.** Every session event carries a `state` (`connecting`, `connected`, `reconnecting`, `error`, `closed`) and, when there is a reason, a `code`: one word of a closed vocabulary (`unauthorized`, `forbidden`, `not_configured`, `invalid_request`, `keepalive_timeout`, `connect_timeout`, `socket_error`, `left`, ...), never a sentence. The producer in `eventsub.rs` can only pass `&'static str`, the hub hands a code-shaped value on untouched (its text scrubber would read a long code such as `client_sent_inbound_traffic` as a token) and a Rust test pushes every code the session loop can send through the hub. The same slot of the FTB1 frame and of the JSON event (`code`, formerly `detail`) carries it, so the frame layout and version did not change. The Dart client adds `worker_crashed` and `switched` itself.
+2. **The controller says what happened, as a type.** `TwitchLiveChatController` turns `(state, code)` into a `LiveChatNotice` (`connecting`, `reconnecting`, `failed`, `timedOut`, `connectionStopped`, `accessRejected`, `scopeMissing`) with one function that also serves a join that fails with a `TwitchException`, since both use the core's vocabulary. Codes are compared exactly: `unauthorized`, `forbidden` and `not_configured` mean the user has to go to the Twitch settings (the *Sign in again* action opens them; `not_configured` is a missing Client ID, which they show), the `*_timeout` codes mean it took too long, `worker_crashed` means the connection stopped under the chat, anything else (including a code a newer core adds) is a plain failure. An `error` and the `closed` after it carry the same code, so the later one needs no memory of the earlier.
+3. **The panel words it.** `VideoLiveChatPanel` maps each `LiveChatNotice` to a `video_live_chat_*` string through an exhaustive `switch`, so a notice without text does not compile, and the text is translated like the rest of the app. Nothing in the controller keeps or compares a sentence.
+
+The controller learns about a session in exactly one way: it subscribes to the client's batch, session and resync streams before it joins and replays what arrived while the join was in flight. The client keeps no "latest session event" to read afterwards, because a join always starts a new session.
+
 CI exercises the native dictionary, Flutter widgets, worker recovery and existing YouTube regressions. These checks cannot establish availability of any user's endpoint, OAuth registration, real-world playback quality or physical Android behavior.
 
 ## 6. Phased Implementation Sequence

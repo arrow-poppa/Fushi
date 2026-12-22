@@ -17,7 +17,7 @@
 //!             reconnects, keepalive_timeouts, malformed, resync_epochs) resync_required:u8
 //! event    := 1 chatBatch  generation:u64 item_count:u32 item*
 //!           | 2 resync     generation:u64 epoch:u64 dropped_retained:u64 replay_supported:u8 str
-//!           | 3 session    generation:u64 channel:str state:str detail:opt_str
+//!           | 3 session    generation:u64 channel:str state:str code:opt_str
 //!           | 4 health     json:str
 //! item     := 0 message | 1 deletion | 2 clear | 3 notice   (fields in declaration order)
 //! message  := id channel_id channel_login user_id login display_name : str
@@ -31,6 +31,11 @@
 //!
 //! `sessionId` is not shipped: the core only ever emits `chat-<generation>`, so both decoders
 //! derive it from the generation.
+//!
+//! A session's `code` says why it is in that state (`reconnecting`, `error` and `closed` always
+//! carry one). It is a word of a closed vocabulary (`unauthorized`, `keepalive_timeout`, `left`,
+//! ...), never prose: Dart switches on it, so nothing may search it for substrings. The slot held
+//! free text under the name `detail` before; the layout did not change, hence the version.
 //!
 //! # Rules both sides enforce
 //!
@@ -404,14 +409,14 @@ pub fn encode_poll(output: &TypedPollOutput, auth: &PollAuthDelta, buf: &mut Vec
                 generation,
                 channel,
                 state,
-                detail,
+                code,
                 ..
             } => {
                 w.u8(3);
                 w.u64(*generation);
                 w.str(channel);
                 w.str(state);
-                w.opt_str(detail);
+                w.opt_str(code);
             }
             HubEvent::Health(value) => {
                 w.u8(4);
@@ -708,7 +713,7 @@ fn decode_event(r: &mut Reader<'_>) -> Result<HubEvent, CodecError> {
                 generation,
                 channel: r.str()?,
                 state: r.str()?,
-                detail: r.opt_str()?,
+                code: r.opt_str()?,
             }
         }
         4 => HubEvent::Health(r.json()?),
@@ -914,7 +919,7 @@ mod tests {
                         generation: 3,
                         channel: "somechannel".into(),
                         state: "connected".into(),
-                        detail: Some("ok".into()),
+                        code: Some("ok".into()),
                     },
                     HubEvent::ChatBatch {
                         session_id: session_id(3),
@@ -935,7 +940,7 @@ mod tests {
                         generation: 3,
                         channel: "somechannel".into(),
                         state: "closed".into(),
-                        detail: None,
+                        code: None,
                     },
                 ],
                 metrics: metrics(7),
@@ -1055,20 +1060,20 @@ mod tests {
 
     #[test]
     fn presence_and_boolean_bytes_inside_events_are_strict() {
-        // One session event with an optional detail: [.. event_count=1][3 gen:u64 channel state detail]
+        // One session event with an optional code: [.. event_count=1][3 gen:u64 channel state code]
         let output = TypedPollOutput {
             events: vec![HubEvent::Session {
                 session_id: session_id(1),
                 generation: 1,
                 channel: "c".into(),
                 state: "s".into(),
-                detail: None,
+                code: None,
             }],
             ..empty_output()
         };
         let good = encode(&output, &PollAuthDelta::Unchanged);
         let last = good.len() - 1;
-        assert_eq!(good[last], 0, "detail is absent");
+        assert_eq!(good[last], 0, "code is absent");
         let mut bad = good.clone();
         bad[last] = 2;
         assert_eq!(decode_poll(&bad).err(), Some(CodecError("opt tag")));
@@ -1320,7 +1325,7 @@ mod tests {
                 generation: 1,
                 channel: long,
                 state: "s".into(),
-                detail: None,
+                code: None,
             }],
             ..empty_output()
         };

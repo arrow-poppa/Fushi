@@ -513,8 +513,8 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           status == LiveChatStatus.loading || status == LiveChatStatus.idle;
       final String message = widget.chat.realtime
           ? (loading
-                ? (widget.chat.statusMessage ?? 'Connecting to live chat…')
-                : 'Connected to live chat — waiting for messages.')
+                ? _noticeText(widget.chat.notice ?? LiveChatNotice.connecting)
+                : t.video_live_chat_waiting)
           : (loading ? t.video_live_chat_loading : t.video_live_chat_empty);
       return _buildHint(cs, message, loading: loading);
     }
@@ -736,12 +736,25 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     );
   }
 
+  /// The wording of a [LiveChatNotice]. The switch is exhaustive: a notice added without its
+  /// text does not compile.
+  String _noticeText(LiveChatNotice notice) => switch (notice) {
+    LiveChatNotice.connecting => t.video_live_chat_connecting,
+    LiveChatNotice.reconnecting => t.video_live_chat_reconnecting,
+    LiveChatNotice.failed => t.video_live_chat_connect_failed,
+    LiveChatNotice.timedOut => t.video_live_chat_timed_out,
+    LiveChatNotice.connectionStopped => t.video_live_chat_stopped,
+    LiveChatNotice.accessRejected => t.video_live_chat_access_rejected,
+    LiveChatNotice.scopeMissing => t.video_live_chat_scope_missing,
+  };
+
   Widget _buildFailed(ColorScheme cs) {
     final String message = widget.chat.realtime
-        ? (widget.chat.statusMessage ?? 'Could not connect to live chat.')
+        ? _noticeText(widget.chat.notice ?? LiveChatNotice.failed)
         : t.video_live_chat_failed;
-    final VoidCallback? onReSignIn =
-        widget.chat.needsReSignIn ? widget.chat.onReSignIn : null;
+    final VoidCallback? onReSignIn = widget.chat.needsReSignIn
+        ? widget.chat.onReSignIn
+        : null;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -767,7 +780,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                     child: FushiFilledButton(
                       key: const ValueKey<String>('video-live-chat-resign-in'),
                       onPressed: onReSignIn,
-                      child: const Text('Sign in again'),
+                      child: Text(t.video_live_chat_sign_in_again),
                     ),
                   ),
                 if (!widget.chat.needsReSignIn)
@@ -788,10 +801,11 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
 
   Widget _buildFailedBanner(ColorScheme cs) {
     final String message = widget.chat.realtime
-        ? (widget.chat.statusMessage ?? 'Could not connect to live chat.')
+        ? _noticeText(widget.chat.notice ?? LiveChatNotice.failed)
         : t.video_live_chat_failed;
-    final VoidCallback? onReSignIn =
-        widget.chat.needsReSignIn ? widget.chat.onReSignIn : null;
+    final VoidCallback? onReSignIn = widget.chat.needsReSignIn
+        ? widget.chat.onReSignIn
+        : null;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
       child: Row(
@@ -809,7 +823,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
             FushiTextButton(
               key: const ValueKey<String>('video-live-chat-resign-in'),
               onPressed: onReSignIn,
-              child: const Text('Sign in again'),
+              child: Text(t.video_live_chat_sign_in_again),
             )
           else
             FushiTextButton(

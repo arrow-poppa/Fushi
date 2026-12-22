@@ -344,7 +344,7 @@ fn rich_output() -> TypedPollOutput {
     hub.push_message(g, "m1", generator.next_message(0), 0);
     hub.push_message(g, "m2", generator.next_message(0), 0);
     hub.push_chat_item(g, "d1", deletion("x1"), 0);
-    hub.push_session(g, "reconnecting", Some("socket closed"), 0);
+    hub.push_session(g, "reconnecting", Some("socket_error"), 0);
     let output = hub.poll_typed(1_000, 64);
     assert!(
         output

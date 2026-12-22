@@ -550,13 +550,13 @@ final class _Ftb1Reader {
         final generation = _u64();
         final channel = _str();
         final state = _str();
-        final detail = _optStr();
+        final code = _optStr();
         return ChatSessionEvent._(
           sessionId: _ftb1SessionId(generation),
           generation: generation,
           channel: channel,
           state: state,
-          detail: detail,
+          code: code,
         );
       case 4:
         final value = _json();

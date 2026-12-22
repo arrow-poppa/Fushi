@@ -123,7 +123,7 @@ String describeEvent(Object event, {bool withTime = true}) =>
         e.generation,
         e.channel,
         e.state,
-        e.detail,
+        e.code,
       ],
       final EndpointHealthEvent e => [
         'health',

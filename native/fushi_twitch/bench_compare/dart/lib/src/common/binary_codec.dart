@@ -206,7 +206,7 @@ PollEvent _event(_Reader r) {
         generation: generation,
         channel: r.str(),
         state: r.str(),
-        detail: r.optStr(),
+        code: r.optStr(),
       );
     case 4:
       return HealthEvent(jsonDecode(r.str()) as Json);

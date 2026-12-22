@@ -10,7 +10,7 @@
 //! Both queues share one sequence counter, so a poll merges them back into arrival order. Time
 //! is always passed in (`now_ms`), which keeps batching and load tests deterministic.
 
-use crate::error::sanitize;
+use crate::error::sanitize_code;
 use crate::notifier::EventNotifier;
 use crate::util::{lock, mono_ms, valid_id};
 use serde::Serialize;
@@ -644,8 +644,10 @@ struct SessionEvent {
     generation: u64,
     channel: String,
     state: String,
-    /// Already passed through [`sanitize`].
-    detail: Option<String>,
+    /// Why the session is in this state, as a code from a closed vocabulary (`left`,
+    /// `unauthorized`, `keepalive_timeout`, ...), never prose: Dart switches on it. Already
+    /// passed through [`sanitize_code`].
+    code: Option<String>,
 }
 
 impl SessionEvent {
@@ -657,8 +659,8 @@ impl SessionEvent {
             "channel": self.channel,
             "state": self.state,
         });
-        if let Some(detail) = &self.detail {
-            value["detail"] = json!(detail);
+        if let Some(code) = &self.code {
+            value["code"] = json!(code);
         }
         value
     }
@@ -806,12 +808,12 @@ impl HubState {
         self.touch_depth();
     }
 
-    fn session_event(&self, generation: u64, state: &str, detail: Option<&str>) -> SessionEvent {
+    fn session_event(&self, generation: u64, state: &str, code: Option<&str>) -> SessionEvent {
         SessionEvent {
             generation,
             channel: self.channel.clone(),
             state: state.to_string(),
-            detail: detail.map(sanitize),
+            code: code.map(sanitize_code),
         }
     }
 
@@ -1067,7 +1069,7 @@ impl EventRenderer for TypedRenderer {
             generation: session.generation,
             channel: session.channel,
             state: session.state,
-            detail: session.detail,
+            code: session.code,
         }
     }
 
@@ -1121,8 +1123,8 @@ pub enum HubEvent {
         generation: u64,
         channel: String,
         state: String,
-        /// Sanitized, like the `detail` of the JSON event.
-        detail: Option<String>,
+        /// Sanitized, like the `code` of the JSON event.
+        code: Option<String>,
     },
     /// The complete wire object, including `"type": "health"`.
     Health(Value),
@@ -1156,7 +1158,7 @@ impl Serialize for HubEvent {
                 channel: &'a str,
                 state: &'a str,
                 #[serde(skip_serializing_if = "Option::is_none")]
-                detail: Option<&'a str>,
+                code: Option<&'a str>,
             },
         }
         match self {
@@ -1191,13 +1193,13 @@ impl Serialize for HubEvent {
                 generation,
                 channel,
                 state,
-                detail,
+                code,
             } => Wire::Session {
                 session_id,
                 generation: *generation,
                 channel,
                 state,
-                detail: detail.as_deref(),
+                code: code.as_deref(),
             }
             .serialize(serializer),
             Self::Health(value) => value.serialize(serializer),
@@ -1369,11 +1371,13 @@ impl EventHub {
         lock(&self.state).active_generation
     }
 
+    /// Queues one session transition. `code` says why, from the closed vocabulary documented on
+    /// `SessionEvent`; the producer in `eventsub.rs` can only pass `&'static str`.
     pub fn push_session(
         &self,
         generation: u64,
         state: &str,
-        detail: Option<&str>,
+        code: Option<&str>,
         now_ms: u64,
     ) -> bool {
         let mut guard = lock(&self.state);
@@ -1382,7 +1386,7 @@ impl EventHub {
             st.metrics.stale_rejected += 1;
             return false;
         }
-        let session = st.session_event(generation, state, detail);
+        let session = st.session_event(generation, state, code);
         let seq = st.seq();
         st.push_retained(Queued {
             seq,
@@ -2524,7 +2528,7 @@ mod tests {
         let last = out.events.last().unwrap();
         assert_eq!(last["type"], "session");
         assert_eq!(last["state"], "closed");
-        assert_eq!(last["detail"], "fatal");
+        assert_eq!(last["code"], "fatal");
         assert_eq!(
             session_states(&out)
                 .iter()
@@ -2643,7 +2647,7 @@ mod tests {
         let closed = out.events.last().unwrap();
         assert_eq!(closed["type"], "session");
         assert_eq!(closed["state"], "closed");
-        assert_eq!(closed["detail"], "left");
+        assert_eq!(closed["code"], "left");
         assert_eq!(closed["sessionId"], "chat-1");
         assert!(
             !out.active,
@@ -2951,8 +2955,8 @@ mod tests {
 
     /// Loads a hub with every event kind the wire format has: rich messages (emotes, native gif,
     /// cheermote, mention, link, badges, reply), Japanese / ZWJ emoji / combining-mark text,
-    /// deletions, clears, a notice, session transitions (one with a token-like detail that
-    /// `sanitize` must cut), a health event, an overflowing retained queue (`resyncRequired`) and
+    /// deletions, clears, a notice, session transitions (one with a token-like code that
+    /// `sanitize_code` must cut), a health event, an overflowing retained queue (`resyncRequired`) and
     /// a terminal `closed`. Both hubs of a parity run get the identical script.
     fn fill_parity_hub(hub: &EventHub, overflow_retained: bool) {
         let g = hub.begin_session("streamer");

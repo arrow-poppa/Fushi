@@ -214,27 +214,19 @@ void main() {
       expect(find.textContaining('2.5M'), findsOneWidget);
       expect(find.text('Tokyo evening walk'), findsOneWidget);
 
-      // Tap live preview -> plays through Task 1 playback chain.
-      await tester.ensureVisible(
-        find.byKey(const ValueKey<String>('twitch-channel-live-preview')),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey<String>('twitch-channel-live-preview')),
-      );
-      await tester.pumpAndSettle();
-      expect(playedChannel, 'creator');
-
-      // Tap Subscribe on Twitch -> opens https://www.twitch.tv/creator externally.
-      await tester.ensureVisible(
-        find.byKey(const ValueKey<String>('twitch-channel-subscribe-button')),
-      );
-      await tester.pumpAndSettle();
+      // Tap Subscribe on Twitch (visible in header at scroll offset 0).
       await tester.tap(
         find.byKey(const ValueKey<String>('twitch-channel-subscribe-button')),
       );
       await tester.pumpAndSettle();
       expect(openedExternal, Uri.parse('https://www.twitch.tv/creator'));
+
+      // Tap live preview -> plays through Task 1 playback chain.
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-channel-live-preview')),
+      );
+      await tester.pumpAndSettle();
+      expect(playedChannel, 'creator');
 
       // Scroll down past the channel header: tab strip stays pinned at top!
       await tester.drag(
@@ -262,10 +254,6 @@ void main() {
       expect(find.text("CreatorLive's streams by category"), findsOneWidget);
 
       // Tap "Show All" on Featured Clips -> switches to Clips tab and loads clips.
-      await tester.ensureVisible(
-        find.byKey(const ValueKey<String>('twitch-featured-clips-show-all')),
-      );
-      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const ValueKey<String>('twitch-featured-clips-show-all')),
       );

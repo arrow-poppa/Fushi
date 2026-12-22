@@ -1160,6 +1160,7 @@ Future<void> playTwitchLive(
         :final fallbackErrorCode,
         :final fallbackHttpStatus,
         :final fallbackDetail,
+        :final fallbackFromTwitch,
         :final noEnabledEndpoint,
       ):
         if (plan.isFallback) {
@@ -1180,6 +1181,7 @@ Future<void> playTwitchLive(
                 noEnabledEndpoint: noEnabledEndpoint,
                 errorCode: fallbackErrorCode,
                 httpStatus: fallbackHttpStatus,
+                fromTwitch: fallbackFromTwitch,
               )
             : null;
         try {

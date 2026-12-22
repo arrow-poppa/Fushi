@@ -1498,10 +1498,27 @@ fn falls_through(error: &TwError) -> bool {
     )
 }
 
+/// The entries (`id:code[:status]`) of the endpoints' failure, one per endpoint that was asked, as
+/// the endpoint resolver wrote them: they are what tells which proxy failed, and how. Only the two
+/// codes whose message is that list are split; any other error (no endpoint is configured, the
+/// target is not a live channel) is one entry of its own, because its message is prose.
+fn proxy_entries(proxies: &TwError) -> Vec<String> {
+    match (proxies.code, proxies.message.as_deref()) {
+        (code::ENDPOINT_FAILED | code::CIRCUIT_OPEN, Some(entries))
+            if !entries.trim().is_empty() =>
+        {
+            entries.split_whitespace().map(str::to_string).collect()
+        }
+        _ => vec![EndpointFailure::new("custom", proxies).to_string()],
+    }
+}
+
 /// The error of an `auto` resolve in which the endpoints and then the direct provider failed.
 /// Dart picks the actionable reason out of the `source:code[:status]` entries (the same shape the
-/// endpoint failures use), so each failed source is one entry, the direct one last. A definitive
-/// answer about the channel itself stands on its own.
+/// endpoint failures use), so every source that failed contributes its own entries: each proxy as
+/// the endpoint resolver reported it, then the direct one last. Folding the proxies into one
+/// `custom:endpoint_failed` entry would drop what Dart reads and make a geoblock by Twitch read
+/// like a proxy's refusal. A definitive answer about the channel itself stands on its own.
 fn merge_failures(proxies: &TwError, direct: TwError) -> TwError {
     if matches!(
         direct.code,
@@ -1509,12 +1526,9 @@ fn merge_failures(proxies: &TwError, direct: TwError) -> TwError {
     ) {
         return direct;
     }
-    let summary = format!(
-        "{} {}",
-        EndpointFailure::new("custom", proxies),
-        EndpointFailure::new("direct", &direct)
-    );
-    let merged = TwError::with_message(code::ENDPOINT_FAILED, &summary);
+    let mut entries = proxy_entries(proxies);
+    entries.push(EndpointFailure::new("direct", &direct).to_string());
+    let merged = TwError::with_message(code::ENDPOINT_FAILED, &entries.join(" "));
     match direct.status.or(proxies.status) {
         Some(status) => merged.status(status),
         None => merged,
@@ -1660,7 +1674,7 @@ impl ResolverHub {
                         source
                             .recovery_metadata
                             .failover_from
-                            .push(EndpointFailure::new("custom", &failure).to_string());
+                            .extend(proxy_entries(&failure));
                         Ok(source)
                     }
                     (Ok(source), None) => Ok(source),
@@ -2885,8 +2899,8 @@ mod tests {
         assert_eq!(source.recovery_metadata.resolver, "direct");
         assert_eq!(
             source.recovery_metadata.failover_from,
-            ["custom:endpoint_failed:500"],
-            "the endpoints' failure is kept, in the shape every failure has"
+            ["e:server_error:500"],
+            "the endpoints' own entries are kept, in the shape every failure has"
         );
         assert_eq!(source.recovery_metadata.attempts, 2);
         assert_eq!(direct.calls(), 1);
@@ -2978,7 +2992,7 @@ mod tests {
         assert_eq!(error.code, code::ENDPOINT_FAILED);
         assert_eq!(
             error.message.as_deref(),
-            Some("custom:endpoint_failed:500 direct:integrity_required")
+            Some("e:server_error:500 direct:integrity_required")
         );
         assert_eq!(error.status, Some(500));
 
@@ -2986,7 +3000,7 @@ mod tests {
         let error = hub.resolve("auto", &live("abc")).await.unwrap_err();
         assert_eq!(
             error.message.as_deref(),
-            Some("custom:endpoint_failed:500 direct:rate_limited:429")
+            Some("e:server_error:500 direct:rate_limited:429")
         );
         assert_eq!(error.status, Some(429), "the direct status is the latest");
 
@@ -2995,6 +3009,72 @@ mod tests {
         let error = hub.resolve("auto", &live("abc")).await.unwrap_err();
         assert_eq!(error.code, code::NOT_FOUND);
         assert_eq!(error.status, Some(404));
+    }
+
+    /// Every proxy that failed keeps its own entry in the merged failure, so Dart can tell a
+    /// geoblock by Twitch (`direct:forbidden`) from a refusal by one of the proxies.
+    #[tokio::test]
+    async fn auto_keeps_each_proxys_entry_and_the_direct_one_apart() {
+        let fetcher = FakeFetcher::new(vec![
+            ("a.example", vec![status(403)]),
+            ("b.example", vec![status(500)]),
+        ]);
+        let hub = ResolverHub::new(
+            fetcher,
+            Arc::new(RequestFilter::new()),
+            Arc::new(EventHub::new(64, 64, 33)),
+        );
+        hub.set_direct_provider(Arc::new(Failing {
+            error: TwError::new(code::FORBIDDEN).status(403),
+        }));
+        hub.set_direct_enabled(true);
+        hub.configure(
+            &json!({
+                "endpoints": [
+                    {"id": "a", "url": "https://a.example", "priority": 1},
+                    {"id": "b", "url": "https://b.example", "priority": 2},
+                ],
+                "policy": {"autoFailover": true, "maxRetries": 0},
+            }),
+            false,
+        )
+        .unwrap();
+        let error = hub.resolve("auto", &live("abc")).await.unwrap_err();
+        assert_eq!(error.code, code::ENDPOINT_FAILED);
+        let message = error.message.as_deref().unwrap_or_default();
+        assert_eq!(
+            message.split_whitespace().collect::<Vec<_>>(),
+            [
+                "a:forbidden:403",
+                "b:server_error:500",
+                "direct:forbidden:403"
+            ],
+            "one entry per source that failed, the direct one last: {message}"
+        );
+        assert!(
+            !message.contains("custom:endpoint_failed"),
+            "the proxies are not folded into one entry"
+        );
+    }
+
+    /// An error that is not a list of entries (its message is prose) is one entry of its own,
+    /// never split into words.
+    #[test]
+    fn a_proxy_error_with_a_prose_message_is_one_entry() {
+        let prose = TwError::with_message(
+            code::UNSUPPORTED_KIND,
+            "custom endpoints resolve live channels only",
+        );
+        assert_eq!(proxy_entries(&prose), ["custom:unsupported_kind"]);
+        let none = TwError::new(code::NO_ENDPOINT);
+        assert_eq!(proxy_entries(&none), ["custom:no_endpoint"]);
+        let open = TwError::with_message(code::CIRCUIT_OPEN, "a:circuit_open b:circuit_open");
+        assert_eq!(proxy_entries(&open), ["a:circuit_open", "b:circuit_open"]);
+        let merged = merge_failures(&prose, TwError::new(code::INTEGRITY_REQUIRED));
+        assert_eq!(
+            merged.message.as_deref(),
+            Some("custom:unsupported_kind direct:integrity_required")
+        );
     }
 
     #[test]

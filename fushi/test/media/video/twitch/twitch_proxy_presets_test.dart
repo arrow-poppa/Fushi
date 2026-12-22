@@ -582,6 +582,72 @@ void main() {
       },
     );
 
+    test(
+      'a failure Twitch reported is worded as Twitch’s, not as a proxy’s',
+      () async {
+        Future<TwitchOfficialEmbedPlaybackPlan> fail(String message) async =>
+            await planTwitchPlayback(
+                  source: TwitchPlaybackSource.automatic,
+                  hasEnabledCustomEndpoint: true,
+                  useInternalApi: true,
+                  resolve: () async => throw TwitchException(
+                    'endpoint_failed',
+                    message: message,
+                  ),
+                )
+                as TwitchOfficialEmbedPlaybackPlan;
+        String notice(TwitchOfficialEmbedPlaybackPlan plan) =>
+            TwitchText.fallbackNotice(
+              customEndpoint: false,
+              noEnabledEndpoint: false,
+              errorCode: plan.fallbackErrorCode,
+              httpStatus: plan.fallbackHttpStatus,
+              fromTwitch: plan.fallbackFromTwitch,
+            );
+
+        // Twitch refused (a geoblock); the proxy only had a server error.
+        final TwitchOfficialEmbedPlaybackPlan twitch = await fail(
+          'a:server_error:500 direct:forbidden:403',
+        );
+        expect(twitch.fallbackErrorCode, 'forbidden');
+        expect(twitch.fallbackHttpStatus, 403);
+        expect(twitch.fallbackFromTwitch, isTrue);
+        expect(notice(twitch), contains('Twitch’s internal API blocked'));
+        expect(notice(twitch), isNot(contains('proxy')));
+
+        // The proxy is the one that refused; Twitch only failed less.
+        final TwitchOfficialEmbedPlaybackPlan proxy = await fail(
+          'a:forbidden:403 direct:server_error:500',
+        );
+        expect(proxy.fallbackErrorCode, 'forbidden');
+        expect(proxy.fallbackFromTwitch, isFalse);
+        expect(notice(proxy), contains('The proxy blocked this request'));
+
+        // Only Twitch's streams were asked, so whatever failed was Twitch's.
+        final TwitchPlaybackPlan alone = await planTwitchPlayback(
+          source: TwitchPlaybackSource.customEndpoint,
+          hasEnabledCustomEndpoint: false,
+          useInternalApi: true,
+          resolve: () async => throw const TwitchException('timeout'),
+        );
+        final TwitchOfficialEmbedPlaybackPlan aloneEmbed =
+            alone as TwitchOfficialEmbedPlaybackPlan;
+        expect(aloneEmbed.fallbackFromTwitch, isTrue);
+        expect(notice(aloneEmbed), contains('Twitch’s internal API timed out'));
+
+        // With the switch off nothing of Twitch's was asked.
+        final TwitchPlaybackPlan proxiesOnly = await planTwitchPlayback(
+          source: TwitchPlaybackSource.automatic,
+          hasEnabledCustomEndpoint: true,
+          resolve: () async => throw const TwitchException('timeout'),
+        );
+        expect(
+          (proxiesOnly as TwitchOfficialEmbedPlaybackPlan).fallbackFromTwitch,
+          isFalse,
+        );
+      },
+    );
+
     test('every failure the core can report has a sentence of its own', () {
       for (final String code in <String>[
         'authorization_required',

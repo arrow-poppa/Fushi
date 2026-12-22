@@ -105,6 +105,7 @@ final class TwitchOfficialEmbedPlaybackPlan extends TwitchPlaybackPlan {
     this.fallbackErrorCode,
     this.fallbackHttpStatus,
     this.fallbackDetail,
+    this.fallbackFromTwitch = false,
     this.noEnabledEndpoint = false,
   });
 
@@ -120,6 +121,11 @@ final class TwitchOfficialEmbedPlaybackPlan extends TwitchPlaybackPlan {
   /// Short value-free diagnostic summary (`endpointId:reason[:status]`), never
   /// carrying URLs, tokens, or response bodies.
   final String? fallbackDetail;
+
+  /// True when the failure that decided [fallbackErrorCode] came from Twitch's
+  /// own internal API (the user's opt-in), not from a proxy or custom endpoint:
+  /// the notice then names Twitch, not the proxy.
+  final bool fallbackFromTwitch;
 
   /// True when custom endpoint mode was selected without any enabled profile.
   final bool noEnabledEndpoint;
@@ -174,43 +180,59 @@ const List<String> _kFailureReasonPriority = <String>[
 ];
 
 final RegExp _kFailureEntryPattern = RegExp(
-  r'^[A-Za-z0-9_.-]+:([a-z_]+)(?::([0-9]{3}))?$',
+  r'^([A-Za-z0-9_.-]+):([a-z_]+)(?::([0-9]{3}))?$',
 );
+
+/// The source name the core gives Twitch's internal API in a failure entry
+/// (`direct:forbidden:403`). The user's endpoints appear under their own ids.
+const String _kDirectSource = 'direct';
+
+/// Reasons only Twitch's internal API can give: with no entry to say where a
+/// failure came from, these still name it.
+const Set<String> _kTwitchOnlyReasons = <String>{
+  'integrity_required',
+  'direct_unavailable',
+  'authorization_required',
+};
 
 /// Extracts the most actionable underlying error code, HTTP status, and
 /// value-free diagnostic summary from a native resolver [TwitchException].
-({String code, int? httpStatus, String? detail}) parseTwitchPlaybackFailure(
-  TwitchException error,
-) {
+///
+/// [fromTwitch] says the reason that was picked is Twitch's own: the `direct`
+/// source reported it (the proxies' entries stay in the same message, so a
+/// geoblock by Twitch is not worded as a proxy's refusal), or it is a reason
+/// only Twitch can give.
+({String code, int? httpStatus, String? detail, bool fromTwitch})
+parseTwitchPlaybackFailure(TwitchException error) {
   String primaryCode = error.code;
   int? httpStatus = error.status;
   final List<String> safeEntries = <String>[];
-  final List<(String, int?)> parsed = <(String, int?)>[];
+  final List<(String, String, int?)> parsed = <(String, String, int?)>[];
   final String? rawMessage = error.message;
   if (rawMessage != null && rawMessage.isNotEmpty) {
     for (final String token in rawMessage.split(RegExp(r'\s+'))) {
       final RegExpMatch? match = _kFailureEntryPattern.firstMatch(token);
       if (match == null) continue;
-      final String reason = match.group(1)!;
+      final String reason = match.group(2)!;
       if (!_kKnownFailureReasons.contains(reason)) continue;
-      final String? statusText = match.group(2);
+      final String? statusText = match.group(3);
       final int? status = statusText == null ? null : int.tryParse(statusText);
       safeEntries.add(token);
-      parsed.add((reason, status));
+      parsed.add((match.group(1)!, reason, status));
     }
   }
   if (primaryCode == 'endpoint_failed' && parsed.isNotEmpty) {
     final Set<String> distinct = <String>{
-      for (final (String reason, int? _) in parsed) reason,
+      for (final (String _, String reason, int? _) in parsed) reason,
     };
     if (distinct.length == 1) {
-      primaryCode = parsed.first.$1;
-      httpStatus ??= parsed.first.$2;
+      primaryCode = parsed.first.$2;
+      httpStatus ??= parsed.first.$3;
     } else {
       for (final String candidate in _kFailureReasonPriority) {
         if (distinct.contains(candidate)) {
           primaryCode = candidate;
-          for (final (String reason, int? status) in parsed) {
+          for (final (String _, String reason, int? status) in parsed) {
             if (reason == candidate && status != null) {
               httpStatus ??= status;
               break;
@@ -229,7 +251,18 @@ final RegExp _kFailureEntryPattern = RegExp(
       : httpStatus != null
       ? '$primaryCode:$httpStatus'
       : primaryCode;
-  return (code: primaryCode, httpStatus: httpStatus, detail: detail);
+  final bool fromTwitch =
+      _kTwitchOnlyReasons.contains(primaryCode) ||
+      parsed.any(
+        ((String, String, int?) entry) =>
+            entry.$1 == _kDirectSource && entry.$2 == primaryCode,
+      );
+  return (
+    code: primaryCode,
+    httpStatus: httpStatus,
+    detail: detail,
+    fromTwitch: fromTwitch,
+  );
 }
 
 /// Decides how to play a live Twitch channel for the active [source].
@@ -270,12 +303,19 @@ Future<TwitchPlaybackPlan> planTwitchPlayback({
     return TwitchLibmpvPlaybackPlan(resolved);
   } on TwitchException catch (error) {
     if (_kNonFallbackErrorCodes.contains(error.code)) rethrow;
-    final ({String code, int? httpStatus, String? detail}) failure =
-        parseTwitchPlaybackFailure(error);
+    final ({String code, int? httpStatus, String? detail, bool fromTwitch})
+    failure = parseTwitchPlaybackFailure(error);
+    // With no proxy in play (custom mode, no enabled profile) Twitch's own
+    // streams were the only source asked, so whatever failed was Twitch's.
+    final bool onlyTwitchAsked =
+        source == TwitchPlaybackSource.customEndpoint &&
+        !hasEnabledCustomEndpoint &&
+        useInternalApi;
     return TwitchOfficialEmbedPlaybackPlan(
       fallbackErrorCode: failure.code,
       fallbackHttpStatus: failure.httpStatus,
       fallbackDetail: failure.detail,
+      fallbackFromTwitch: failure.fromTwitch || onlyTwitchAsked,
     );
   } on Object {
     return const TwitchOfficialEmbedPlaybackPlan(

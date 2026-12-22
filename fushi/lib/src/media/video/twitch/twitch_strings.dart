@@ -290,14 +290,21 @@ abstract final class TwitchText {
   static const String fallbackNoCustomEndpoint =
       'No custom endpoint is enabled — using the official Twitch player.';
 
+  /// The notice shown with the official player after a source failed.
+  /// [fromTwitch] names Twitch's internal API as the one that failed (the
+  /// user's opt-in) instead of the proxy or custom endpoint.
   static String fallbackNotice({
     required bool customEndpoint,
     required bool noEnabledEndpoint,
     String? errorCode,
     int? httpStatus,
+    bool fromTwitch = false,
   }) {
     if (noEnabledEndpoint) return fallbackNoCustomEndpoint;
     final String target = customEndpoint ? 'custom endpoint' : 'proxy';
+    // The failing source as the sentence's subject and as its object.
+    final String subject = fromTwitch ? 'Twitch’s internal API' : 'The $target';
+    final String object = fromTwitch ? 'Twitch’s internal API' : 'the $target';
     return switch (errorCode) {
       'integrity_required' =>
         'Twitch asked for an integrity check on its internal API — using the '
@@ -309,54 +316,53 @@ abstract final class TwitchText {
         'Twitch’s internal API is switched off — using the official Twitch '
             'player.',
       'forbidden' =>
-        'The $target blocked this request (HTTP ${httpStatus ?? 403} — may be '
+        '$subject blocked this request (HTTP ${httpStatus ?? 403} — may be '
             'blocked in your region) — using the official Twitch player.',
-      'timeout' => 'The $target timed out — using the official Twitch player.',
+      'timeout' => '$subject timed out — using the official Twitch player.',
       'network' =>
-        'Network error reaching the $target — using the official Twitch '
-            'player.',
+        'Network error reaching $object — using the official Twitch player.',
       'playlist_invalid' || 'malformed' =>
-        'The $target returned an invalid playlist — using the official Twitch '
+        '$subject returned an invalid playlist — using the official Twitch '
             'player.',
       'server_error' =>
         httpStatus != null
-            ? 'The $target returned a server error (HTTP $httpStatus) — using '
+            ? '$subject returned a server error (HTTP $httpStatus) — using '
                   'the official Twitch player.'
-            : 'The $target returned a server error — using the official Twitch '
+            : '$subject returned a server error — using the official Twitch '
                   'player.',
       'http_status' =>
         httpStatus != null
-            ? 'The $target returned HTTP $httpStatus — using the official '
+            ? '$subject returned HTTP $httpStatus — using the official '
                   'Twitch player.'
-            : 'The $target rejected the request — using the official Twitch '
+            : '$subject rejected the request — using the official Twitch '
                   'player.',
       'rate_limited' =>
-        'The $target rate-limited this request — using the official Twitch '
+        '$subject rate-limited this request — using the official Twitch '
             'player.',
       'response_too_large' =>
-        'The $target returned an oversized response — using the official '
+        '$subject returned an oversized response — using the official '
             'Twitch player.',
       'redirect_blocked' || 'insecure_url' =>
-        'The $target redirected to an unsafe address — using the official '
+        '$subject redirected to an unsafe address — using the official '
             'Twitch player.',
       'circuit_open' =>
-        'The $target is cooling down after failures — using the official '
+        '$subject is cooling down after failures — using the official '
             'Twitch player.',
       'blocked_by_filter' =>
-        'The request filter blocked the $target — using the official Twitch '
+        'The request filter blocked $object — using the official Twitch '
             'player.',
       'not_found' =>
-        'The $target could not find this channel — using the official Twitch '
+        '$subject could not find this channel — using the official Twitch '
             'player.',
       'no_endpoint' =>
         'No $target is configured — using the official Twitch player.',
       'invalid_source' =>
-        'The $target returned an unusable stream — using the official Twitch '
+        '$subject returned an unusable stream — using the official Twitch '
             'player.',
       'configuration_required' =>
         'Restart Twitch in settings to apply changes — using the official '
             'Twitch player.',
-      _ => 'The $target is unavailable — using the official Twitch player.',
+      _ => '$subject is unavailable — using the official Twitch player.',
     };
   }
 

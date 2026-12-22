@@ -368,7 +368,8 @@ import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
-import 'package:fushi_twitch/fushi_twitch.dart' show TwitchClient;
+import 'package:fushi_twitch/fushi_twitch.dart'
+    show ResolvedPlaybackSource, TwitchClient;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';

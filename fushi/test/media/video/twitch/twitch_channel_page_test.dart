@@ -245,10 +245,12 @@ void main() {
       await tester.scrollUntilVisible(
         find.text("CreatorLive's streams by category"),
         250,
-        scrollable: find.descendant(
-          of: find.byKey(const ValueKey<String>('twitch-channel-scroll')),
-          matching: find.byType(Scrollable),
-        ).first,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const ValueKey<String>('twitch-channel-scroll')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
       );
       await tester.pumpAndSettle();
       expect(find.text("CreatorLive's streams by category"), findsOneWidget);
@@ -339,142 +341,144 @@ void main() {
     },
   );
 
-  testWidgets('follow button calls core, handles Helix unsupported error, and prompts on missing scope', (
-    WidgetTester tester,
-  ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+  testWidgets(
+    'follow button calls core, handles Helix unsupported error, and prompts on missing scope',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
 
-    // 1. Core follow/unfollow succeeds.
-    final _FakeChannelDataSource okDs = _FakeChannelDataSource(
-      pageData: _liveData(following: false),
-    );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TwitchChannelPage(
-          gate: () => true,
-          login: 'creator',
-          dataSource: okDs,
-          onPlayLive: (_, _, _) async {},
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('Follow'), findsOneWidget);
-    await tester.tap(
-      find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
-    );
-    await tester.pumpAndSettle();
-    expect(okDs.followCalls, 1);
-    expect(find.text('Following'), findsOneWidget);
-    await tester.tap(
-      find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
-    );
-    await tester.pumpAndSettle();
-    expect(okDs.unfollowCalls, 1);
-    expect(find.text('Follow'), findsOneWidget);
-
-    // 2. Helix unsupported_by_helix_api surfaces notice with Open Twitch link.
-    final _FakeChannelDataSource unsupportedDs = _FakeChannelDataSource(
-      pageData: _liveData(following: false),
-      followError: const TwitchException('unsupported_by_helix_api'),
-    );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TwitchChannelPage(
-          gate: () => true,
-          login: 'creator',
-          dataSource: unsupportedDs,
-          onPlayLive: (_, _, _) async {},
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
-    );
-    await tester.pumpAndSettle();
-    expect(unsupportedDs.followCalls, 1);
-    expect(
-      find.byKey(const ValueKey<String>('twitch-channel-action-notice')),
-      findsOneWidget,
-    );
-    expect(find.text(TwitchText.feedOpenTwitch), findsOneWidget);
-
-    // 3. Missing scope asks for re-sign-in without calling follow.
-    int settingsOpened = 0;
-    final _FakeChannelDataSource noScopeDs = _FakeChannelDataSource(
-      pageData: _liveData(followScopeMissing: true),
-      hasFollowScope: false,
-    );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TwitchChannelPage(
-          gate: () => true,
-          login: 'creator',
-          dataSource: noScopeDs,
-          onPlayLive: (_, _, _) async {},
-          onOpenSettings: () => settingsOpened++,
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
-    );
-    await tester.pumpAndSettle();
-    expect(noScopeDs.followCalls, 0);
-    expect(find.textContaining('Sign in again'), findsOneWidget);
-    await tester.tap(find.text(TwitchText.feedSettings));
-    await tester.pumpAndSettle();
-    expect(settingsOpened, 1);
-  });
-
-  testWidgets('session ended state and compact player channel header work cleanly', (
-    WidgetTester tester,
-  ) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TwitchChannelPage(
-          gate: () => true,
-          login: 'creator',
-          dataSource: _FakeChannelDataSource(pageData: _liveData()),
-          onPlayLive: (_, _, _) async {},
-          isSessionActive: () => false,
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(
-      find.text('Session ended. Return to Twitch to sign in.'),
-      findsOneWidget,
-    );
-
-    int tapped = 0;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: TwitchPlayerChannelHeader(
-            info: const TwitchPlayerChannelInfo(
-              login: 'creator',
-              displayName: 'CreatorLive',
-              title: 'Tokyo evening walk',
-              category: 'IRL',
-              viewerCount: 4900,
-              isPartner: true,
-            ),
-            onTap: () => tapped++,
+      // 1. Core follow/unfollow succeeds.
+      final _FakeChannelDataSource okDs = _FakeChannelDataSource(
+        pageData: _liveData(following: false),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TwitchChannelPage(
+            gate: () => true,
+            login: 'creator',
+            dataSource: okDs,
+            onPlayLive: (_, _, _) async {},
           ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('CreatorLive'), findsOneWidget);
-    expect(find.textContaining('4.9K viewers'), findsOneWidget);
-    await tester.tap(
-      find.byKey(const ValueKey<String>('twitch-player-channel-header')),
-    );
-    expect(tapped, 1);
-  });
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Follow'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
+      );
+      await tester.pumpAndSettle();
+      expect(okDs.followCalls, 1);
+      expect(find.text('Following'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
+      );
+      await tester.pumpAndSettle();
+      expect(okDs.unfollowCalls, 1);
+      expect(find.text('Follow'), findsOneWidget);
+
+      // 2. Helix unsupported_by_helix_api surfaces notice with Open Twitch link.
+      final _FakeChannelDataSource unsupportedDs = _FakeChannelDataSource(
+        pageData: _liveData(following: false),
+        followError: const TwitchException('unsupported_by_helix_api'),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TwitchChannelPage(
+            gate: () => true,
+            login: 'creator',
+            dataSource: unsupportedDs,
+            onPlayLive: (_, _, _) async {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
+      );
+      await tester.pumpAndSettle();
+      expect(unsupportedDs.followCalls, 1);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-channel-action-notice')),
+        findsOneWidget,
+      );
+      expect(find.text(TwitchText.feedOpenTwitch), findsOneWidget);
+
+      // 3. Missing scope asks for re-sign-in without calling follow.
+      int settingsOpened = 0;
+      final _FakeChannelDataSource noScopeDs = _FakeChannelDataSource(
+        pageData: _liveData(followScopeMissing: true),
+        hasFollowScope: false,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TwitchChannelPage(
+            gate: () => true,
+            login: 'creator',
+            dataSource: noScopeDs,
+            onPlayLive: (_, _, _) async {},
+            onOpenSettings: () => settingsOpened++,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-channel-follow-button')),
+      );
+      await tester.pumpAndSettle();
+      expect(noScopeDs.followCalls, 0);
+      expect(find.textContaining('Sign in again'), findsOneWidget);
+      await tester.tap(find.text(TwitchText.feedSettings));
+      await tester.pumpAndSettle();
+      expect(settingsOpened, 1);
+    },
+  );
+
+  testWidgets(
+    'session ended state and compact player channel header work cleanly',
+    (WidgetTester tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TwitchChannelPage(
+            gate: () => true,
+            login: 'creator',
+            dataSource: _FakeChannelDataSource(pageData: _liveData()),
+            onPlayLive: (_, _, _) async {},
+            isSessionActive: () => false,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Session ended. Return to Twitch to sign in.'),
+        findsOneWidget,
+      );
+
+      int tapped = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TwitchPlayerChannelHeader(
+              info: const TwitchPlayerChannelInfo(
+                login: 'creator',
+                displayName: 'CreatorLive',
+                title: 'Tokyo evening walk',
+                category: 'IRL',
+                viewerCount: 4900,
+                isPartner: true,
+              ),
+              onTap: () => tapped++,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('CreatorLive'), findsOneWidget);
+      expect(find.textContaining('4.9K viewers'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-player-channel-header')),
+      );
+      expect(tapped, 1);
+    },
+  );
 }

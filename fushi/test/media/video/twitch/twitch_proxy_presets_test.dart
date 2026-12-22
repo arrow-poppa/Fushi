@@ -51,7 +51,11 @@ void main() {
             isEmpty,
             reason: '${preset.id} must satisfy native endpoint rules',
           );
-          expect(profile.headers, isEmpty, reason: 'no auth headers or cookies');
+          expect(
+            profile.headers,
+            isEmpty,
+            reason: 'no auth headers or cookies',
+          );
           expect(profile.enabled, isTrue);
           expect(preset.baseUrl, startsWith('https://'));
           expect(preset.baseUrl, isNot(contains('rhhhhhhh.live')));
@@ -64,98 +68,113 @@ void main() {
       },
     );
 
-    test('expands bare base URLs identically to Rust CustomEndpointResolver', () {
-      final TwitchProxyPreset eu = twitchProxyPresetById('preset.luminous_eu')!;
-      expect(
-        twitchProxyPresetRequestUrl(eu, '  My_Channel99  '),
-        'https://eu.luminous.dev/live/my_channel99'
-        '?allow_source=true&allow_audio_only=true&fast_bread=true',
-      );
-      final TwitchProxyPreset na = twitchProxyPresetById('preset.pp_na')!;
-      expect(
-        twitchProxyPresetRequestUrl(na, 'testchannel'),
-        'https://lb-na.cdn-perfprod.com/live/testchannel'
-        '?allow_source=true&allow_audio_only=true&fast_bread=true',
-      );
-      expect(twitchProxyPresetRequestUrl(eu, ''), isNull);
-      expect(twitchProxyPresetRequestUrl(eu, '../etc'), isNull);
-      expect(twitchProxyPresetRequestUrl(eu, 'bad channel'), isNull);
-    });
+    test(
+      'expands bare base URLs identically to Rust CustomEndpointResolver',
+      () {
+        final TwitchProxyPreset eu = twitchProxyPresetById(
+          'preset.luminous_eu',
+        )!;
+        expect(
+          twitchProxyPresetRequestUrl(eu, '  My_Channel99  '),
+          'https://eu.luminous.dev/live/my_channel99'
+          '?allow_source=true&allow_audio_only=true&fast_bread=true',
+        );
+        final TwitchProxyPreset na = twitchProxyPresetById('preset.pp_na')!;
+        expect(
+          twitchProxyPresetRequestUrl(na, 'testchannel'),
+          'https://lb-na.cdn-perfprod.com/live/testchannel'
+          '?allow_source=true&allow_audio_only=true&fast_bread=true',
+        );
+        expect(twitchProxyPresetRequestUrl(eu, ''), isNull);
+        expect(twitchProxyPresetRequestUrl(eu, '../etc'), isNull);
+        expect(twitchProxyPresetRequestUrl(eu, 'bad channel'), isNull);
+      },
+    );
   });
 
   group('official embed URI & navigation policy', () {
-    test('builds clean player.twitch.tv embed URI with parent and no tokens', () {
-      final Uri? uri = twitchOfficialEmbedUri('  Some_Channel  ');
-      expect(uri, isNotNull);
-      expect(uri!.scheme, 'https');
-      expect(uri.host, 'player.twitch.tv');
-      expect(uri.queryParameters['channel'], 'some_channel');
-      expect(uri.queryParameters['muted'], 'false');
-      expect(uri.queryParameters['parent'], kTwitchOfficialEmbedParent);
-      expect(uri.queryParameters.keys, <String>['channel', 'muted', 'parent']);
-      expect(twitchOfficialEmbedUri(''), isNull);
-      expect(twitchOfficialEmbedUri('bad/channel'), isNull);
+    test(
+      'builds clean player.twitch.tv embed URI with parent and no tokens',
+      () {
+        final Uri? uri = twitchOfficialEmbedUri('  Some_Channel  ');
+        expect(uri, isNotNull);
+        expect(uri!.scheme, 'https');
+        expect(uri.host, 'player.twitch.tv');
+        expect(uri.queryParameters['channel'], 'some_channel');
+        expect(uri.queryParameters['muted'], 'false');
+        expect(uri.queryParameters['parent'], kTwitchOfficialEmbedParent);
+        expect(uri.queryParameters.keys, <String>[
+          'channel',
+          'muted',
+          'parent',
+        ]);
+        expect(twitchOfficialEmbedUri(''), isNull);
+        expect(twitchOfficialEmbedUri('bad/channel'), isNull);
 
-      final Uri? vod = twitchOfficialVodEmbedUri('223456789');
-      expect(vod, isNotNull);
-      expect(vod!.host, 'player.twitch.tv');
-      expect(vod.queryParameters['video'], '223456789');
-      expect(vod.queryParameters['parent'], kTwitchOfficialEmbedParent);
-      expect(twitchOfficialVodEmbedUri('not-a-number'), isNull);
+        final Uri? vod = twitchOfficialVodEmbedUri('223456789');
+        expect(vod, isNotNull);
+        expect(vod!.host, 'player.twitch.tv');
+        expect(vod.queryParameters['video'], '223456789');
+        expect(vod.queryParameters['parent'], kTwitchOfficialEmbedParent);
+        expect(twitchOfficialVodEmbedUri('not-a-number'), isNull);
 
-      final Uri? clip = twitchOfficialClipEmbedUri('BestMomentClip-123_ab');
-      expect(clip, isNotNull);
-      expect(clip!.host, 'clips.twitch.tv');
-      expect(clip.path, '/embed');
-      expect(clip.queryParameters['clip'], 'BestMomentClip-123_ab');
-      expect(clip.queryParameters['parent'], kTwitchOfficialEmbedParent);
-      expect(twitchOfficialClipEmbedUri('bad/clip'), isNull);
-    });
+        final Uri? clip = twitchOfficialClipEmbedUri('BestMomentClip-123_ab');
+        expect(clip, isNotNull);
+        expect(clip!.host, 'clips.twitch.tv');
+        expect(clip.path, '/embed');
+        expect(clip.queryParameters['clip'], 'BestMomentClip-123_ab');
+        expect(clip.queryParameters['parent'], kTwitchOfficialEmbedParent);
+        expect(twitchOfficialClipEmbedUri('bad/clip'), isNull);
+      },
+    );
 
-    test('confines top-level navigation to player.twitch.tv and clips.twitch.tv and allows subframes', () {
-      expect(
-        twitchOfficialEmbedAllowsNavigation(
-          Uri.parse('https://player.twitch.tv/?channel=demo&parent=fushi'),
-          isForMainFrame: true,
-        ),
-        isTrue,
-      );
-      expect(
-        twitchOfficialEmbedAllowsNavigation(
-          Uri.parse('https://clips.twitch.tv/embed?clip=Slug&parent=fushi'),
-          isForMainFrame: true,
-        ),
-        isTrue,
-      );
-      expect(
-        twitchOfficialEmbedAllowsNavigation(
-          Uri.parse('about:blank'),
-          isForMainFrame: true,
-        ),
-        isTrue,
-      );
-      expect(
-        twitchOfficialEmbedAllowsNavigation(
-          Uri.parse('https://www.twitch.tv/demo'),
-          isForMainFrame: true,
-        ),
-        isFalse,
-      );
-      expect(
-        twitchOfficialEmbedAllowsNavigation(
-          Uri.parse('http://player.twitch.tv/?channel=demo'),
-          isForMainFrame: true,
-        ),
-        isFalse,
-      );
-      expect(
-        twitchOfficialEmbedAllowsNavigation(
-          Uri.parse('https://static.twitchcdn.net/script.js'),
-          isForMainFrame: false,
-        ),
-        isTrue,
-      );
-    });
+    test(
+      'confines top-level navigation to player.twitch.tv and clips.twitch.tv and allows subframes',
+      () {
+        expect(
+          twitchOfficialEmbedAllowsNavigation(
+            Uri.parse('https://player.twitch.tv/?channel=demo&parent=fushi'),
+            isForMainFrame: true,
+          ),
+          isTrue,
+        );
+        expect(
+          twitchOfficialEmbedAllowsNavigation(
+            Uri.parse('https://clips.twitch.tv/embed?clip=Slug&parent=fushi'),
+            isForMainFrame: true,
+          ),
+          isTrue,
+        );
+        expect(
+          twitchOfficialEmbedAllowsNavigation(
+            Uri.parse('about:blank'),
+            isForMainFrame: true,
+          ),
+          isTrue,
+        );
+        expect(
+          twitchOfficialEmbedAllowsNavigation(
+            Uri.parse('https://www.twitch.tv/demo'),
+            isForMainFrame: true,
+          ),
+          isFalse,
+        );
+        expect(
+          twitchOfficialEmbedAllowsNavigation(
+            Uri.parse('http://player.twitch.tv/?channel=demo'),
+            isForMainFrame: true,
+          ),
+          isFalse,
+        );
+        expect(
+          twitchOfficialEmbedAllowsNavigation(
+            Uri.parse('https://static.twitchcdn.net/script.js'),
+            isForMainFrame: false,
+          ),
+          isTrue,
+        );
+      },
+    );
   });
 
   group('playback planning and fallback', () {
@@ -288,28 +307,31 @@ void main() {
       },
     );
 
-    test('cancellation and invalid_channel are rethrown instead of opening embed', () async {
-      for (final String code in <String>[
-        'cancelled',
-        'closed',
-        'invalid_channel',
-      ]) {
-        await expectLater(
-          planTwitchPlayback(
-            source: TwitchPlaybackSource.proxyPreset,
-            hasEnabledCustomEndpoint: true,
-            resolve: () async => throw TwitchException(code),
-          ),
-          throwsA(
-            isA<TwitchException>().having(
-              (TwitchException e) => e.code,
-              'code',
-              code,
+    test(
+      'cancellation and invalid_channel are rethrown instead of opening embed',
+      () async {
+        for (final String code in <String>[
+          'cancelled',
+          'closed',
+          'invalid_channel',
+        ]) {
+          await expectLater(
+            planTwitchPlayback(
+              source: TwitchPlaybackSource.proxyPreset,
+              hasEnabledCustomEndpoint: true,
+              resolve: () async => throw TwitchException(code),
             ),
-          ),
-        );
-      }
-    });
+            throwsA(
+              isA<TwitchException>().having(
+                (TwitchException e) => e.code,
+                'code',
+                code,
+              ),
+            ),
+          );
+        }
+      },
+    );
 
     test(
       'extracts specific endpoint failure reasons and HTTP status from endpoint_failed',

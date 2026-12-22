@@ -2093,10 +2093,7 @@ final class _Twitch {
       if (!_authorized(seen)) return _unauthorized(response);
       return _reply(response, 200, {
         'data': [
-          {
-            'broadcaster_id': '100',
-            'followed_at': '2024-05-01T00:00:00Z',
-          },
+          {'broadcaster_id': '100', 'followed_at': '2024-05-01T00:00:00Z'},
         ],
       });
     };
@@ -2141,8 +2138,7 @@ final class _Twitch {
             'language': 'en',
             'title': 'Big moment',
             'view_count': 5500,
-            'thumbnail_url':
-                'https://clips-media-assets2.twitch.tv/clip1.jpg',
+            'thumbnail_url': 'https://clips-media-assets2.twitch.tv/clip1.jpg',
             'duration': 28.0,
             'is_featured': true,
           },

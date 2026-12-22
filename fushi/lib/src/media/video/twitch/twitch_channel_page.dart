@@ -56,8 +56,7 @@ final class ClientTwitchChannelDataSource implements TwitchChannelDataSource {
 
   @override
   bool get hasFollowScope =>
-      client.authenticated &&
-      client.auth.scopes.contains('user:read:follows');
+      client.authenticated && client.auth.scopes.contains('user:read:follows');
 
   @override
   Future<TwitchChannelPageData> loadChannelPage(String login) =>
@@ -458,7 +457,9 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Text(_loadError ?? TwitchText.errorFor(TwitchText.unexpected)),
+                  Text(
+                    _loadError ?? TwitchText.errorFor(TwitchText.unexpected),
+                  ),
                   const SizedBox(height: 12),
                   FushiFilledButton(
                     onPressed: _loadPage,
@@ -473,7 +474,8 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
     }
 
     final double topInset =
-        MediaQuery.paddingOf(context).top + FushiFloatingChromeInset.of(context);
+        MediaQuery.paddingOf(context).top +
+        FushiFloatingChromeInset.of(context);
     final double bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return Scaffold(
@@ -577,7 +579,8 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
                     fontWeight: FontWeight.w700,
                   ),
                 ),
-                if ((stream?.title ?? data.channel.title).isNotEmpty) ...<Widget>[
+                if ((stream?.title ?? data.channel.title)
+                    .isNotEmpty) ...<Widget>[
                   const SizedBox(height: 2),
                   Text(
                     stream?.title ?? data.channel.title,

@@ -143,26 +143,32 @@ void main() {
           lessThanOrEqualTo(kTwitchMaxFeedLanguages),
         );
         // First-run default (no stored key) preselects nothing ("All languages").
-        expect(decodeTwitchPrefs(const <String, String?>{}).feedLanguages, isEmpty);
+        expect(
+          decodeTwitchPrefs(const <String, String?>{}).feedLanguages,
+          isEmpty,
+        );
       },
     );
 
-    test('allowed matches empty, exact codes, and base-tag regional variants', () {
-      expect(twitchLanguageAllowed(const <String>[], 'fr'), isTrue);
-      expect(twitchLanguageAllowed(const <String>[], ''), isTrue);
-      expect(twitchLanguageAllowed(const <String>['fr', 'de'], 'FR'), isTrue);
-      expect(twitchLanguageAllowed(const <String>['fr'], 'en'), isFalse);
-      expect(twitchLanguageAllowed(const <String>['zh'], 'zh-hk'), isTrue);
-      expect(twitchLanguageAllowed(const <String>['zh-hk'], 'zh-hk'), isTrue);
-      expect(twitchLanguageAllowed(const <String>['zh-hk'], 'zh'), isFalse);
-      expect(twitchLanguageAllowed(const <String>['asl'], 'ASL'), isTrue);
-      expect(twitchLanguageAllowed(const <String>['other'], 'other'), isTrue);
-      expect(twitchLanguageAllowed(const <String>['en'], ''), isFalse);
-      expect(twitchLanguageName('el'), 'Greek');
-      expect(twitchLanguageName('zh-hk'), 'Chinese (Hong Kong)');
-      expect(twitchLanguageName('asl'), 'American Sign Language');
-      expect(twitchLanguageName('zz'), 'zz');
-    });
+    test(
+      'allowed matches empty, exact codes, and base-tag regional variants',
+      () {
+        expect(twitchLanguageAllowed(const <String>[], 'fr'), isTrue);
+        expect(twitchLanguageAllowed(const <String>[], ''), isTrue);
+        expect(twitchLanguageAllowed(const <String>['fr', 'de'], 'FR'), isTrue);
+        expect(twitchLanguageAllowed(const <String>['fr'], 'en'), isFalse);
+        expect(twitchLanguageAllowed(const <String>['zh'], 'zh-hk'), isTrue);
+        expect(twitchLanguageAllowed(const <String>['zh-hk'], 'zh-hk'), isTrue);
+        expect(twitchLanguageAllowed(const <String>['zh-hk'], 'zh'), isFalse);
+        expect(twitchLanguageAllowed(const <String>['asl'], 'ASL'), isTrue);
+        expect(twitchLanguageAllowed(const <String>['other'], 'other'), isTrue);
+        expect(twitchLanguageAllowed(const <String>['en'], ''), isFalse);
+        expect(twitchLanguageName('el'), 'Greek');
+        expect(twitchLanguageName('zh-hk'), 'Chinese (Hong Kong)');
+        expect(twitchLanguageName('asl'), 'American Sign Language');
+        expect(twitchLanguageName('zz'), 'zz');
+      },
+    );
 
     test('summary and search query match English, native names, and codes', () {
       expect(twitchLanguageFilterSummary(const <String>[]), 'All languages');

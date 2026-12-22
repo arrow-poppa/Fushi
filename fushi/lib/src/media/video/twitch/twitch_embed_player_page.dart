@@ -56,11 +56,7 @@ typedef TwitchEmbedChatLookup =
 
 /// Compact Twitch-style channel bar that opens the channel page on tap.
 class TwitchPlayerChannelHeader extends StatelessWidget {
-  const TwitchPlayerChannelHeader({
-    super.key,
-    required this.info,
-    this.onTap,
-  });
+  const TwitchPlayerChannelHeader({super.key, required this.info, this.onTap});
 
   final TwitchPlayerChannelInfo info;
   final VoidCallback? onTap;
@@ -443,9 +439,8 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
       key: const ValueKey<String>('twitch-embed-live-chat'),
       chat: chat,
       onLookup: _handleChatLookup,
-      onSelection:
-          (LiveChatEntry message, int start, int end, Rect rect) =>
-              _handleChatLookup(message, start, rect, end: end),
+      onSelection: (LiveChatEntry message, int start, int end, Rect rect) =>
+          _handleChatLookup(message, start, rect, end: end),
       colorScheme: colorScheme,
       width: width,
       safeAreaInsets: safeInsets,

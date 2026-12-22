@@ -468,12 +468,7 @@ class TwitchFeedTabs extends StatelessWidget {
 }
 
 typedef _Play =
-    Future<void> Function(
-      BuildContext,
-      String, [
-      TwitchStream?,
-      TwitchUser?,
-    ]);
+    Future<void> Function(BuildContext, String, [TwitchStream?, TwitchUser?]);
 
 class _Catalog extends StatefulWidget {
   const _Catalog({
@@ -765,81 +760,85 @@ class _TwitchClipsListState extends State<TwitchClipsList> {
   Widget build(BuildContext context) =>
       FutureBuilder<TwitchPage<TwitchCategory>>(
         future: _categories,
-        builder: (BuildContext context, AsyncSnapshot<TwitchPage<TwitchCategory>> snapshot) {
-          if (snapshot.hasError) {
-            return CustomScrollView(
-              slivers: <Widget>[
-                ...widget.headerSlivers,
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Center(
-                    child: FushiTextButton(
-                      onPressed: () =>
-                          setState(() => _categories = widget.categories()),
-                      child: const Text('Retry'),
+        builder:
+            (
+              BuildContext context,
+              AsyncSnapshot<TwitchPage<TwitchCategory>> snapshot,
+            ) {
+              if (snapshot.hasError) {
+                return CustomScrollView(
+                  slivers: <Widget>[
+                    ...widget.headerSlivers,
+                    SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(
+                        child: FushiTextButton(
+                          onPressed: () =>
+                              setState(() => _categories = widget.categories()),
+                          child: const Text('Retry'),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              }
+              final List<TwitchCategory>? games = snapshot.data?.items;
+              if (games == null) {
+                return CustomScrollView(
+                  slivers: <Widget>[
+                    ...widget.headerSlivers,
+                    SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(child: adaptiveIndicator(context: context)),
+                    ),
+                  ],
+                );
+              }
+              if (games.isEmpty) {
+                return CustomScrollView(
+                  slivers: <Widget>[
+                    ...widget.headerSlivers,
+                    const SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(child: Text('No categories available.')),
+                    ),
+                  ],
+                );
+              }
+              final String id = _selected ?? games.first.id;
+              return _Paged<TwitchClip>(
+                key: ValueKey<String>(id),
+                horizontalPadding: 12,
+                headerSlivers: <Widget>[
+                  ...widget.headerSlivers,
+                  SliverToBoxAdapter(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          for (final TwitchCategory game in games)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 6),
+                              child: FushiFilterChip(
+                                label: Text(game.name),
+                                selected: id == game.id,
+                                onSelected: (bool _) =>
+                                    setState(() => _selected = game.id),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-              ],
-            );
-          }
-          final List<TwitchCategory>? games = snapshot.data?.items;
-          if (games == null) {
-            return CustomScrollView(
-              slivers: <Widget>[
-                ...widget.headerSlivers,
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Center(child: adaptiveIndicator(context: context)),
-                ),
-              ],
-            );
-          }
-          if (games.isEmpty) {
-            return CustomScrollView(
-              slivers: <Widget>[
-                ...widget.headerSlivers,
-                const SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Center(child: Text('No categories available.')),
-                ),
-              ],
-            );
-          }
-          final String id = _selected ?? games.first.id;
-          return _Paged<TwitchClip>(
-            key: ValueKey<String>(id),
-            horizontalPadding: 12,
-            headerSlivers: <Widget>[
-              ...widget.headerSlivers,
-              SliverToBoxAdapter(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 4,
-                  ),
-                  child: Row(
-                    children: <Widget>[
-                      for (final TwitchCategory game in games)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: FushiFilterChip(
-                            label: Text(game.name),
-                            selected: id == game.id,
-                            onSelected: (bool _) =>
-                                setState(() => _selected = game.id),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-            fetch: (String? cursor) => widget.clips(id, cursor),
-            item: _clipLink,
-          );
-        },
+                ],
+                fetch: (String? cursor) => widget.clips(id, cursor),
+                item: _clipLink,
+              );
+            },
       );
 }
 

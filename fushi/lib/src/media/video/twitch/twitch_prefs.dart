@@ -258,10 +258,7 @@ TwitchPrefsData decodeTwitchPrefs(
       ),
     ),
     lastWorkingProxyPresetId: sanitizeOptionalTwitchProxyPresetId(
-      decodeTwitchString(
-        raw[kTwitchLastWorkingProxyPresetKey],
-        fallback: '',
-      ),
+      decodeTwitchString(raw[kTwitchLastWorkingProxyPresetKey], fallback: ''),
     ),
     latencyProfile: sanitizeTwitchLatencyProfile(
       decodeTwitchString(
@@ -489,10 +486,7 @@ class TwitchPrefsStore extends ChangeNotifier {
     if (!_loaded) return load().then((_) => setLastWorkingProxyPresetId(next));
     if (next == _data.lastWorkingProxyPresetId) return Future<void>.value();
     _data = _copy(lastWorkingProxyPresetId: next);
-    return _changed(
-      kTwitchLastWorkingProxyPresetKey,
-      encodeTwitchString(next),
-    );
+    return _changed(kTwitchLastWorkingProxyPresetKey, encodeTwitchString(next));
   }
 
   Future<void> setLatencyProfile(String value) {

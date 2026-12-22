@@ -233,8 +233,7 @@ abstract final class TwitchText {
       'forbidden' =>
         'The $target blocked this request (HTTP ${httpStatus ?? 403} — may be '
             'blocked in your region) — using the official Twitch player.',
-      'timeout' =>
-        'The $target timed out — using the official Twitch player.',
+      'timeout' => 'The $target timed out — using the official Twitch player.',
       'network' =>
         'Network error reaching the $target — using the official Twitch '
             'player.',

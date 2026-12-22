@@ -91,11 +91,7 @@ class TwitchLanguageFilterButton extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    FushiIcon(
-                      FushiIcons.language,
-                      size: 15,
-                      color: foreground,
-                    ),
+                    FushiIcon(FushiIcons.language, size: 15, color: foreground),
                     const SizedBox(width: 5),
                     Flexible(
                       child: Text(
@@ -168,10 +164,7 @@ class TwitchActiveLanguageChips extends StatelessWidget {
               onPressed: onClearAll,
               borderRadius: BorderRadius.circular(16),
               child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 5,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 child: Text(
                   TwitchText.feedLanguagesClearAll,
                   style: theme.textTheme.labelMedium?.copyWith(
@@ -332,193 +325,193 @@ class _TwitchLanguagePickerSheetState extends State<TwitchLanguagePickerSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 8, 8),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Row(
-                      children: <Widget>[
-                        Flexible(
-                          child: Text(
-                            TwitchText.feedLanguagesSheetTitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              color: palette.textPrimary,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                        if (_draft.isNotEmpty) ...<Widget>[
-                          const SizedBox(width: 8),
-                          DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: palette.accentSubtle,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 2,
-                              ),
-                              child: Text(
-                                TwitchText.feedLanguagesSelectedCount(
-                                  _draft.length,
-                                ),
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: palette.accentText,
-                                  fontWeight: FontWeight.w700,
-                                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 8, 8),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Row(
+                        children: <Widget>[
+                          Flexible(
+                            child: Text(
+                              TwitchText.feedLanguagesSheetTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                color: palette.textPrimary,
+                                fontWeight: FontWeight.w700,
                               ),
                             ),
                           ),
+                          if (_draft.isNotEmpty) ...<Widget>[
+                            const SizedBox(width: 8),
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: palette.accentSubtle,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                child: Text(
+                                  TwitchText.feedLanguagesSelectedCount(
+                                    _draft.length,
+                                  ),
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: palette.accentText,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
-                      ],
-                    ),
-                  ),
-                  if (widget.onClose != null)
-                    FushiIconButtonControl(
-                      tooltip: TwitchText.feedLanguagesClose,
-                      onPressed: widget.onClose,
-                      icon: FushiIcon(
-                        FushiIcons.close,
-                        color: palette.textSecondary,
                       ),
                     ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-              child: FushiTextFieldControl(
-                key: const ValueKey<String>('twitch-language-search'),
-                controller: _search,
-                textInputAction: TextInputAction.search,
-                onChanged: (String value) => setState(() => _query = value),
-                decoration: InputDecoration(
-                  hintText: TwitchText.feedLanguagesSearchHint,
-                  isDense: true,
-                  prefixIcon: FushiIcon(
-                    FushiIcons.search,
-                    size: 18,
-                    color: palette.textSecondary,
-                  ),
-                  suffixIcon: _query.isEmpty
-                      ? null
-                      : FushiIconButtonControl(
-                          tooltip: TwitchText.feedLanguagesClear,
-                          onPressed: () {
-                            _search.clear();
-                            setState(() => _query = '');
-                          },
-                          icon: FushiIcon(
-                            FushiIcons.close,
-                            size: 18,
-                            color: palette.textSecondary,
-                          ),
+                    if (widget.onClose != null)
+                      FushiIconButtonControl(
+                        tooltip: TwitchText.feedLanguagesClose,
+                        onPressed: widget.onClose,
+                        icon: FushiIcon(
+                          FushiIcons.close,
+                          color: palette.textSecondary,
                         ),
+                      ),
+                  ],
                 ),
               ),
-            ),
-            ColoredBox(
-              color: palette.border,
-              child: const SizedBox(height: 1),
-            ),
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                children: <Widget>[
-                  if (showAllRow)
-                    _AllLanguagesRow(
-                      selected: _draft.isEmpty,
-                      onPressed: _clear,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: FushiTextFieldControl(
+                  key: const ValueKey<String>('twitch-language-search'),
+                  controller: _search,
+                  textInputAction: TextInputAction.search,
+                  onChanged: (String value) => setState(() => _query = value),
+                  decoration: InputDecoration(
+                    hintText: TwitchText.feedLanguagesSearchHint,
+                    isDense: true,
+                    prefixIcon: FushiIcon(
+                      FushiIcons.search,
+                      size: 18,
+                      color: palette.textSecondary,
                     ),
-                  if (pinned.isNotEmpty) ...<Widget>[
-                    _SectionHeading(
-                      key: const ValueKey<String>(
-                        'twitch-language-selected-section',
+                    suffixIcon: _query.isEmpty
+                        ? null
+                        : FushiIconButtonControl(
+                            tooltip: TwitchText.feedLanguagesClear,
+                            onPressed: () {
+                              _search.clear();
+                              setState(() => _query = '');
+                            },
+                            icon: FushiIcon(
+                              FushiIcons.close,
+                              size: 18,
+                              color: palette.textSecondary,
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+              ColoredBox(
+                color: palette.border,
+                child: const SizedBox(height: 1),
+              ),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  children: <Widget>[
+                    if (showAllRow)
+                      _AllLanguagesRow(
+                        selected: _draft.isEmpty,
+                        onPressed: _clear,
                       ),
-                      label: TwitchText.feedLanguagesSelectedHeading,
-                    ),
-                    for (final TwitchLanguage language in pinned)
-                      _LanguageCheckboxRow(
-                        language: language,
-                        selected: true,
-                        onTap: () => _toggle(language.code),
+                    if (pinned.isNotEmpty) ...<Widget>[
+                      _SectionHeading(
+                        key: const ValueKey<String>(
+                          'twitch-language-selected-section',
+                        ),
+                        label: TwitchText.feedLanguagesSelectedHeading,
                       ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 4,
+                      for (final TwitchLanguage language in pinned)
+                        _LanguageCheckboxRow(
+                          language: language,
+                          selected: true,
+                          onTap: () => _toggle(language.code),
+                        ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 4,
+                        ),
+                        child: ColoredBox(
+                          color: palette.border,
+                          child: const SizedBox(height: 1),
+                        ),
                       ),
-                      child: ColoredBox(
-                        color: palette.border,
-                        child: const SizedBox(height: 1),
-                      ),
-                    ),
-                  ],
-                  if (remaining.isNotEmpty) ...<Widget>[
-                    if (pinned.isNotEmpty)
-                      const _SectionHeading(
-                        label: TwitchText.feedLanguagesListHeading,
-                      ),
-                    for (final TwitchLanguage language in remaining)
-                      _LanguageCheckboxRow(
-                        language: language,
-                        selected: false,
-                        onTap: () => _toggle(language.code),
-                      ),
-                  ],
-                  if (!showAllRow && pinned.isEmpty && remaining.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 28,
-                      ),
-                      child: Center(
-                        child: Text(
-                          TwitchText.feedLanguagesNoMatch,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: palette.textSecondary,
+                    ],
+                    if (remaining.isNotEmpty) ...<Widget>[
+                      if (pinned.isNotEmpty)
+                        const _SectionHeading(
+                          label: TwitchText.feedLanguagesListHeading,
+                        ),
+                      for (final TwitchLanguage language in remaining)
+                        _LanguageCheckboxRow(
+                          language: language,
+                          selected: false,
+                          onTap: () => _toggle(language.code),
+                        ),
+                    ],
+                    if (!showAllRow && pinned.isEmpty && remaining.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 28,
+                        ),
+                        child: Center(
+                          child: Text(
+                            TwitchText.feedLanguagesNoMatch,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: palette.textSecondary,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            ColoredBox(
-              color: palette.border,
-              child: const SizedBox(height: 1),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: FushiOutlinedButton(
-                      key: const ValueKey<String>('twitch-language-clear'),
-                      onPressed: _draft.isEmpty ? null : _clear,
-                      child: const Text(TwitchText.feedLanguagesClear),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    flex: 2,
-                    child: FushiFilledButton(
-                      key: const ValueKey<String>('twitch-language-apply'),
-                      onPressed: _apply,
-                      child: const Text(TwitchText.feedLanguagesApply),
-                    ),
-                  ),
-                ],
+              ColoredBox(
+                color: palette.border,
+                child: const SizedBox(height: 1),
               ),
-            ),
-          ],
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: FushiOutlinedButton(
+                        key: const ValueKey<String>('twitch-language-clear'),
+                        onPressed: _draft.isEmpty ? null : _clear,
+                        child: const Text(TwitchText.feedLanguagesClear),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      flex: 2,
+                      child: FushiFilledButton(
+                        key: const ValueKey<String>('twitch-language-apply'),
+                        onPressed: _apply,
+                        child: const Text(TwitchText.feedLanguagesApply),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
-    ),
     );
   }
 }

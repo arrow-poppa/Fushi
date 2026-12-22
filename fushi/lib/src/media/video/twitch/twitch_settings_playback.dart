@@ -265,9 +265,7 @@ class _ProxyChoiceRow extends StatelessWidget {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: selected ? palette.accentSubtle : Colors.transparent,
-        border: Border(
-          top: BorderSide(color: palette.border, width: 0.5),
-        ),
+        border: Border(top: BorderSide(color: palette.border, width: 0.5)),
       ),
       child: Semantics(
         selected: selected,

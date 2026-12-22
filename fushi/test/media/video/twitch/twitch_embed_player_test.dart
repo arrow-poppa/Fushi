@@ -75,14 +75,16 @@ void main() {
       final _ClosedSignal closed = _ClosedSignal();
       addTearDown(closed.dispose);
 
-      final _FakeLiveChatController chat = _FakeLiveChatController(<LiveChatEntry>[
-        const LiveChatEntry(
-          id: 'm1',
-          offsetMs: 0,
-          author: 'Viewer',
-          text: 'Hello world',
-        ),
-      ]);
+      final _FakeLiveChatController chat = _FakeLiveChatController(
+        <LiveChatEntry>[
+          const LiveChatEntry(
+            id: 'm1',
+            offsetMs: 0,
+            author: 'Viewer',
+            text: 'Hello world',
+          ),
+        ],
+      );
 
       await tester.pumpWidget(
         MaterialApp(
@@ -97,7 +99,8 @@ void main() {
               errorCode: 'timeout',
             ),
             onRetryWithProxy: () => retryProxyCalls++,
-            onChatLookup: (LiveChatLookup lookup, Rect _) => lastLookup = lookup,
+            onChatLookup: (LiveChatLookup lookup, Rect _) =>
+                lastLookup = lookup,
             lookupClosed: closed,
             onOpenExternal: (Uri uri) async {
               openedExternal = uri;
@@ -122,7 +125,10 @@ void main() {
       expect(loadedUri!.queryParameters['channel'], 'demo_channel');
       expect(loadedUri!.queryParameters['parent'], 'fushi');
       expect(lastGen, 0);
-      expect(find.byKey(const ValueKey<String>('stub-webview')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('stub-webview')),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const ValueKey<String>('twitch-embed-fallback-notice')),
         findsOneWidget,
@@ -153,16 +159,17 @@ void main() {
       // External open uses HTTPS twitch.tv URL.
       await tester.tap(find.byTooltip(TwitchText.embedOpenExternal));
       await tester.pumpAndSettle();
-      expect(
-        openedExternal,
-        Uri.parse('https://www.twitch.tv/demo_channel'),
-      );
+      expect(openedExternal, Uri.parse('https://www.twitch.tv/demo_channel'));
 
       // Lookup callback freezes chat and lookupClosed unfreezes it.
       final VideoLiveChatPanel panel = tester.widget<VideoLiveChatPanel>(
         find.byType(VideoLiveChatPanel),
       );
-      panel.onLookup(chat.messages.single, 0, const Rect.fromLTWH(10, 10, 8, 16));
+      panel.onLookup(
+        chat.messages.single,
+        0,
+        const Rect.fromLTWH(10, 10, 8, 16),
+      );
       expect(lastLookup?.term, isNotEmpty);
       expect(chat.frozenBy, isNotEmpty);
       closed.fire();
@@ -174,46 +181,47 @@ void main() {
     },
   );
 
-  testWidgets('landscape layout places chat beside the embedded player and toggles it', (
-    WidgetTester tester,
-  ) async {
-    tester.view.physicalSize = const Size(1000, 600);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+  testWidgets(
+    'landscape layout places chat beside the embedded player and toggles it',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1000, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
 
-    final _FakeLiveChatController chat = _FakeLiveChatController(
-      const <LiveChatEntry>[],
-    );
+      final _FakeLiveChatController chat = _FakeLiveChatController(
+        const <LiveChatEntry>[],
+      );
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: TwitchEmbedPlayerPage(
-          gate: () => true,
-          channel: 'demo',
-          title: 'Demo',
-          chat: chat,
-          webViewBuilder:
-              (BuildContext _, Uri __, int ___, VoidCallback ____) =>
-                  const ColoredBox(
-                    key: ValueKey<String>('stub-webview'),
-                    color: Colors.black,
-                  ),
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TwitchEmbedPlayerPage(
+            gate: () => true,
+            channel: 'demo',
+            title: 'Demo',
+            chat: chat,
+            webViewBuilder:
+                (BuildContext _, Uri __, int ___, VoidCallback ____) =>
+                    const ColoredBox(
+                      key: ValueKey<String>('stub-webview'),
+                      color: Colors.black,
+                    ),
+          ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      );
+      await tester.pumpAndSettle();
 
-    final Rect playerRect = tester.getRect(
-      find.byKey(const ValueKey<String>('stub-webview')),
-    );
-    final Rect chatRect = tester.getRect(find.byType(VideoLiveChatPanel));
-    expect(chatRect.left, greaterThanOrEqualTo(playerRect.right - 1));
-    expect(tester.takeException(), isNull);
+      final Rect playerRect = tester.getRect(
+        find.byKey(const ValueKey<String>('stub-webview')),
+      );
+      final Rect chatRect = tester.getRect(find.byType(VideoLiveChatPanel));
+      expect(chatRect.left, greaterThanOrEqualTo(playerRect.right - 1));
+      expect(tester.takeException(), isNull);
 
-    await tester.tap(find.byTooltip(TwitchText.embedToggleChat));
-    await tester.pumpAndSettle();
-    expect(find.byType(VideoLiveChatPanel), findsNothing);
-  });
+      await tester.tap(find.byTooltip(TwitchText.embedToggleChat));
+      await tester.pumpAndSettle();
+      expect(find.byType(VideoLiveChatPanel), findsNothing);
+    },
+  );
 
   testWidgets('closed gate renders nothing', (WidgetTester tester) async {
     await tester.pumpWidget(

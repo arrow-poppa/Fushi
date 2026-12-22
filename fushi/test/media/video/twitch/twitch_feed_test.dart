@@ -367,7 +367,8 @@ void main() {
       expect(
         selectedTop,
         lessThan(arabicTop),
-        reason: 'selected languages must stay pinned above alphabetical entries',
+        reason:
+            'selected languages must stay pinned above alphabetical entries',
       );
 
       // Search by native name or code and select Japanese.
@@ -431,76 +432,75 @@ void main() {
     },
   );
 
-  testWidgets(
-    'feed header shows language summary and removable pill chips',
-    (WidgetTester tester) async {
-      List<String> selected = <String>['en', 'pt', 'ja', 'es'];
-      bool pickerOpened = false;
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: ThemeData.dark(),
-          home: Scaffold(
-            body: TwitchThemeScope(
-              child: StatefulBuilder(
-                builder: (BuildContext context, StateSetter update) =>
-                    TwitchFeedTabs(
-                      tab: TwitchFeedTab.live,
-                      languages: selected,
-                      onSelected: (TwitchFeedTab _) {},
-                      onTools: () {},
-                      onOpenLanguages: () => pickerOpened = true,
-                      onRemoveLanguage: (String code) => update(
-                        () => selected = selected
-                            .where((String c) => c != code)
-                            .toList(),
-                      ),
-                      onClearLanguages: () =>
-                          update(() => selected = const <String>[]),
+  testWidgets('feed header shows language summary and removable pill chips', (
+    WidgetTester tester,
+  ) async {
+    List<String> selected = <String>['en', 'pt', 'ja', 'es'];
+    bool pickerOpened = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: Scaffold(
+          body: TwitchThemeScope(
+            child: StatefulBuilder(
+              builder: (BuildContext context, StateSetter update) =>
+                  TwitchFeedTabs(
+                    tab: TwitchFeedTab.live,
+                    languages: selected,
+                    onSelected: (TwitchFeedTab _) {},
+                    onTools: () {},
+                    onOpenLanguages: () => pickerOpened = true,
+                    onRemoveLanguage: (String code) => update(
+                      () => selected = selected
+                          .where((String c) => c != code)
+                          .toList(),
                     ),
-              ),
+                    onClearLanguages: () =>
+                        update(() => selected = const <String>[]),
+                  ),
             ),
           ),
         ),
-      );
-      await tester.pumpAndSettle();
+      ),
+    );
+    await tester.pumpAndSettle();
 
-      expect(find.text('English, Portuguese +2'), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey<String>('twitch-active-lang-en')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey<String>('twitch-active-lang-pt')),
-        findsOneWidget,
-      );
+    expect(find.text('English, Portuguese +2'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('twitch-active-lang-en')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('twitch-active-lang-pt')),
+      findsOneWidget,
+    );
 
-      // Tapping the header language pill opens the picker.
-      await tester.tap(
-        find.byKey(const ValueKey<String>('twitch-language-filter-button')),
-      );
-      expect(pickerOpened, isTrue);
+    // Tapping the header language pill opens the picker.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('twitch-language-filter-button')),
+    );
+    expect(pickerOpened, isTrue);
 
-      // Tapping an active language pill removes only that language.
-      await tester.tap(
-        find.byKey(const ValueKey<String>('twitch-active-lang-pt')),
-      );
-      await tester.pumpAndSettle();
-      expect(selected, <String>['en', 'ja', 'es']);
-      expect(find.text('English, Japanese +1'), findsOneWidget);
+    // Tapping an active language pill removes only that language.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('twitch-active-lang-pt')),
+    );
+    await tester.pumpAndSettle();
+    expect(selected, <String>['en', 'ja', 'es']);
+    expect(find.text('English, Japanese +1'), findsOneWidget);
 
-      // Tapping Clear all resets back to All languages and hides the chip row.
-      await tester.tap(
-        find.byKey(const ValueKey<String>('twitch-active-lang-clear-all')),
-      );
-      await tester.pumpAndSettle();
-      expect(selected, isEmpty);
-      expect(find.text('All languages'), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey<String>('twitch-active-language-chips')),
-        findsNothing,
-      );
-    },
-  );
+    // Tapping Clear all resets back to All languages and hides the chip row.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('twitch-active-lang-clear-all')),
+    );
+    await tester.pumpAndSettle();
+    expect(selected, isEmpty);
+    expect(find.text('All languages'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('twitch-active-language-chips')),
+      findsNothing,
+    );
+  });
 
   testWidgets(
     'Following filters locally across pages while retaining cursor on empty pages',

@@ -99,7 +99,9 @@ ThemeData twitchThemeOf(BuildContext context) {
     primary: p.accent,
     onPrimary: Colors.white,
     primaryContainer: dark ? const Color(0xFF3A1C6E) : const Color(0xFFEDE2FF),
-    onPrimaryContainer: dark ? const Color(0xFFEFEFF1) : const Color(0xFF2A0C5E),
+    onPrimaryContainer: dark
+        ? const Color(0xFFEFEFF1)
+        : const Color(0xFF2A0C5E),
     secondary: p.accentText,
     onSecondary: dark ? const Color(0xFF0E0E10) : Colors.white,
     secondaryContainer: dark
@@ -185,7 +187,10 @@ class TwitchOverlayBadge extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            if (leading != null) ...<Widget>[leading!, const SizedBox(width: 4)],
+            if (leading != null) ...<Widget>[
+              leading!,
+              const SizedBox(width: 4),
+            ],
             Text(
               label,
               style: theme.textTheme.labelSmall?.copyWith(

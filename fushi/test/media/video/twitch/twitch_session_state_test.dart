@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_live_tab.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_account.dart';
@@ -421,6 +423,53 @@ void main() {
       expect(find.byType(TwitchFeedTabs), findsOneWidget);
       _expectNoSignIn('after turning Twitch on');
     });
+  });
+
+  group('the feed follows the video source', () {
+    bool resolvesClips(WidgetTester tester) =>
+        tester
+            .widget<TwitchClipsPager>(find.byType(TwitchClipsPager))
+            .resolveClipMedia !=
+        null;
+    bool resolvesPreviews(WidgetTester tester) =>
+        tester
+            .widget<TwitchLiveDiscoveryView>(
+              find.byType(TwitchLiveDiscoveryView),
+            )
+            .resolvePreview !=
+        null;
+
+    for (final (String startTab, bool Function(WidgetTester) resolves)
+        in <(String, bool Function(WidgetTester))>[
+          ('clips', resolvesClips),
+          ('live', resolvesPreviews),
+        ]) {
+      testWidgets(
+        'the $startTab tab has no resolver under the official player, '
+        'and one as soon as the source changes',
+        (WidgetTester tester) async {
+          _phone(tester);
+          final HubRig rig = hubRig(
+            restored: kStoredSession,
+            prefs: <String, String>{
+              kTwitchStartTabKey: '"$startTab"',
+              kTwitchPlaybackSourceKey: '"officialPlayer"',
+            },
+          );
+          await tester.pumpWidget(_tab(rig));
+          await tester.pumpAndSettle();
+          expect(resolves(tester), isFalse);
+
+          await rig.hub.setPlaybackSource(TwitchPlaybackSource.twitch);
+          await tester.pumpAndSettle();
+          expect(resolves(tester), isTrue);
+
+          await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
+          await tester.pumpAndSettle();
+          expect(resolves(tester), isFalse);
+        },
+      );
+    }
   });
 
   group('the Twitch tab under another page', () {

@@ -262,6 +262,33 @@ void main() {
       expect(host.phaseOf('a'), TwitchPreviewPhase.idle);
     });
 
+    testWidgets('a resolver that arrives or goes is followed at once', (
+      WidgetTester tester,
+    ) async {
+      final PreviewEnv env = PreviewEnv();
+      final TwitchInlinePreviewHost host = TwitchInlinePreviewHost(
+        resolveSource: null,
+        engineFactory: env.createEngine,
+        settle: _settle,
+      );
+      addTearDown(host.dispose);
+      host.show('a');
+      await tester.pump(_settle * 2);
+      expect(env.engines, isEmpty);
+
+      host.resolveSource = env.resolve;
+      await tester.pump(_settle * 2);
+      expect(env.resolved, <String>['a']);
+      env.engines.single.firstFrame.complete();
+      await tester.pump();
+      expect(host.isPlaying('a'), isTrue);
+
+      host.resolveSource = null;
+      await tester.pump();
+      expect(env.alive, isEmpty);
+      expect(host.phaseOf('a'), TwitchPreviewPhase.idle);
+    });
+
     testWidgets('disposing mid-session releases the player and stays quiet', (
       WidgetTester tester,
     ) async {

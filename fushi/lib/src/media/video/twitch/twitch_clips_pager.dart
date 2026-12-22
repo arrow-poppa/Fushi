@@ -171,6 +171,7 @@ class _TwitchClipsPagerState extends State<TwitchClipsPager> {
   @override
   void didUpdateWidget(TwitchClipsPager oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _host.resolveSource = widget.resolveClipMedia;
     if (oldWidget.active != widget.active) _syncPaused();
   }
 

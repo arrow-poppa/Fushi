@@ -69,7 +69,7 @@ void _phone(WidgetTester tester) {
 }
 
 /// A pager in a dark app. Clip files resolve through [env] (or [resolve]);
-/// without either every clip plays in the embed stub.
+/// without either, or with [native] off, every clip plays in the embed stub.
 Widget _pager({
   required TwitchClipsFetcher clips,
   Future<TwitchPage<TwitchCategory>> Function()? categories,
@@ -80,6 +80,7 @@ Widget _pager({
   ValueChanged<String>? onOpenChannel,
   ValueChanged<TwitchClip>? onExpandClip,
   bool active = true,
+  bool native = true,
   Duration settle = _settle,
 }) => MaterialApp(
   theme: ThemeData.dark(),
@@ -92,7 +93,7 @@ Widget _pager({
         clips: clips,
         fetchUsers: fetchUsers,
         fetchLiveStreams: fetchLiveStreams,
-        resolveClipMedia: resolve ?? env?.resolve,
+        resolveClipMedia: native ? resolve ?? env?.resolve : null,
         previewEngineFactory: env?.createEngine,
         embedBuilder: _embedStub,
         onOpenChannel: onOpenChannel,
@@ -281,6 +282,35 @@ void main() {
       await _swipeUp(tester);
       expect(find.text('embed ClipB muted=false'), findsOneWidget);
       expect(find.textContaining('embed ClipA'), findsNothing);
+    });
+
+    testWidgets('the shown clip follows a resolver that arrives or goes', (
+      WidgetTester tester,
+    ) async {
+      _phone(tester);
+      final PreviewEnv env = PreviewEnv();
+      Widget pager({required bool native}) => _pager(
+        env: env,
+        native: native,
+        categories: _oneCategory,
+        clips: _twoClips,
+      );
+      await tester.pumpWidget(pager(native: false));
+      await tester.pumpAndSettle();
+      expect(find.text('embed ClipA muted=true'), findsOneWidget);
+      expect(env.engines, isEmpty);
+
+      await tester.pumpWidget(pager(native: true));
+      await tester.pumpAndSettle();
+      expect(env.resolved, <String>['ClipA']);
+      expect(find.textContaining('embed Clip'), findsNothing);
+      await _showFirstFrame(tester, env);
+      expect(find.byKey(kFakeVideoKey), findsOneWidget);
+
+      await tester.pumpWidget(pager(native: false));
+      await tester.pumpAndSettle();
+      expect(env.alive, isEmpty);
+      expect(find.text('embed ClipA muted=true'), findsOneWidget);
     });
 
     testWidgets('a clip file that cannot be resolved plays in the embed', (

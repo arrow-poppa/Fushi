@@ -141,16 +141,31 @@ enum TwitchPreviewPhase { idle, starting, playing, failed }
 /// feed asks for another key and comes back.
 class TwitchInlinePreviewHost extends ChangeNotifier {
   TwitchInlinePreviewHost({
-    required this.resolveSource,
+    required TwitchInlineSourceResolver? resolveSource,
     this.pickUri = pickTwitchInlinePreviewUri,
     TwitchPreviewEngineFactory? engineFactory,
     this.settle = const Duration(milliseconds: 320),
     this.loop = false,
     this.fit = BoxFit.cover,
-  }) : _engineFactory = engineFactory ?? TwitchMediaKitPreviewEngine.new;
+  }) : _resolveSource = resolveSource,
+       _engineFactory = engineFactory ?? TwitchMediaKitPreviewEngine.new;
+
+  TwitchInlineSourceResolver? _resolveSource;
 
   /// Null means nothing can play natively (the feed falls back at once).
-  final TwitchInlineSourceResolver? resolveSource;
+  TwitchInlineSourceResolver? get resolveSource => _resolveSource;
+
+  /// Follows the feed, whose video source can change while it is shown. What
+  /// was resolved, or failed, with the previous resolver is dropped.
+  set resolveSource(TwitchInlineSourceResolver? next) {
+    if (_resolveSource == next) return;
+    _resolveSource = next;
+    _release();
+    _session = null;
+    _phase = TwitchPreviewPhase.idle;
+    _reconcile();
+    _changed();
+  }
 
   /// Picks the URL to play out of a resolved source.
   final String Function(ResolvedPlaybackSource source) pickUri;

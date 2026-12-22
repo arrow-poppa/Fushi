@@ -139,6 +139,7 @@ class _TwitchLiveDiscoveryViewState extends State<TwitchLiveDiscoveryView> {
   @override
   void didUpdateWidget(TwitchLiveDiscoveryView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _host.resolveSource = widget.resolvePreview;
     if (oldWidget.selectedCategory?.id != widget.selectedCategory?.id) {
       _resetStreams();
     }

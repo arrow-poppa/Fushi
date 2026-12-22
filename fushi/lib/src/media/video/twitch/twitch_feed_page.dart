@@ -993,7 +993,10 @@ class _CatalogState extends State<_Catalog> {
           child: tabsFor(overVideo: true),
         ),
         categories: () => client.topCategories(),
-        resolveClipMedia: _resolveClipMedia,
+        // None under the official player: the clip embed then plays at once.
+        resolveClipMedia: widget.hub.directPlaybackAllowed
+            ? _resolveClipMedia
+            : null,
         clips: (String gameId, String? cursor, TwitchClipsWindow window) =>
             client.clips(
               gameId: gameId,
@@ -1017,7 +1020,9 @@ class _CatalogState extends State<_Catalog> {
         fetchFollowedCarousel: () => client.followedCarousel(),
         fetchUsers: (List<String> ids) => client.users(ids: ids),
         fetchChannels: (List<String> ids) => client.channels(ids),
-        resolvePreview: _resolveInlinePreview,
+        resolvePreview: widget.hub.directPlaybackAllowed
+            ? _resolveInlinePreview
+            : null,
         fetchStreams: (String? cursor) async {
           final TwitchPage<TwitchStream> page = await client.streams(
             cursor: cursor,

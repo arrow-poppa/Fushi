@@ -133,11 +133,6 @@ impl Mock {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// `127.0.0.1:<port>`, the `host` header value of a request to this server.
-    pub fn authority(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
     pub fn requests(&self) -> Vec<Recorded> {
         crate::util::lock(&self.seen).clone()
     }

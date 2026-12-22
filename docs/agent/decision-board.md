@@ -93,3 +93,7 @@ node scripts/decisions.mjs show <id>
 ## 历史
 
 - 2026-11-10 之前用过两个 claude.ai artifact 清单（「Fushi 待拍板清单」`KF2W1fiXwwZKXWA2jZqhzA`、「Fushi 拍板台」`MJokFt6ZkHmtpZpJ129zKv`），都已冻结；未定条目连同维护者留言迁进了这里，留言里能读出决定的已预填。
+- **Twitch 播放源（官方嵌入播放器默认 + 内置可选第三方代理预设）** — 来源：用户请求 2026-12-22（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`）；拍板结果：**做（`do`）**。
+  - 默认播放源为 Twitch 官方嵌入播放器（`player.twitch.tv`，WebView 不注入 OAuth token / cookie，保持 live chat 查词与制卡可用），取代原先「添加授权 HTTPS 端点」死胡同页。
+  - 同时提供内置可选第三方代理预设（Luminous 与 PerfProd 节点，参照 PurpleTV `ProxyImpl` / `PublicProxyDataSource.buildPPUrl`；ReYohoho 因实为 OkHttp 拦截器而非 `/live/{channel}` HLS 接口故不纳入），以及既有自定义 HTTPS 端点；解析仍完全留在 Rust `CustomEndpointResolver`（仅传频道名、不传 token/cookie），解析失败自动回退到官方嵌入播放器。
+  - 本决定仅针对此功能覆盖早前「源码不写代理预设字面量」约束：预设域名严格收口到唯一文件 `fushi/lib/src/media/video/twitch/twitch_proxy_presets.dart`，守卫 `twitch_gate_test.dart` 与 `twitch_settings_schema_test.dart` 仅豁免该文件并继续全仓禁写其余主机与凭据；iOS 合规门不变。

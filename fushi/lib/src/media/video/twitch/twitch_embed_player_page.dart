@@ -1,0 +1,428 @@
+/// Official Twitch embedded player screen (`https://player.twitch.tv`) hosted
+/// inside Fushi's `flutter_inappwebview`, paired with Fushi's native
+/// [VideoLiveChatPanel] for Immersion Kit dictionary lookup and Anki mining.
+///
+/// Security & platform invariants:
+/// * Gated strictly by [isTwitchSourcesAvailable] (never branches on iOS directly).
+/// * Never injects Twitch OAuth tokens, cookies, or user identifiers into the
+///   WebView, and never enables Android `incognito` (which clears global WebView
+///   cookies).
+/// * Protects process stability with [WebViewDeathGuard], providing non-null
+///   `onRenderProcessGone` and `onWebContentProcessDidTerminate` callbacks.
+/// * Uses Fushi design-system widgets, `material_ui`, `FushiIcons`, and motion
+///   tokens exclusively.
+library;
+
+import 'dart:async';
+
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:fushi/src/media/video/live_chat_lookup.dart';
+import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
+import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
+import 'package:fushi/src/media/video/video_live_chat_panel.dart';
+import 'package:fushi/src/media/video/video_push_aside_column.dart';
+import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
+import 'package:fushi/src/utils/components/fushi_inline_notice.dart';
+import 'package:fushi/src/utils/components/fushi_material_components.dart';
+import 'package:fushi/src/utils/components/fushi_motion_tokens.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
+import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
+import 'package:fushi/src/utils/fushi_icons.dart';
+import 'package:fushi/src/webview/webview_death_guard.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+/// Builder hook allowing widget tests to substitute a stub surface for the
+/// platform WebView while verifying the exact [embedUri] and reload lifecycle.
+typedef TwitchEmbedWebViewBuilder =
+    Widget Function(
+      BuildContext context,
+      Uri embedUri,
+      int reloadGeneration,
+      VoidCallback onLoaded,
+    );
+
+/// Callback fired when the user taps or drag-selects text in live chat to open
+/// Fushi's dictionary lookup / Anki mining popup.
+typedef TwitchEmbedChatLookup =
+    void Function(LiveChatLookup lookup, Rect charRect);
+
+class TwitchEmbedPlayerPage extends StatefulWidget {
+  const TwitchEmbedPlayerPage({
+    super.key,
+    required this.channel,
+    required this.title,
+    this.chat,
+    this.ownsChat = true,
+    this.fallbackNotice,
+    this.onChatLookup,
+    this.lookupClosed,
+    this.webViewBuilder,
+    this.onOpenExternal,
+    this.gate,
+  });
+
+  final String channel;
+  final String title;
+  final VideoLiveChatController? chat;
+  final bool ownsChat;
+
+  /// Optional plain-language notice shown when playback fell back from a proxy
+  /// preset or custom endpoint to the official Twitch player.
+  final String? fallbackNotice;
+
+  /// Optional lookup handler wiring live chat taps/selections into Fushi's
+  /// shared dictionary lookup & Anki mining popup.
+  final TwitchEmbedChatLookup? onChatLookup;
+
+  /// Notifies when the dictionary lookup stack closes so live chat resumes.
+  final Listenable? lookupClosed;
+
+  /// Test override for the embedded WebView surface.
+  final TwitchEmbedWebViewBuilder? webViewBuilder;
+
+  /// Test override for opening the channel externally on Twitch.
+  final Future<bool> Function(Uri uri)? onOpenExternal;
+
+  /// Test override for [isTwitchSourcesAvailable].
+  final bool Function()? gate;
+
+  @override
+  State<TwitchEmbedPlayerPage> createState() => _TwitchEmbedPlayerPageState();
+}
+
+class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
+  final VideoLiveChatHitTester _chatHitTester = VideoLiveChatHitTester();
+  InAppWebViewController? _webController;
+  late final WebViewDeathGuard _deathGuard = WebViewDeathGuard(
+    surface: 'twitch_embed_player',
+    flushBeforeRebuild: _clearWebController,
+    afterRebuild: () {
+      if (mounted) setState(() => _loading = true);
+    },
+    reporter: (String _, String _) {},
+  );
+
+  bool _chatVisible = true;
+  bool _noticeDismissed = false;
+  bool _loading = true;
+  int _reloadGeneration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.lookupClosed?.addListener(_onLookupClosed);
+  }
+
+  @override
+  void didUpdateWidget(TwitchEmbedPlayerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.lookupClosed, widget.lookupClosed)) {
+      oldWidget.lookupClosed?.removeListener(_onLookupClosed);
+      widget.lookupClosed?.addListener(_onLookupClosed);
+    }
+    if (!identical(oldWidget.chat, widget.chat)) {
+      oldWidget.chat?.freeze(_chatHitTester, false);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.lookupClosed?.removeListener(_onLookupClosed);
+    widget.chat?.freeze(_chatHitTester, false);
+    if (widget.ownsChat) {
+      widget.chat?.dispose();
+    }
+    _webController = null;
+    super.dispose();
+  }
+
+  Future<void> _clearWebController() async {
+    _webController = null;
+  }
+
+  void _onLookupClosed() {
+    widget.chat?.freeze(_chatHitTester, false);
+  }
+
+  void _reloadPlayer() {
+    final InAppWebViewController? controller = _webController;
+    setState(() {
+      _loading = true;
+      _reloadGeneration++;
+    });
+    if (controller != null) {
+      unawaited(controller.reload());
+    }
+  }
+
+  Future<void> _openExternal() async {
+    final Uri? uri = Uri.tryParse(
+      'https://www.twitch.tv/${widget.channel.trim().toLowerCase()}',
+    );
+    if (uri == null || uri.scheme != 'https') return;
+    final Future<bool> Function(Uri)? override = widget.onOpenExternal;
+    if (override != null) {
+      await override(uri);
+      return;
+    }
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  }
+
+  void _handleChatLookup(
+    LiveChatEntry message,
+    int graphemeIndex,
+    Rect charRect, {
+    int? end,
+  }) {
+    final TwitchEmbedChatLookup? handler = widget.onChatLookup;
+    if (handler == null || message.text.trim().isEmpty) return;
+    final LiveChatLookup? lookup = LiveChatLookup.at(
+      message.text,
+      graphemeIndex,
+      end: end,
+      includePhrases: true,
+    );
+    if (lookup == null) return;
+    widget.chat?.freeze(_chatHitTester, true);
+    handler(lookup, charRect);
+  }
+
+  Widget _buildDefaultWebView(Uri embedUri) {
+    return KeyedSubtree(
+      key: _deathGuard.rebuildKey,
+      child: InAppWebView(
+        key: ValueKey<String>(
+          'twitch-embed-webview-${widget.channel}-$_reloadGeneration',
+        ),
+        initialUrlRequest: URLRequest(url: WebUri(embedUri.toString())),
+        initialSettings: InAppWebViewSettings(
+          javaScriptEnabled: true,
+          domStorageEnabled: true,
+          mediaPlaybackRequiresUserGesture: false,
+          allowsInlineMediaPlayback: true,
+          transparentBackground: false,
+          supportMultipleWindows: false,
+          javaScriptCanOpenWindowsAutomatically: false,
+        ),
+        onWebViewCreated: (InAppWebViewController controller) {
+          _webController = controller;
+        },
+        onLoadStart: (InAppWebViewController _, WebUri? __) {
+          if (mounted && !_loading) setState(() => _loading = true);
+        },
+        onLoadStop: (InAppWebViewController _, WebUri? __) {
+          if (mounted && _loading) setState(() => _loading = false);
+        },
+        shouldOverrideUrlLoading:
+            (InAppWebViewController _, NavigationAction action) async {
+              final bool isMain = action.isForMainFrame != false;
+              return twitchOfficialEmbedAllowsNavigation(
+                    action.request.url,
+                    isForMainFrame: isMain,
+                  )
+                  ? NavigationActionPolicy.ALLOW
+                  : NavigationActionPolicy.CANCEL;
+            },
+        onWebContentProcessDidTerminate: (InAppWebViewController _) =>
+            unawaited(_deathGuard.handleWebContentTerminated()),
+        onRenderProcessGone:
+            (InAppWebViewController _, RenderProcessGoneDetail detail) =>
+                unawaited(
+                  _deathGuard.handleDeath(
+                    didCrash: detail.didCrash,
+                    rendererPriorityAtExit: detail.rendererPriorityAtExit,
+                  ),
+                ),
+      ),
+    );
+  }
+
+  Widget _buildPlayerSurface(BuildContext context, Uri embedUri) {
+    final TwitchEmbedWebViewBuilder? customBuilder = widget.webViewBuilder;
+    final Widget surface = customBuilder != null
+        ? customBuilder(context, embedUri, _reloadGeneration, () {
+            if (mounted && _loading) setState(() => _loading = false);
+          })
+        : _buildDefaultWebView(embedUri);
+    return ColoredBox(
+      color: Colors.black,
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          surface,
+          if (_loading && customBuilder == null)
+            Center(child: adaptiveIndicator(context: context)),
+        ],
+      ),
+    );
+  }
+
+  Widget? _buildFallbackBanner() {
+    final String? notice = widget.fallbackNotice;
+    if (notice == null || notice.isEmpty || _noticeDismissed) return null;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      child: FushiInlineNotice(
+        key: const ValueKey<String>('twitch-embed-fallback-notice'),
+        severity: FushiNoticeSeverity.info,
+        message: notice,
+        actions: <Widget>[
+          FushiTextButton(
+            onPressed: () => setState(() => _noticeDismissed = true),
+            child: const Text(TwitchText.dismiss),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChatPanel(
+    BuildContext context, {
+    required VideoLiveChatController chat,
+    required double width,
+    required EdgeInsets safeInsets,
+    VoidCallback? onClose,
+  }) {
+    final ColorScheme colorScheme = Theme.of(context).colorScheme;
+    return VideoLiveChatPanel(
+      key: const ValueKey<String>('twitch-embed-live-chat'),
+      chat: chat,
+      onLookup: _handleChatLookup,
+      onSelection:
+          (LiveChatEntry message, int start, int end, Rect rect) =>
+              _handleChatLookup(message, start, rect, end: end),
+      colorScheme: colorScheme,
+      width: width,
+      safeAreaInsets: safeInsets,
+      showAuthor: true,
+      onClose: onClose,
+      hitTester: _chatHitTester,
+    );
+  }
+
+  Widget _buildSignedOutChatHint(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Text(
+          TwitchText.embedChatSignInHint,
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool available = widget.gate?.call() ?? isTwitchSourcesAvailable;
+    if (!available) return const SizedBox.shrink();
+    return TwitchThemeScope(child: Builder(builder: _buildThemed));
+  }
+
+  Widget _buildThemed(BuildContext context) {
+    final Uri? embedUri = twitchOfficialEmbedUri(widget.channel);
+    final VideoLiveChatController? chat = widget.chat;
+    final ThemeData theme = Theme.of(context);
+    final Widget? banner = _buildFallbackBanner();
+
+    return FushiPageScaffold(
+      title: widget.title.isNotEmpty ? widget.title : widget.channel,
+      subtitle: widget.title.isNotEmpty && widget.title != widget.channel
+          ? widget.channel
+          : null,
+      extendBodyBehindHeader: false,
+      actions: <Widget>[
+        if (chat != null)
+          FushiIconButtonControl(
+            tooltip: TwitchText.embedToggleChat,
+            onPressed: () => setState(() => _chatVisible = !_chatVisible),
+            icon: FushiIcon(
+              FushiIcons.forum,
+              color: _chatVisible ? theme.colorScheme.primary : null,
+            ),
+          ),
+        FushiIconButtonControl(
+          tooltip: TwitchText.embedReload,
+          onPressed: embedUri == null ? null : _reloadPlayer,
+          icon: const FushiIcon(FushiIcons.refresh),
+        ),
+        FushiIconButtonControl(
+          tooltip: TwitchText.embedOpenExternal,
+          onPressed: embedUri == null ? null : () => unawaited(_openExternal()),
+          icon: const FushiIcon(FushiIcons.openInNew),
+        ),
+      ],
+      body: embedUri == null
+          ? const Center(child: Text(TwitchText.embedInvalidChannel))
+          : LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                final bool landscapeWide =
+                    constraints.maxWidth > constraints.maxHeight &&
+                    constraints.maxWidth >= 720;
+                final EdgeInsets padding = MediaQuery.paddingOf(context);
+                if (landscapeWide) {
+                  final double chatWidth = (constraints.maxWidth * 0.30).clamp(
+                    260.0,
+                    420.0,
+                  );
+                  final Widget playerColumn = Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      if (banner != null) banner,
+                      Expanded(child: _buildPlayerSurface(context, embedUri)),
+                    ],
+                  );
+                  if (chat == null) return playerColumn;
+                  return VideoPushAsideRow(
+                    open: _chatVisible,
+                    width: chatWidth + padding.right,
+                    duration: fushiMotionDuration(context, FushiMotion.short),
+                    curve: FushiMotion.standard,
+                    gapColor: theme.colorScheme.surfaceContainerLow,
+                    content: playerColumn,
+                    builder: (BuildContext _) => _buildChatPanel(
+                      context,
+                      chat: chat,
+                      width: chatWidth,
+                      safeInsets: EdgeInsets.only(
+                        right: padding.right,
+                        bottom: padding.bottom,
+                      ),
+                      onClose: () => setState(() => _chatVisible = false),
+                    ),
+                  );
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    if (banner != null) banner,
+                    AspectRatio(
+                      aspectRatio: 16 / 9,
+                      child: _buildPlayerSurface(context, embedUri),
+                    ),
+                    if (chat != null && _chatVisible)
+                      Expanded(
+                        child: _buildChatPanel(
+                          context,
+                          chat: chat,
+                          width: constraints.maxWidth,
+                          safeInsets: EdgeInsets.only(bottom: padding.bottom),
+                        ),
+                      )
+                    else if (chat == null)
+                      Expanded(child: _buildSignedOutChatHint(context)),
+                  ],
+                );
+              },
+            ),
+    );
+  }
+}

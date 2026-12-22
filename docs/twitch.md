@@ -60,16 +60,17 @@
 1. **Rust Asset & Safety Layer (`fushi_twitch`, Phases 4–5)**: concurrent download deduplication, response size caps, magic-byte/dimension/frame-count validation (decompression-bomb protection), compressed byte cache, and canonical identity (`provider + asset_id + revision + format + requested_scale + animated_flag + content_hash`).
 2. **Flutter Incremental Decoding & Resource Sharing**: `ui.instantiateImageCodec(..., targetWidth:, targetHeight:)` decodes only the active frame at DPR-capped dimensions into `ui.Image`, stored in a ref-counted, byte-budgeted LRU `SharedAnimatedMediaCache` and driven by a single shared `AnimationScheduler` (enforcing preset FPS caps while preserving the animation's original total duration, pausing animations offscreen/in background, and reacting to platform memory pressure via `MemoryBudgetManager`).
 
-## 5. Authorization Boundary, PurpleTV Evaluation, and Networking Ownership
+## 5. Authorization Boundary, Playback Sources, and Networking Ownership
 
-* **Twitch Developer Agreement Boundary**:
-  * Twitch's Developer Services Agreement mandates Twitch's official embeddable player for displaying Twitch video unless prior written permission is obtained; direct HLS playback without authorization violates Twitch terms even though `libmpv` can demux HLS natively.
+* **Official Embedded Player Default & Direct Playback Gate**:
+  * **Default playback (Option B, user decision 2026-12-22)**: live streams play out of the box inside Twitch's official embedded player (`https://player.twitch.tv/?channel={login}&muted=false&parent=fushi`) hosted in `flutter_inappwebview` (`TwitchEmbedPlayerPage`), paired with Fushi's native `VideoLiveChatPanel` (dictionary lookup and Anki mining). The WebView never receives Twitch OAuth tokens, cookies, or user identifiers, and never clears Android global cookies.
   * **Feature Gates**:
     * General Twitch feature gate (`FUSHI_TWITCH`): `--dart-define=FUSHI_TWITCH=true` **and** `StoreRestrictedCapability.onlineVideoSource.isAvailable` (excludes iOS cleanly in one central gate).
-    * Direct playback gate (`FUSHI_TWITCH_DIRECT_PLAYBACK`, default `false`): isolates any direct Twitch stream resolution adapter until authorization is established. Controlled local/test HLS fixtures and user-configured authorized resolvers allow full player, HLS parser, chat, emote, and Immersion Kit development and CI validation without silent WebView fallbacks or a second video engine.
-* **PurpleTV / External Proxy Endpoints**:
-  * Treated as **unverified external infrastructure**. Never hardcoded in distributed binaries; never receive Twitch OAuth tokens, private session cookies, or unrelated user identifiers.
-  * Supported only as optional, user-configured HTTPS endpoint profiles in `CustomEndpointResolver` (manual selection, priority ordering, configurable timeouts, optional failover, bounded retries + exponential backoff, circuit breaker + temporary cooldown, and lightweight health checks strictly suspended whenever the Twitch provider is inactive).
+    * Direct playback gate (`FUSHI_TWITCH_DIRECT_PLAYBACK`, default `false`): isolates any direct Twitch stream resolution adapter until authorization is established.
+* **Opt-In Built-In Proxy Presets & Custom HTTPS Endpoints (Option C)**:
+  * Per fork user decision (2026-12-22, recorded in [decision-board.md](agent/decision-board.md)), Twitch settings offer an opt-in **Proxy** mode with built-in third-party presets (Luminous and PerfProd regions matching PurpleTV's `/live/{channel}` playlist proxies; ReYohoho is intentionally omitted because static analysis of PurpleTV `classes14.dex` showed it operates as an OkHttp network interceptor rather than a standalone playlist endpoint) alongside **Custom** user-configured HTTPS endpoint profiles.
+  * All preset hostnames are confined strictly to one registry file (`fushi/lib/src/media/video/twitch/twitch_proxy_presets.dart`), enforced by `twitch_gate_test.dart` and `twitch_settings_schema_test.dart`.
+  * **Security & Fallback Invariants**: third-party proxies and custom endpoints are opt-in, clearly labeled as third-party, resolved exclusively inside the Rust `CustomEndpointResolver` (never Dart HTTP), and receive **only** the channel name — never Twitch OAuth tokens, cookies, or user identifiers. When a selected proxy preset or custom endpoint fails or has no enabled profile, playback automatically falls back to the official Twitch embedded player with a value-free notice.
 * **Explicit Networking Ownership**:
   * **Rust (`native/fushi_twitch`, single current-thread/multi-thread Tokio runtime + shared `reqwest` `rustls-tls` pool + `tokio-tungstenite`)**: Twitch OAuth (DCF + PKCE), Twitch Helix API, EventSub WebSocket chat, third-party emote/badge APIs & compressed asset fetches (Phases 4–5), HLS master/media playlist fetch/parsing/validation, optional `CustomEndpointResolver` profiles, and lightweight request filtering.
   * **`libmpv` / FFmpeg**: direct HLS media segment downloads and hardware/software decoding (no intermediate Rust full-stream HTTP relay or extra frame copies). Note explicitly: Rust request filters do not intercept `libmpv`'s internal segment HTTP requests.
@@ -77,7 +78,7 @@
 
 ### Milestone 2 playback and learning
 
-Enable the native library in the target build and pass `--dart-define=FUSHI_TWITCH=true`. The central online-video capability excludes iOS. The Dart application always requests the custom live resolver. No direct provider is installed, including in a build with a direct-playback define.
+Enable the native library in the target build and pass `--dart-define=FUSHI_TWITCH=true`. The central online-video capability excludes iOS. Live streams default to Twitch's official embedded player inside Fushi; opt-in built-in proxy presets and custom HTTPS profiles resolve HLS through the Rust `CustomEndpointResolver` for libmpv playback and fall back to the official player on failure. No direct Twitch HLS provider is installed.
 
 | State | Available behavior |
 | --- | --- |
@@ -85,9 +86,9 @@ Enable the native library in the target build and pass `--dart-define=FUSHI_TWIT
 | Client ID, signed out | The Twitch tab itself shows one **Sign in with Twitch** button (also in Settings → Services → Twitch → Account). It requests a device code and opens Twitch with the code already filled in; the user taps Authorize and the app finishes on its own. The code stays visible for confirming on another device. Manual channel entry stays available. The browser PKCE sign-in has no UI entry: Twitch accepts only HTTPS redirect addresses, so `fushi://auth/twitch` cannot be registered. |
 | Twitch turned off | The Twitch tab turns it back on with one tap. |
 | Signed in | Helix discovery, followed streams with the appropriate scope, channel profiles, VOD and clip lists. Read and write chat require their respective scopes. |
-| Live channel with an authorized custom HTTPS profile | Resolve HLS in the existing Rust core, then open the selected variant in Fushi's libmpv player. Quality, audio-only tracks and DVR depend on the response. DVR seeking is limited to known mpv seekable ranges. Live windows have no resume position. |
-| No enabled profile | Offer setup or a user-initiated external Twitch link. |
-| VOD or clip | Open a valid Twitch HTTPS link externally on request. M2 has no embedded playback or replay chat for these entries. |
+| Live channel — Official player (default) | Opens Twitch's official embedded player (`player.twitch.tv`) inside Fushi alongside Fushi's live chat panel (dictionary lookup and Anki mining when signed in). No third-party proxy is contacted and no OAuth token or cookie is injected into the WebView. |
+| Live channel — Proxy preset or Custom endpoint | Resolves HLS through the Rust `CustomEndpointResolver` (sending only the channel name) and opens the selected variant in Fushi's libmpv player with live chat, quality selection, audio-only, and DVR support. If resolution fails or no custom profile is enabled, falls back automatically to the official Twitch embedded player with a value-free notice. |
+| VOD or clip | Plays in Twitch's official embedded player (`player.twitch.tv/?video=…` / `clips.twitch.tv/embed?clip=…`) when opened from the channel page, with external HTTPS open on `twitch.tv` available as fallback. |
 | Controlled fixtures | Test-only inputs. The production player rejects non-custom sources. |
 
 #### Validating a real live stream on Android

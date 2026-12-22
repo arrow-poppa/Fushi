@@ -39,6 +39,7 @@ import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_store.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_proxy_presets.dart';
 import 'package:fushi/src/media/video/twitch/twitch_secure_vault.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
@@ -332,6 +333,48 @@ class TwitchSessionHub extends ChangeNotifier {
   /// The latest endpoint health the core reported.
   List<EndpointHealthStatus> get health => _health;
 
+  /// Selected live playback source (official Twitch player by default).
+  TwitchPlaybackSource get playbackSource =>
+      _prefs?.playbackSource ?? TwitchPlaybackSource.officialPlayer;
+
+  /// Whether the active playback source has at least one enabled resolver
+  /// profile for the native Rust core.
+  bool get hasActiveResolverEndpoints => switch (playbackSource) {
+    TwitchPlaybackSource.officialPlayer => false,
+    TwitchPlaybackSource.proxyPreset => true,
+    TwitchPlaybackSource.customEndpoint => twitchApplicableProfiles(
+      _endpoints?.profiles ?? const <TwitchEndpointProfile>[],
+    ).any((TwitchEndpointProfile p) => p.enabled),
+  };
+
+  /// The resolver profiles and routing policy currently applied to the native
+  /// core for the active playback source.
+  ({List<TwitchEndpointProfile> profiles, TwitchEndpointPolicy policy})
+  effectiveResolverConfig() {
+    final TwitchPrefsStore? prefs = _prefs;
+    final TwitchPlaybackSource source =
+        prefs?.playbackSource ?? TwitchPlaybackSource.officialPlayer;
+    final TwitchEndpointPolicy basePolicy =
+        prefs?.policy ?? const TwitchEndpointPolicy();
+    if (source == TwitchPlaybackSource.proxyPreset) {
+      final TwitchProxyPreset preset =
+          prefs?.selectedProxyPreset ?? kTwitchProxyPresets.first;
+      return (
+        profiles: <TwitchEndpointProfile>[preset.toEndpointProfile()],
+        policy: basePolicy.copyWith(
+          selectedProfile: preset.id,
+          autoFailover: false,
+        ),
+      );
+    }
+    return (
+      profiles: twitchApplicableProfiles(
+        _endpoints?.profiles ?? const <TwitchEndpointProfile>[],
+      ),
+      policy: basePolicy,
+    );
+  }
+
   /// Code of why the last redirect sign-in failed, or null.
   String? get lastRedirectErrorCode => _lastRedirectError;
 
@@ -507,9 +550,9 @@ class TwitchSessionHub extends ChangeNotifier {
   }) async {
     _configError = null;
     final TwitchPrefsStore? prefs = _prefs;
-    final List<TwitchEndpointProfile> profiles = twitchApplicableProfiles(
-      _endpoints?.profiles ?? const <TwitchEndpointProfile>[],
-    );
+    final ({List<TwitchEndpointProfile> profiles, TwitchEndpointPolicy policy})
+    resolved = effectiveResolverConfig();
+    final List<TwitchEndpointProfile> profiles = resolved.profiles;
     Future<void> attempt(Future<void> Function() call) async {
       try {
         await call();
@@ -525,7 +568,7 @@ class TwitchSessionHub extends ChangeNotifier {
             for (final TwitchEndpointProfile profile in profiles)
               profile.toResolver(),
           ],
-          policy: (prefs?.policy ?? const TwitchEndpointPolicy()).toResolver(
+          policy: resolved.policy.toResolver(
             availableIds: <String>[
               for (final TwitchEndpointProfile profile in profiles) profile.id,
             ],
@@ -552,10 +595,10 @@ class TwitchSessionHub extends ChangeNotifier {
     });
   }
 
-  Future<void> _reapplyConfig() async {
+  Future<void> _reapplyConfig({bool clearIfEmpty = true}) async {
     final TwitchClient? current = client;
     if (current == null) return;
-    await _applyConfig(current, clearIfEmpty: true);
+    await _applyConfig(current, clearIfEmpty: clearIfEmpty);
     _notify();
   }
 
@@ -763,6 +806,43 @@ class TwitchSessionHub extends ChangeNotifier {
     }
   }
 
+  /// Switches how live channels are played and updates the running worker's
+  /// resolver configuration when needed.
+  Future<void> setPlaybackSource(TwitchPlaybackSource source) async {
+    final TwitchPrefsStore? prefs = _prefs;
+    if (prefs == null) {
+      throw const TwitchHubException(TwitchHubCode.notAttached);
+    }
+    await loadSettings();
+    final TwitchPlaybackSource previous = prefs.playbackSource;
+    await prefs.setPlaybackSource(source);
+    if (previous != prefs.playbackSource) {
+      _health = const <EndpointHealthStatus>[];
+      await _reapplyConfig(clearIfEmpty: false);
+      _notify();
+    }
+  }
+
+  /// Selects a built-in third-party proxy preset, enables proxy preset mode,
+  /// and applies it to the running worker.
+  Future<void> setProxyPreset(String presetId) async {
+    final TwitchPrefsStore? prefs = _prefs;
+    if (prefs == null) {
+      throw const TwitchHubException(TwitchHubCode.notAttached);
+    }
+    await loadSettings();
+    final String previousPreset = prefs.proxyPresetId;
+    final TwitchPlaybackSource previousSource = prefs.playbackSource;
+    await prefs.setProxyPresetId(presetId);
+    await prefs.setPlaybackSource(TwitchPlaybackSource.proxyPreset);
+    if (previousPreset != prefs.proxyPresetId ||
+        previousSource != prefs.playbackSource) {
+      _health = const <EndpointHealthStatus>[];
+      await _reapplyConfig(clearIfEmpty: false);
+      _notify();
+    }
+  }
+
   /// Saves (adds or replaces) an endpoint profile and applies it. Throws when
   /// the secure storage refuses it.
   Future<void> saveEndpointProfile(TwitchEndpointProfile profile) async {
@@ -771,7 +851,9 @@ class TwitchSessionHub extends ChangeNotifier {
       throw const TwitchHubException(TwitchHubCode.notAttached);
     }
     await store.upsert(profile);
-    await _reapplyConfig();
+    await _reapplyConfig(
+      clearIfEmpty: playbackSource == TwitchPlaybackSource.customEndpoint,
+    );
   }
 
   Future<void> removeEndpointProfile(String id) async {
@@ -780,7 +862,9 @@ class TwitchSessionHub extends ChangeNotifier {
       throw const TwitchHubException(TwitchHubCode.notAttached);
     }
     await store.remove(id);
-    await _reapplyConfig();
+    await _reapplyConfig(
+      clearIfEmpty: playbackSource == TwitchPlaybackSource.customEndpoint,
+    );
   }
 
   /// Saves the routing policy and applies it.

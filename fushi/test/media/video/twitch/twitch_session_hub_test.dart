@@ -602,6 +602,14 @@ void main() {
     test('policy, filter and profiles need the hub to be attached', () async {
       final _Rig rig = _rig();
       await expectLater(
+        rig.hub.setPlaybackSource(TwitchPlaybackSource.proxyPreset),
+        _hubError(TwitchHubCode.notAttached),
+      );
+      await expectLater(
+        rig.hub.setProxyPreset('preset.pp_eu'),
+        _hubError(TwitchHubCode.notAttached),
+      );
+      await expectLater(
         rig.hub.savePolicy(const TwitchEndpointPolicy()),
         _hubError(TwitchHubCode.notAttached),
       );
@@ -623,6 +631,39 @@ void main() {
         _hubError(TwitchHubCode.notAttached),
       );
     });
+
+    test(
+      'playback source and proxy preset persist and build resolver config without starting worker',
+      () async {
+        final _Rig rig = _rig(prefs: _withClientId);
+        await rig.hub.prepare(rig.database);
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
+        expect(rig.hub.hasActiveResolverEndpoints, isFalse);
+
+        await rig.hub.setProxyPreset('preset.pp_na');
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.proxyPreset);
+        expect(rig.hub.prefs!.proxyPresetId, 'preset.pp_na');
+        expect(rig.hub.hasActiveResolverEndpoints, isTrue);
+        final ({
+          List<TwitchEndpointProfile> profiles,
+          TwitchEndpointPolicy policy,
+        })
+        cfg = rig.hub.effectiveResolverConfig();
+        expect(cfg.profiles.single.id, 'preset.pp_na');
+        expect(cfg.profiles.single.headers, isEmpty);
+        expect(cfg.policy.selectedProfile, 'preset.pp_na');
+        expect(cfg.policy.autoFailover, isFalse);
+
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.customEndpoint);
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.customEndpoint);
+        expect(rig.hub.hasActiveResolverEndpoints, isFalse);
+
+        await rig.hub.setPlaybackSource(TwitchPlaybackSource.officialPlayer);
+        expect(rig.hub.playbackSource, TwitchPlaybackSource.officialPlayer);
+        expect(rig.hub.restartNeeded, isFalse);
+        expect(rig.clientsCreated, 0);
+      },
+    );
   });
 
   group('endpoint profiles', () {

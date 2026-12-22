@@ -355,11 +355,17 @@ import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart'
         YoutubeChatReplayProbe,
         YoutubeChatReplayProbeFailed,
         probeYoutubeChatReplay;
+import 'package:fushi/src/media/audiobook/floating_lyric_lookup_host.dart'
+    show FloatingLyricLookupNotifier;
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
-import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
+import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
-import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
+import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart' show TwitchClient;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
@@ -1050,44 +1056,113 @@ Future<void> playTwitchLive(
   required String latencyProfile,
 }) async {
   if (!isTwitchSourcesAvailable) return;
+  final NavigatorState navigator = Navigator.of(context);
   final AppModel app = ProviderScope.containerOf(
     context,
     listen: false,
   ).read(appProvider);
-  Future<void> ensureSession() =>
-      TwitchSessionHub.instance.ensurePlayerSession(client);
-  final TwitchVideoClient video = TwitchVideoClient(
-    channel: channel,
-    title: title,
-    thumbnail: thumbnail,
-    latencyProfile: latencyProfile,
+  final TwitchSessionHub hub = TwitchSessionHub.instance;
+  final TwitchPlaybackSource source = hub.playbackSource;
+  Future<void> ensureSession() => hub.ensurePlayerSession(client);
+  final bool canReadChat =
+      client.authenticated && client.auth.scopes.contains('user:read:chat');
+
+  final TwitchPlaybackPlan plan = await planTwitchPlayback(
+    source: source,
+    hasEnabledCustomEndpoint: hub.hasActiveResolverEndpoints,
     resolve: () async {
       await ensureSession();
       return client.resolve(channel: channel, resolver: 'custom');
     },
-    probe: client.fetchPlaylist,
-    chat: client.authenticated && client.auth.scopes.contains('user:read:chat')
-        ? (ValueListenable<int?> position) => TwitchLiveChatController(
-            transport: ClientChatTransport(
-              client,
-              ensureSession: ensureSession,
+  );
+  if (!context.mounted) return;
+
+  switch (plan) {
+    case TwitchLibmpvPlaybackPlan(:final initialSource):
+      final TwitchVideoClient video = TwitchVideoClient(
+        channel: channel,
+        title: title,
+        thumbnail: thumbnail,
+        latencyProfile: latencyProfile,
+        initialSource: initialSource,
+        resolve: () async {
+          await ensureSession();
+          return client.resolve(channel: channel, resolver: 'custom');
+        },
+        probe: client.fetchPlaylist,
+        chat: canReadChat
+            ? (ValueListenable<int?> position) => TwitchLiveChatController(
+                transport: ClientChatTransport(
+                  client,
+                  ensureSession: ensureSession,
+                ),
+                channel: channel,
+                position: position,
+              )
+            : null,
+      );
+      await navigator.push(
+        adaptivePageRoute<void>(
+          context: context,
+          builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
+            info: video.info,
+            client: video,
+            repo: VideoBookRepository(app.database),
+            ownsRemoteClient: true,
+          ),
+        ),
+      );
+    case TwitchOfficialEmbedPlaybackPlan(
+      :final fallbackErrorCode,
+      :final noEnabledEndpoint,
+    ):
+      final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
+      final TwitchLiveChatController? chat = canReadChat
+          ? TwitchLiveChatController(
+              transport: ClientChatTransport(
+                client,
+                ensureSession: ensureSession,
+              ),
+              channel: channel,
+              position: livePosition,
+            )
+          : null;
+      final String? notice = plan.isFallback
+          ? TwitchText.fallbackNotice(
+              customEndpoint: source == TwitchPlaybackSource.customEndpoint,
+              noEnabledEndpoint: noEnabledEndpoint,
+              errorCode: fallbackErrorCode,
+            )
+          : null;
+      try {
+        await navigator.push(
+          adaptivePageRoute<void>(
+            context: context,
+            builder: (BuildContext context) => TwitchEmbedPlayerPage(
+              channel: channel,
+              title: title,
+              chat: chat,
+              ownsChat: true,
+              fallbackNotice: notice,
+              onChatLookup: (LiveChatLookup lookup, Rect charRect) {
+                FloatingLyricLookupNotifier.instance.requestLookup(
+                  lookup.term,
+                  0,
+                  selectionRect: charRect,
+                  sentence: lookup.sentence,
+                  hostModule: ModuleId.video,
+                  exactQuery: true,
+                  explicitBoundary: lookup.explicitBoundary,
+                );
+              },
+              lookupClosed: FloatingLyricLookupNotifier.instance.lookupClosed,
             ),
-            channel: channel,
-            position: position,
-          )
-        : null,
-  );
-  await Navigator.of(context).push(
-    adaptivePageRoute<void>(
-      context: context,
-      builder: (BuildContext context) => VideoFushiPage.neutralizedRemote(
-        info: video.info,
-        client: video,
-        repo: VideoBookRepository(app.database),
-        ownsRemoteClient: true,
-      ),
-    ),
-  );
+          ),
+        );
+      } finally {
+        livePosition.dispose();
+      }
+  }
 }
 
 class VideoFushiPage extends ConsumerStatefulWidget {

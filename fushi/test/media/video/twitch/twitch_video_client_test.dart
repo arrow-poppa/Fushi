@@ -111,4 +111,30 @@ void main() {
       }
     },
   );
+
+  test(
+    'initialSource is consumed once without duplicating the first resolve call',
+    () async {
+      int calls = 0;
+      final TwitchVideoClient video = TwitchVideoClient(
+        channel: 'test',
+        title: 'Test',
+        latencyProfile: 'standard',
+        initialSource: source(),
+        resolve: () async {
+          calls++;
+          return source();
+        },
+      );
+      expect(
+        (await video.remoteVideoStreamUrls(video.info.id)).streamUrl,
+        endsWith('/1080.m3u8'),
+      );
+      expect(calls, 0);
+      // A subsequent refresh always calls resolve fresh.
+      await video.remoteVideoStreamUrls(video.info.id);
+      expect(calls, 1);
+      video.close();
+    },
+  );
 }

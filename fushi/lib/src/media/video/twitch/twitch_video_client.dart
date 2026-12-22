@@ -7,6 +7,31 @@ import 'package:fushi_engine/sync/fushi_library_host_service.dart'
     show RemoteVideoInfo, RemoteVideoStreamUrls;
 import 'package:fushi_twitch/fushi_twitch.dart';
 
+const Set<String> _kAllowedPlaybackHeaders = <String>{
+  'user-agent',
+  'referer',
+  'origin',
+  'accept-language',
+};
+
+bool _isAllowedStreamUrl(String url) {
+  final Uri? uri = Uri.tryParse(url);
+  return uri != null &&
+      uri.scheme == 'https' &&
+      uri.host.isNotEmpty &&
+      uri.userInfo.isEmpty;
+}
+
+/// Validates a resolved HLS source returned by the native Rust resolver before
+/// handing it to libmpv.
+bool isValidTwitchPlaybackSource(ResolvedPlaybackSource source) =>
+    source.recovery.resolver == 'custom' &&
+    source.mediaType == 'hls' &&
+    _isAllowedStreamUrl(source.sourceUri) &&
+    !source.headers.keys.any(
+      (String key) => !_kAllowedPlaybackHeaders.contains(key.toLowerCase()),
+    );
+
 /// One channel per player. The session hub retains ownership of the worker.
 final class TwitchVideoClient
     implements
@@ -24,7 +49,9 @@ final class TwitchVideoClient
     required this.resolve,
     this.probe,
     this.chat,
-  }) : info = RemoteVideoInfo(
+    ResolvedPlaybackSource? initialSource,
+  }) : _pendingInitialSource = initialSource,
+       info = RemoteVideoInfo(
          id: 'twitch:live:${channel.toLowerCase()}',
          title: title,
          hasCover: thumbnail != null,
@@ -40,6 +67,7 @@ final class TwitchVideoClient
       chat?.call(position);
   @override
   final String latencyProfile;
+  ResolvedPlaybackSource? _pendingInitialSource;
   ResolvedPlaybackSource? _source;
   List<QualityVariant> _variants = const [];
   QualityVariant? _preferred;
@@ -86,14 +114,6 @@ final class TwitchVideoClient
     _selected = index;
   }
 
-  static bool _allowed(String url) {
-    final Uri? uri = Uri.tryParse(url);
-    return uri != null &&
-        uri.scheme == 'https' &&
-        uri.host.isNotEmpty &&
-        uri.userInfo.isEmpty;
-  }
-
   @override
   Future<RemoteVideoStreamUrls> remoteVideoStreamUrls(
     String id, {
@@ -103,23 +123,16 @@ final class TwitchVideoClient
       throw StateError('Invalid live channel');
     }
     final int generation = ++_generation;
-    // Refresh on each open/retry. Signed playlist URIs never serve as stable IDs.
-    final ResolvedPlaybackSource source = await resolve();
-    if (source.recovery.resolver != 'custom' ||
-        source.mediaType != 'hls' ||
-        !_allowed(source.sourceUri) ||
-        source.headers.keys.any(
-          (key) => !const {
-            'user-agent',
-            'referer',
-            'origin',
-            'accept-language',
-          }.contains(key.toLowerCase()),
-        )) {
+    // Consume a freshly pre-resolved source once; subsequent retries/refreshes
+    // always re-resolve through the native core.
+    final ResolvedPlaybackSource? initial = _pendingInitialSource;
+    _pendingInitialSource = null;
+    final ResolvedPlaybackSource source = initial ?? await resolve();
+    if (!isValidTwitchPlaybackSource(source)) {
       throw const TwitchException('invalid_source');
     }
     final List<QualityVariant> variants = source.qualityVariants
-        .where((v) => _allowed(v.uri))
+        .where((QualityVariant v) => _isAllowedStreamUrl(v.uri))
         .toList();
     final QualityVariant? preferred = _preferred;
     int index = preferred == null
@@ -207,6 +220,7 @@ final class TwitchVideoClient
   void close() {
     _closed = true;
     _generation++;
+    _pendingInitialSource = null;
     _variants = const [];
     _source = null;
     _preferred = null;

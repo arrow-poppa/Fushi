@@ -306,8 +306,7 @@ void main() {
         'client-id',
         'account',
         'feed',
-        'endpoints',
-        'routing',
+        'playback',
         'health',
         'filter',
         'diagnostics',
@@ -318,6 +317,38 @@ void main() {
           reason: section,
         );
       }
+      expect(
+        find.byKey(const ValueKey<String>('twitch-section-endpoints')),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+
+      // Proxy preset picker fits cleanly and persists selection without starting worker.
+      await _tapText(tester, TwitchText.playbackSourceProxy);
+      expect(
+        find.byKey(const ValueKey<String>('twitch-proxy-presets')),
+        findsOneWidget,
+      );
+      expect(find.text(TwitchText.proxyThirdPartyTag), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey<String>('twitch-proxy-row-preset.pp_na')),
+      );
+      await tester.pumpAndSettle();
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.proxyPreset);
+      expect(rig.hub.prefs!.proxyPresetId, 'preset.pp_na');
+      expect(tester.takeException(), isNull);
+
+      // Custom endpoint mode reveals custom profiles and routing sections.
+      await _tapText(tester, TwitchText.playbackSourceCustom);
+      for (final String section in <String>['endpoints', 'routing']) {
+        expect(
+          find.byKey(ValueKey<String>('twitch-section-$section')),
+          findsOneWidget,
+          reason: section,
+        );
+      }
+      expect(rig.hub.playbackSource, TwitchPlaybackSource.customEndpoint);
+      expect(rig.clientsCreated, 0);
       // A RenderFlex that overflowed is reported as an exception.
       expect(tester.takeException(), isNull);
     });

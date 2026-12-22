@@ -28,7 +28,9 @@ import 'package:fushi/src/media/video/twitch/twitch_settings_client_id.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_common.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_endpoints.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_network.dart';
+import 'package:fushi/src/media/video/twitch/twitch_settings_playback.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/utils/components/fushi_design_tokens.dart';
 import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi/src/utils/components/fushi_inline_notice.dart';
@@ -122,18 +124,20 @@ class _TwitchSettingsPageState extends State<TwitchSettingsPage> {
       listenable: _hub,
       builder: (BuildContext context, Widget? _) => _body(context),
     );
-    if (!widget.standalone) return body;
-    return FushiPageScaffold(
-      title: TwitchText.settingsTitle,
-      body: Builder(
-        builder: (BuildContext context) => FushiFloatingChromeInset(
-          top: MediaQuery.paddingOf(context).top,
-          child: ListView(
-            padding: EdgeInsets.only(
-              top: FushiFloatingChromeInset.of(context) + 8,
-              bottom: MediaQuery.paddingOf(context).bottom + 32,
+    if (!widget.standalone) return TwitchThemeScope(child: body);
+    return TwitchThemeScope(
+      child: FushiPageScaffold(
+        title: TwitchText.settingsTitle,
+        body: Builder(
+          builder: (BuildContext context) => FushiFloatingChromeInset(
+            top: MediaQuery.paddingOf(context).top,
+            child: ListView(
+              padding: EdgeInsets.only(
+                top: FushiFloatingChromeInset.of(context) + 8,
+                bottom: MediaQuery.paddingOf(context).bottom + 32,
+              ),
+              children: <Widget>[body],
             ),
-            children: <Widget>[body],
           ),
         ),
       ),
@@ -160,13 +164,18 @@ class _TwitchSettingsPageState extends State<TwitchSettingsPage> {
     if (!_hub.prepared) {
       return const <Widget>[_Loading()];
     }
+    final bool showCustomEndpoints =
+        _hub.playbackSource == TwitchPlaybackSource.customEndpoint;
     final List<(String, Widget)> sections = <(String, Widget)>[
       ('overview', TwitchOverviewSection(hub: _hub)),
       ('client-id', TwitchClientIdSection(hub: _hub)),
       ('account', TwitchAccountSection(hub: _hub)),
       ('feed', TwitchFeedSettingsSection(hub: _hub)),
-      ('endpoints', TwitchEndpointsSection(hub: _hub)),
-      ('routing', TwitchRoutingSection(hub: _hub)),
+      ('playback', TwitchPlaybackSection(hub: _hub)),
+      if (showCustomEndpoints) ...<(String, Widget)>[
+        ('endpoints', TwitchEndpointsSection(hub: _hub)),
+        ('routing', TwitchRoutingSection(hub: _hub)),
+      ],
       ('health', TwitchHealthSection(hub: _hub)),
       ('filter', TwitchFilterSection(hub: _hub)),
       ('diagnostics', TwitchDiagnosticsSection(hub: _hub)),

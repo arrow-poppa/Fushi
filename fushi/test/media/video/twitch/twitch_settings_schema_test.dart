@@ -15,17 +15,19 @@ import '../../../helpers/source_guard.dart';
 const String _twitchDir = 'lib/src/media/video/twitch';
 const String _schemaPath = 'lib/src/settings/settings_schema_services.dart';
 
-/// The session hub's own files: gate, vault, preferences, profiles, sign-in
-/// and text.
+/// The session hub's own files: gate, vault, preferences, presets, profiles,
+/// sign-in, shared Twitch theme and text.
 const List<String> _hubFiles = <String>[
   'twitch_gate.dart',
   'twitch_secure_vault.dart',
   'twitch_languages.dart',
   'twitch_endpoint_config.dart',
   'twitch_endpoint_store.dart',
+  'twitch_proxy_presets.dart',
   'twitch_prefs.dart',
   'twitch_device_login.dart',
   'twitch_strings.dart',
+  'twitch_theme.dart',
   'twitch_session_hub.dart',
 ];
 
@@ -37,6 +39,7 @@ const List<String> _settingsFileNames = <String>[
   'twitch_settings_endpoints.dart',
   'twitch_settings_network.dart',
   'twitch_settings_page.dart',
+  'twitch_settings_playback.dart',
 ];
 
 /// What a settings or hub file may import from this package.
@@ -55,6 +58,9 @@ const List<String> _hubImportPrefixes = <String>[
 /// import cycle.
 const List<String> _frontEnd = <String>[
   'twitch_feed_page',
+  'twitch_channel_page',
+  'twitch_embed_player_page',
+  'twitch_playback_launcher',
   'twitch_stream_card',
   'twitch_video_client',
   'twitch_live_chat',
@@ -74,12 +80,22 @@ const List<String> _bannedLiterals = <String>[
   'jtvnw.net',
   'ttv.lol',
   'purpletv',
+  'rhhhhhhh.live',
   'client_secret',
   'client-secret',
   'clientsecret',
   'adblock',
   'twitch_api',
   'twitch-irc',
+];
+
+/// Built-in opt-in third-party proxy preset domains are allowed strictly inside
+/// [_presetRegistryFile] per user decision 2026-12-22
+/// (`docs/agent/decision-board.md`), and banned in every other file.
+const String _presetRegistryFile = 'twitch_proxy_presets.dart';
+const List<String> _presetConfinementLiterals = <String>[
+  'luminous.dev',
+  'cdn-perfprod.com',
 ];
 
 final RegExp _packageImport = RegExp(r"import\s+'package:fushi/([^']+)'");
@@ -258,15 +274,28 @@ void main() {
   group('the session hub files', () {
     test('write no third-party address, credential or Twitch host', () {
       for (final File file in _ownedFiles()) {
+        final String name = _name(file);
         final String code = _code(file).toLowerCase();
         for (final String banned in _bannedLiterals) {
           expect(
             code.contains(banned),
             isFalse,
             reason:
-                '${_name(file)} contains "$banned". Fushi ships no endpoint '
-                'and no credential, and the native core owns every request.',
+                '$name contains "$banned". Credentials, Twitch API hosts and '
+                'unverified third-party hosts stay out of Dart code.',
           );
+        }
+        if (name != _presetRegistryFile) {
+          for (final String confined in _presetConfinementLiterals) {
+            expect(
+              code.contains(confined),
+              isFalse,
+              reason:
+                  '$name contains "$confined". Built-in proxy preset hosts '
+                  '(user decision 2026-12-22) are confined strictly to '
+                  '$_presetRegistryFile.',
+            );
+          }
         }
       }
     });

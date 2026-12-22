@@ -23,17 +23,23 @@ void main() {
     return file.readAsStringSync();
   }
 
-  /// The files of the session, sign-in and settings (the player, the media
-  /// client, the chat controller and the feed are written separately and are
-  /// not scanned here).
-  List<File> ownFiles() => <File>[
+  List<File> allTwitchFiles() => <File>[
     for (final FileSystemEntity e in Directory(dir).listSync())
-      if (e is File &&
-          e.path.endsWith('.dart') &&
-          !e.path.contains('twitch_video_client') &&
-          !e.path.contains('twitch_live_chat') &&
-          !e.path.contains('twitch_feed'))
-        e,
+      if (e is File && e.path.endsWith('.dart')) e,
+  ];
+
+  /// The files of the session, sign-in and settings (the player, the media
+  /// client, the chat controller, the channel page and the feed are written
+  /// separately and are not scanned here).
+  List<File> ownFiles() => <File>[
+    for (final File file in allTwitchFiles())
+      if (!file.path.contains('twitch_video_client') &&
+          !file.path.contains('twitch_live_chat') &&
+          !file.path.contains('twitch_feed') &&
+          !file.path.contains('twitch_channel_page') &&
+          !file.path.contains('twitch_embed_player') &&
+          !file.path.contains('twitch_playback_launcher'))
+        file,
   ];
 
   group('gate', () {
@@ -91,7 +97,7 @@ void main() {
   group('sources', () {
     test('no Twitch file branches on the iOS platform itself', () {
       final List<String> offenders = <String>[
-        for (final File file in ownFiles())
+        for (final File file in allTwitchFiles())
           if (compactCode(file.readAsStringSync()).contains('Platform.isIOS'))
             file.path,
       ];
@@ -179,9 +185,11 @@ void main() {
     });
 
     test('no third-party endpoint or credential is written in the code', () {
-      // Fushi ships no resolver, proxy or Twitch application of its own: every
-      // address comes from the user. These hosts must never appear in code.
-      const List<String> forbidden = <String>[
+      // User decision (2026-12-22, docs/agent/decision-board.md): opt-in
+      // third-party proxy preset hostnames are confined strictly to
+      // `twitch_proxy_presets.dart`. Every other forbidden host, credential,
+      // and proxy domain stays banned everywhere in Twitch Dart code.
+      const List<String> globallyForbidden = <String>[
         'purpletv',
         'ttv.lol',
         'jtvnw.net',
@@ -191,12 +199,24 @@ void main() {
         'id.twitch',
         'client_secret',
         'client-secret',
+        'rhhhhhhh.live',
       ];
+      const List<String> presetHostLiterals = <String>[
+        'luminous.dev',
+        'cdn-perfprod.com',
+      ];
+      const String presetRegistryFile = 'twitch_proxy_presets.dart';
       final List<String> offenders = <String>[];
-      for (final File file in ownFiles()) {
+      for (final File file in allTwitchFiles()) {
+        final String name = file.uri.pathSegments.last;
         final String code = maskComments(file.readAsStringSync()).toLowerCase();
-        for (final String needle in forbidden) {
+        for (final String needle in globallyForbidden) {
           if (code.contains(needle)) offenders.add('${file.path}: $needle');
+        }
+        if (name != presetRegistryFile) {
+          for (final String needle in presetHostLiterals) {
+            if (code.contains(needle)) offenders.add('${file.path}: $needle');
+          }
         }
       }
       expect(offenders, isEmpty);

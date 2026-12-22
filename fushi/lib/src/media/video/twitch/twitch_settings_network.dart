@@ -93,7 +93,10 @@ class _TwitchHealthSectionState extends State<TwitchHealthSection>
 
   @override
   Widget build(BuildContext context) {
-    final bool hasProfiles = _hub.endpoints?.profiles.isNotEmpty ?? false;
+    final bool hasProfiles = _hub.effectiveResolverConfig().profiles.isNotEmpty;
+    final bool officialActive =
+        _hub.playbackSource == TwitchPlaybackSource.officialPlayer &&
+        !hasProfiles;
     final List<EndpointHealthStatus> health = _hub.health;
     final bool canStart = _hub.canStart;
     return Column(
@@ -105,7 +108,12 @@ class _TwitchHealthSectionState extends State<TwitchHealthSection>
         TwitchGroup(
           children: <Widget>[
             if (!hasProfiles)
-              const TwitchHint(TwitchText.healthNoEndpoints, bottom: 0)
+              TwitchHint(
+                officialActive
+                    ? TwitchText.healthOfficialActive
+                    : TwitchText.healthNoEndpoints,
+                bottom: 0,
+              )
             else ...<Widget>[
               if (health.isEmpty)
                 TwitchHint(

@@ -145,34 +145,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
     }
     try {
       final client = await _hub.ensureReady();
-      await _hub.ensurePlayerSession(client);
-      final report = await client.checkEndpoints();
       if (!mounted || !from.mounted || client != _hub.client) return;
-      if (!report.endpoints.any((e) => e.enabled)) {
-        await Navigator.of(from).push(
-          adaptivePageRoute<void>(
-            context: from,
-            builder: (context) => FushiPageScaffold(
-              title: channel,
-              extendBodyBehindHeader: false,
-              body: ListView(
-                padding: const EdgeInsets.all(16),
-                children: [
-                  const Text(
-                    'To play a live stream in Fushi, add an authorized HTTPS endpoint in Twitch settings.',
-                  ),
-                  FushiFilledButton(
-                    onPressed: _settings,
-                    child: const Text('Twitch settings'),
-                  ),
-                  _ExternalLink(url: 'https://www.twitch.tv/$channel'),
-                ],
-              ),
-            ),
-          ),
-        );
-        return;
-      }
       await widget.onPlay(
         from,
         client: client,

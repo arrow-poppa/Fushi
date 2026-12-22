@@ -19,7 +19,7 @@ abstract final class TwitchText {
   static const String name = 'Twitch';
   static const String settingsTitle = 'Twitch';
   static const String settingsRowSubtitle =
-      'Client ID, sign-in, live resolver, filter and diagnostics';
+      'Account, playback source, live chat, filter and diagnostics';
 
   // ── hub status ───────────────────────────────────────────────────────────
 
@@ -154,12 +154,79 @@ abstract final class TwitchText {
     _ => latencyStandard,
   };
 
-  // ── live resolver ────────────────────────────────────────────────────────
+  // ── playback source ──────────────────────────────────────────────────────
 
-  static const String resolverSection = 'Live resolver';
+  static const String playbackSection = 'Playback';
+  static const String playbackSourceTitle = 'Video source';
+  static const String playbackSourceOfficial = 'Official';
+  static const String playbackSourceProxy = 'Proxy';
+  static const String playbackSourceCustom = 'Custom';
+  static const String playbackSourceOfficialHint =
+      'Plays streams using Twitch’s official player inside Fushi. Works out '
+      'of the box with live chat.';
+  static const String playbackSourceProxyHint =
+      'Plays streams in Fushi’s video player through a third-party proxy. '
+      'Falls back to the official player if the proxy fails.';
+  static const String playbackSourceCustomHint =
+      'Plays streams in Fushi’s video player through your own HTTPS server. '
+      'Falls back to the official player if it fails.';
+  static const String officialPlayerCardTitle = 'Official Twitch player';
+  static const String officialPlayerCardBody =
+      'Streams open in Twitch’s official embedded player. No third-party '
+      'proxy is contacted, and your Twitch sign-in stays separate.';
+  static const String proxyPresetTitle = 'Proxy server';
+  static const String proxyThirdPartyTag = 'Third-party';
+  static const String proxyPresetHint =
+      'Operated by third parties and only receives the channel name — never '
+      'your Twitch sign-in or cookies. Availability is not guaranteed.';
+
+  static String proxySelectedSummary(String label, String host) =>
+      'Selected: $label ($host)';
+
+  // ── official embedded player & fallback ──────────────────────────────────
+
+  static const String embedToggleChat = 'Toggle live chat';
+  static const String embedReload = 'Reload player';
+  static const String embedOpenExternal = 'Open on Twitch';
+  static const String embedChatSignInHint =
+      'Sign in to Twitch in settings to view live chat and look up words.';
+  static const String embedInvalidChannel = 'This channel name is not valid.';
+  static const String fallbackNoCustomEndpoint =
+      'No custom endpoint is enabled — using the official Twitch player.';
+
+  static String fallbackNotice({
+    required bool customEndpoint,
+    required bool noEnabledEndpoint,
+    String? errorCode,
+  }) {
+    if (noEnabledEndpoint) return fallbackNoCustomEndpoint;
+    final String target = customEndpoint ? 'custom endpoint' : 'proxy';
+    return switch (errorCode) {
+      'timeout' =>
+        'The $target took too long to answer — using the official Twitch '
+            'player.',
+      'circuit_open' =>
+        'The $target is cooling down after failures — using the official '
+            'Twitch player.',
+      'blocked_by_filter' =>
+        'The request filter blocked the $target — using the official Twitch '
+            'player.',
+      'not_found' =>
+        'The $target could not find this channel — using the official Twitch '
+            'player.',
+      'configuration_required' =>
+        'Restart Twitch in settings to apply changes — using the official '
+            'Twitch player.',
+      _ => 'The $target is unavailable — using the official Twitch player.',
+    };
+  }
+
+  // ── custom endpoints ─────────────────────────────────────────────────────
+
+  static const String resolverSection = 'Custom endpoints';
   static const String resolverHint =
-      'Fushi plays live channels only through an address you provide and '
-      'ships none. Twitch sign-in tokens are never sent to it.';
+      'Optional HTTPS servers you provide. Only the channel name is sent — '
+      'never your Twitch sign-in or cookies.';
   static const String endpointsEmpty = 'No endpoint profiles yet.';
   static const String endpointAdd = 'Add profile';
   static const String endpointEdit = 'Edit';
@@ -252,7 +319,11 @@ abstract final class TwitchText {
   static const String healthSection = 'Health';
   static const String healthCheck = 'Check now';
   static const String healthNone = 'No endpoint has been checked yet.';
-  static const String healthNoEndpoints = 'Add a profile to check it.';
+  static const String healthNoEndpoints =
+      'Select a proxy server or add a custom endpoint to check its health.';
+  static const String healthOfficialActive =
+      'Using the official Twitch player. Switch video source to a proxy or '
+      'custom endpoint to check endpoint health.';
   static const String healthNotChecked =
       'Not checked yet. Check now asks every profile that has a health '
       'address.';
@@ -374,15 +445,16 @@ abstract final class TwitchText {
     'unsupported_by_helix_api' => 'Twitch does not offer this action to apps.',
     // Playback.
     'authorization_required' || 'direct_unavailable' =>
-      'Fushi does not play Twitch directly. Add your own live resolver in the '
-          'Twitch settings.',
+      'Direct stream playback is unavailable. Use the official Twitch player '
+          'or a proxy in Twitch settings.',
     'invalid_channel' => 'That is not a valid Twitch channel name.',
     'invalid_profile' =>
       'An endpoint profile is not valid. Check it in the Twitch settings.',
     'too_many_profiles' =>
       'At most $kTwitchMaxEndpointProfiles profiles can be kept.',
     'no_endpoint' =>
-      'No live resolver is set up. Add one in the Twitch settings.',
+      'No custom endpoint is enabled. Add one in Twitch settings or use the '
+          'official player.',
     'circuit_open' =>
       'Every live resolver is cooling down after failures. Try again soon.',
     'endpoint_failed' => 'The live resolver did not return a stream.',

@@ -15353,6 +15353,9 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   ) {
     final int action = _asbConfig.doubleTapSeekSeconds;
     if (action == 0) return false; // 关：双击全部走暂停/全屏（向后兼容默认）。
+    // A stream that cannot seek keeps pause/fullscreen on a side double tap
+    // instead of announcing a seek that never happens.
+    if (_mediaCapabilities?.canSeek == false) return false;
     final RenderObject? renderObject = controlsContext.findRenderObject();
     if (renderObject is! RenderBox || !renderObject.hasSize) return false;
     final double width = renderObject.size.width;

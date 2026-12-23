@@ -201,6 +201,8 @@ extension _VideoSpeed on _VideoFushiPageState {
   /// Cancels any active hold/long-press temporary speed first so releasing the
   /// button later never overwrites the toggled speed.
   Future<void> _toggleCustomSpeed() async {
+    // A stream without speed control (live) must not show a speed notice.
+    if (_mediaCapabilities?.canChangeSpeed == false) return;
     if (_holdSpeedActive || _longPressPreviousSpeed != null) {
       _holdSpeedActive = false;
       _longPressPreviousSpeed = null;

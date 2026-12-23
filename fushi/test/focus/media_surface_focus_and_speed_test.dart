@@ -380,6 +380,12 @@ void main() {
         final int awaitOpIdx = toggleBody.indexOf('await op;');
         expect(showOsdIdx, isNonNegative);
         expect(awaitOpIdx, greaterThan(showOsdIdx));
+        // A stream without speed control must not show a speed notice.
+        final int gateIdx = toggleBody.indexOf(
+          'if (_mediaCapabilities?.canChangeSpeed == false) return;',
+        );
+        expect(gateIdx, isNonNegative);
+        expect(gateIdx, lessThan(showOsdIdx));
       },
     );
   });

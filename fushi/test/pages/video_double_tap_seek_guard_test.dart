@@ -241,6 +241,15 @@ void main() {
         isTrue,
         reason: '配置 0=关时必须早返回 false（交回平台分流，不分区）',
       );
+      // A stream that cannot seek (live) must not announce a seek.
+      expect(
+        body.contains(
+          'if (_mediaCapabilities?.canSeek == false) return false;',
+        ),
+        isTrue,
+        reason:
+            'a non-seekable stream must keep pause/fullscreen on double tap',
+      );
       // 用本地坐标拿 dx + 宽度做三等分（globalToLocal）。
       expect(
         body.contains('globalToLocal(globalPosition).dx'),

@@ -176,6 +176,34 @@ void main() {
     });
   });
 
+  group('chat panel load (video_live_chat_panel.dart)', () {
+    test('the periodic mpv line carries the chat panel counts', () {
+      final String src = code(
+        'lib/src/media/video/video_player_controller.dart',
+      );
+      final int idx = src.indexOf('Future<void> _sampleBlackFlicker(');
+      final int bodyStart = src.indexOf('async {', idx);
+      final String body = src.substring(idx, src.indexOf('\n  }', bodyStart));
+      expect(body, contains('VideoChatLoad.read()'));
+      expect(body, contains('chat.describeSince(_lastChatLoad)'));
+    });
+
+    test('the panel counts its work only while the diagnostics are on', () {
+      final String src = code('lib/src/media/video/video_live_chat_panel.dart');
+      // The mount count is kept always: the log can be switched on later.
+      expect(src, contains('VideoChatLoad.panels++;'));
+      expect(src, contains('VideoChatLoad.panels--;'));
+      for (final String count in <String>['updates', 'rows']) {
+        expect(
+          src,
+          contains(
+            'if (VideoDiagLog.instance.enabled) VideoChatLoad.$count++;',
+          ),
+        );
+      }
+    });
+  });
+
   group('视频页（video_fushi_page.dart）', () {
     late String src;
     setUpAll(

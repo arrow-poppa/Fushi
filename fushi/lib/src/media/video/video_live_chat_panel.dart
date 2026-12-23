@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart';
 import 'package:fushi/i18n/strings.g.dart';
+import 'package:fushi/src/diagnostics/video_chat_load.dart';
+import 'package:fushi/src/diagnostics/video_diag_log.dart';
 import 'package:fushi/src/focus/fushi_focus_scroll.dart';
 import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
@@ -261,6 +263,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   @override
   void initState() {
     super.initState();
+    VideoChatLoad.panels++;
     widget.chat.addListener(_onChatChanged);
     widget.chat.position.addListener(_onPosition);
     widget.chat.attachViewer();
@@ -313,6 +316,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
 
   @override
   void dispose() {
+    VideoChatLoad.panels--;
     _attachedGamepadController?.detach(_gamepadDelegate);
     _attachedGamepadController = null;
     widget.chat.removeListener(_onChatChanged);
@@ -374,6 +378,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
 
   void _onChatChanged() {
     if (!mounted) return;
+    if (VideoDiagLog.instance.enabled) VideoChatLoad.updates++;
     // 会话跳转换了窗口（列表清空）：之前冻结的位置已不在新窗口里，回到跟随。
     if (widget.chat.messages.isEmpty && !widget.chat.realtime) {
       _resetFollow();
@@ -850,6 +855,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     required bool current,
     bool gamepadSelected = false,
   }) {
+    if (VideoDiagLog.instance.enabled) VideoChatLoad.rows++;
     final GlobalKey textKey = _textKeys.putIfAbsent(m.id, GlobalKey.new);
     _keyedMessages[m.id] = m;
     final Color textColor = SubtitleTranscriptRow.textColorOf(

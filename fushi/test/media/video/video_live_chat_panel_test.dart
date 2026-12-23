@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/i18n/strings.g.dart';
+import 'package:fushi/src/diagnostics/video_chat_load.dart';
+import 'package:fushi/src/diagnostics/video_diag_log.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
 import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart';
@@ -316,4 +318,27 @@ void main() {
     await tester.pump();
     expect(reprobes, 1);
   });
+
+  for (final bool on in <bool>[false, true]) {
+    testWidgets('counts its work for the video diagnostics, diagnostics $on', (
+      WidgetTester tester,
+    ) async {
+      addTearDown(VideoDiagLog.instance.resetForTesting);
+      if (on) VideoDiagLog.instance.enableForTesting();
+      final _Harness h = _Harness(<YoutubeChatReplayPage>[
+        _page(<YoutubeChatMessage>[_msg('a', 1000, 'x'), _msg('b', 2000, 'y')]),
+      ]);
+      h.position.value = 5000;
+      final VideoChatLoadReading before = VideoChatLoad.read();
+      await _pump(tester, h);
+      expect(VideoChatLoad.panels, before.panels + 1);
+      // The loaded page told the panel once and it drew both rows.
+      expect(VideoChatLoad.updates > before.updates, on);
+      expect(VideoChatLoad.rows >= before.rows + 2, on);
+      if (!on) expect(VideoChatLoad.rows, before.rows);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(VideoChatLoad.panels, before.panels);
+    });
+  }
 }

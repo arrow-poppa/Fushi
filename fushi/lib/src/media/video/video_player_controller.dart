@@ -7,6 +7,7 @@ import 'dart:isolate';
 import 'dart:ui' show Rect, Size;
 
 import 'package:flutter/foundation.dart';
+import 'package:fushi/src/diagnostics/video_chat_load.dart';
 import 'package:fushi/src/diagnostics/video_diag_log.dart';
 import 'package:fushi/src/diagnostics/video_diag_stats.dart';
 import 'package:fushi/src/media/range_playback.dart';
@@ -1193,6 +1194,9 @@ class VideoPlayerController extends ChangeNotifier
 
   /// BUG-5200：上一次原生出帧计数（`present` 行的增量基线）；每次 load 清空。
   VideoPresentStats? _lastPresentStats;
+
+  /// The chat panel counts at the last periodic line, their baseline.
+  VideoChatLoadReading? _lastChatLoad;
 
   @override
   AudioCue? get currentCue => _currentCue;
@@ -3926,6 +3930,7 @@ class VideoPlayerController extends ChangeNotifier
     _blackFlickerDetector.resetWindows();
     _lastFlickerSampleAt = null;
     _lastPresentStats = null;
+    _lastChatLoad = null;
     _flickerHwdecActive = null;
     await _playingSub?.cancel();
     _playingSub = null;
@@ -4725,13 +4730,16 @@ class VideoPlayerController extends ChangeNotifier
           _lastDiagStats,
           windowMs,
         );
+        final VideoChatLoadReading chat = VideoChatLoad.read();
         videoDiag(
           VideoDiagCategory.mpvStats,
           degraded ? VideoDiagLevel.warn : VideoDiagLevel.v,
           'playing=$isPlaying window=${windowMs}ms '
-          '${snapshot.describeSince(_lastDiagStats, windowMs)}',
+          '${snapshot.describeSince(_lastDiagStats, windowMs)} '
+          '${chat.describeSince(_lastChatLoad)}',
         );
         _lastDiagStats = snapshot;
+        _lastChatLoad = chat;
         await _logPresentStats(player, loadToken, windowMs);
       }
 

@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "Listo",
   "video_live_chat_empty": "No hay mensajes de chat hasta este punto",
   "video_live_chat_failed": "No se pudo cargar la repetición del chat",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "Volver al momento actual",
   "video_live_chat_loading": "Cargando repetición del chat…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

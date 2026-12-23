@@ -6,7 +6,7 @@ import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
-  TwitchChatEntry(this.original, int at)
+  TwitchChatEntry(this.original, int at, {this.followsGap = false})
     : super(
         id: original.id,
         offsetMs: at,
@@ -17,6 +17,8 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
   final NormalizedChatMessage original;
   @override
   String get prefix => original.badges.map((b) => '[${b.setId}] ').join();
+  @override
+  bool followsGap;
   @override
   String get reply => original.reply?.parentUserLogin == null
       ? ''
@@ -59,10 +61,15 @@ final class TwitchChatWindow {
   final ListQueue<TwitchChatEntry> _pending = ListQueue();
   late final List<TwitchChatEntry> messages = UnmodifiableListView(_visible);
   int _units = 0, _pendingUnits = 0;
+
+  /// Whether anything was lost since the chat started. Where it was lost is on
+  /// the message that follows it, [TwitchChatEntry.followsGap].
   bool gap = false;
+  bool _gapBeforeNext = false;
 
   void markGap() {
     gap = true;
+    _gapBeforeNext = true;
   }
 
   int get pendingCount => _pending.length;
@@ -83,6 +90,18 @@ final class TwitchChatWindow {
   }
 
   void _remove(bool Function(TwitchChatEntry) remove) {
+    // A removed message may be the one that marks where messages were lost: the
+    // mark moves to the message that takes its place.
+    bool lost = false;
+    for (final TwitchChatEntry entry in _visible.followedBy(_pending)) {
+      if (remove(entry)) {
+        lost = lost || entry.followsGap;
+      } else if (lost) {
+        entry.followsGap = true;
+        lost = false;
+      }
+    }
+    if (lost) _gapBeforeNext = true;
     _visible.removeWhere(remove);
     _pending.removeWhere(remove);
     _units = _visible.fold(0, (int sum, e) => sum + e.text.length);
@@ -98,17 +117,29 @@ final class TwitchChatWindow {
     for (final ChatItem item in items) {
       switch (item) {
         case ChatMessageItem(:final message):
-          final TwitchChatEntry entry = TwitchChatEntry(message, positionMs);
+          final TwitchChatEntry entry = TwitchChatEntry(
+            message,
+            positionMs,
+            followsGap: _gapBeforeNext,
+          );
           if (entry.id.isEmpty || entry.text.length > maxUnits) {
-            gap = changed = true;
+            markGap();
+            changed = true;
           } else if (frozen) {
+            _gapBeforeNext = false;
             _pending.addLast(entry);
             _pendingUnits += entry.text.length;
             while (_pending.length > capacity || _pendingUnits > maxUnits) {
               _pendingUnits -= _pending.removeFirst().text.length;
               gap = changed = true;
+              if (_pending.isEmpty) {
+                _gapBeforeNext = true;
+              } else {
+                _pending.first.followsGap = true;
+              }
             }
           } else {
+            _gapBeforeNext = false;
             _append(entry);
             changed = true;
           }
@@ -117,6 +148,8 @@ final class TwitchChatWindow {
           changed = true;
         case ChatClearItem(:final userId):
           _remove((e) => userId == null || e.original.userId == userId);
+          // A cleared chat has nothing before the next message to be missing.
+          if (userId == null) _gapBeforeNext = false;
           changed = true;
         case ChatNoticeItem() || ChatUnknownItem():
           break;
@@ -228,6 +261,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   final List<StreamSubscription<Object>> _subscriptions = [];
   ChatSession? _session;
   int _viewers = 0, _epoch = 0;
+  bool _joining = false;
   bool _disposed = false;
   @override
   String get videoId => 'twitch:live:${channel.toLowerCase()}';
@@ -235,7 +269,8 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   int get positionMs => position.value ?? 0;
   @override
   bool get realtime => true;
-  @override
+
+  /// Whether anything was lost since the chat started.
   bool get gap => _window.gap;
   @override
   bool get probeFailed => false;
@@ -274,14 +309,21 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     }
   }
 
+  /// The channel is joined by the first viewer and stays joined until
+  /// [dispose], so a tab switch or a rotation, which unmounts one chat panel and
+  /// mounts another, neither leaves it nor loses messages. A connection that
+  /// failed is joined again by the next viewer.
   @override
   void attachViewer() {
-    if (++_viewers == 1) unawaited(_join());
+    if (++_viewers > 1 || _joining) return;
+    if (_session != null && status != LiveChatStatus.failed) return;
+    _stop();
+    unawaited(_join());
   }
 
   @override
   void detachViewer() {
-    if (_viewers > 0 && --_viewers == 0) _stop();
+    if (_viewers > 0) _viewers--;
   }
 
   @override
@@ -295,7 +337,6 @@ final class TwitchLiveChatController extends VideoLiveChatController {
 
   bool _accept(String id, int generation) =>
       !_disposed &&
-      _viewers > 0 &&
       id == _session?.sessionId &&
       generation == _session?.generation;
 
@@ -386,12 +427,14 @@ final class TwitchLiveChatController extends VideoLiveChatController {
 
   Future<void> _join() async {
     final int epoch = ++_epoch;
+    _joining = false;
     if (missingChatScope) {
       status = LiveChatStatus.failed;
       _notice = LiveChatNotice.scopeMissing;
       notifyListeners();
       return;
     }
+    _joining = true;
     status = LiveChatStatus.loading;
     _notice = LiveChatNotice.connecting;
     notifyListeners();
@@ -438,9 +481,9 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     try {
       final ChatSession session = await transport.join(channel);
       if (_disposed || epoch != _epoch) {
-        if (_viewers == 0) {
-          unawaited(_leave(session));
-        }
+        // A newer join replaces this session in the client; a disposed chat
+        // has to leave it itself.
+        if (_disposed) unawaited(_leave(session));
         return;
       }
       _session = session;
@@ -462,6 +505,9 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       _subscriptions.clear();
       status = LiveChatStatus.failed;
       _notice = _failureNotice(error.code);
+    } finally {
+      // Whatever the join ended with, the next viewer may join again.
+      if (epoch == _epoch) _joining = false;
     }
     notifyListeners();
   }

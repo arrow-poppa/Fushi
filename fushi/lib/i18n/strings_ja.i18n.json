@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "完了",
   "video_live_chat_empty": "この時点までのチャットメッセージはありません",
   "video_live_chat_failed": "チャットリプレイを読み込めませんでした",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "現在に戻る",
   "video_live_chat_loading": "チャットリプレイを読み込み中…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

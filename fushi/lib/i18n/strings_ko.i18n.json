@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "완료",
   "video_live_chat_empty": "이 시점까지 채팅 메시지가 없습니다",
   "video_live_chat_failed": "채팅 다시보기를 불러올 수 없습니다",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "현재 위치로",
   "video_live_chat_loading": "채팅 다시보기를 불러오는 중…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

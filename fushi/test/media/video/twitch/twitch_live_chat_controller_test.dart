@@ -299,14 +299,171 @@ void main() {
       expect(chat.status, LiveChatStatus.failed);
       expect(chat.notice, LiveChatNotice.connectionStopped);
       expect(chat.canSend, isFalse);
+      // The viewers going away is not the chat closing: see the remount test.
+      chat.detachViewer();
       chat.detachViewer();
       expect(transport.leaves, 0);
+      expect(transport.messages.hasListener, isTrue);
+    },
+  );
+
+  test(
+    'a panel that remounts finds the channel joined; a failed one is joined again',
+    () async {
+      final transport = _Transport();
+      final position = ValueNotifier<int?>(0);
+      final chat = TwitchLiveChatController(
+        transport: transport,
+        channel: 'language',
+        position: position,
+      );
+      addTearDown(() async {
+        position.dispose();
+        await transport.close();
+      });
+
+      // A rotation swaps one panel for another, here before the join is done.
+      chat.attachViewer();
       chat.detachViewer();
+      chat.attachViewer();
+      await Future<void>.value();
+      expect(transport.joins, 1);
+
+      transport.emit('before');
+      chat.detachViewer();
+      transport.emit('while-away');
+      chat.attachViewer();
+      await Future<void>.value();
+      transport.emit('after');
+      expect(transport.joins, 1);
+      expect(transport.leaves, 0);
+      expect(chat.messages.map((m) => m.id), ['before', 'while-away', 'after']);
+      expect(chat.gap, isFalse);
+
+      // A connection that died is made again by the next viewer, and only the
+      // messages after the break are marked.
+      transport.updates.add(
+        const ChatSessionEvent.local(
+          sessionId: 's',
+          generation: 1,
+          channel: 'language',
+          state: 'error',
+          code: 'network_timeout',
+        ),
+      );
+      chat.detachViewer();
+      chat.attachViewer();
+      await Future<void>.value();
+      expect(transport.joins, 2);
       expect(transport.leaves, 1);
+      transport.emit('rejoined', generation: 2);
+      expect(chat.messages.map((m) => (m as TwitchChatEntry).followsGap), [
+        false,
+        false,
+        false,
+        true,
+      ]);
+
+      chat.dispose();
+      expect(transport.leaves, 2);
       expect(transport.messages.hasListener, isFalse);
+      expect(transport.updates.hasListener, isFalse);
       expect(transport.gaps.hasListener, isFalse);
     },
   );
+
+  test('the mark of a loss outlives the message that carries it', () {
+    final window = TwitchChatWindow();
+    void apply(List<Map<String, Object?>> items) => window.apply(
+      ChatBatchEvent.fromJson({
+        'sessionId': 's',
+        'generation': 1,
+        'items': items,
+      }).items,
+      frozen: false,
+      positionMs: 0,
+    );
+    Map<String, Object?> message(String id) => {
+      'kind': 'message',
+      'id': id,
+      'text': id,
+      'userId': id,
+    };
+    Map<String, Object?> delete(String id) => {
+      'kind': 'deletion',
+      'messageId': id,
+    };
+    Iterable<bool> marks() => window.messages.map((e) => e.followsGap);
+
+    apply([message('a')]);
+    window.markGap();
+    apply([message('b'), message('c')]);
+    expect(marks(), [false, true, false]);
+
+    apply([delete('b')]);
+    expect(window.messages.map((e) => e.id), ['a', 'c']);
+    expect(marks(), [false, true]);
+
+    // With nothing left after it, the next message takes the mark.
+    apply([delete('c')]);
+    apply([message('d')]);
+    expect(window.messages.map((e) => e.id), ['a', 'd']);
+    expect(marks(), [false, true]);
+
+    // A cleared chat has nothing before the next message to be missing.
+    apply([
+      {'kind': 'clear'},
+    ]);
+    apply([message('e')]);
+    expect(marks(), [false]);
+  });
+
+  testWidgets('a loss is one quiet line at its place in the chat', (
+    tester,
+  ) async {
+    final transport = _Transport();
+    final position = ValueNotifier<int?>(0);
+    final chat = TwitchLiveChatController(
+      transport: transport,
+      channel: 'language',
+      position: position,
+    );
+    addTearDown(() async {
+      chat.dispose();
+      position.dispose();
+      await transport.close();
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => VideoLiveChatPanel(
+              chat: chat,
+              width: 480,
+              colorScheme: Theme.of(context).colorScheme,
+              onLookup: (_, _, _) {},
+              onSelection: (_, _, _, _) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    transport.emit('before');
+    transport.gaps.add(
+      ChatResyncEvent.fromJson({'sessionId': 's', 'generation': 1, 'epoch': 1}),
+    );
+    transport.emit('after');
+    await tester.pumpAndSettle();
+
+    final Finder marker = find.text(t.video_live_chat_gap);
+    expect(marker, findsOneWidget);
+    double top(Finder finder) => tester.getTopLeft(finder).dy;
+    Finder row(String id) =>
+        find.byKey(ValueKey<String>('video-live-chat-row-$id'));
+    expect(top(row('before')), lessThan(top(marker)));
+    expect(top(marker), lessThan(top(row('after'))));
+  });
 
   test(
     'early session events emitted during join are captured and missing chat scope prompts re-sign-in',

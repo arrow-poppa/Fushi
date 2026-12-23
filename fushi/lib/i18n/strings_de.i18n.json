@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "Fertig",
   "video_live_chat_empty": "Bis zu diesem Zeitpunkt keine Chatnachrichten",
   "video_live_chat_failed": "Die Chat-Wiedergabe konnte nicht geladen werden",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "Zurück zu jetzt",
   "video_live_chat_loading": "Chat-Wiedergabe wird geladen…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

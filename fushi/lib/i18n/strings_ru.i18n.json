@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "Готово",
   "video_live_chat_empty": "До этого момента сообщений в чате нет",
   "video_live_chat_failed": "Не удалось загрузить повтор чата",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "К текущему моменту",
   "video_live_chat_loading": "Загрузка повтора чата…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

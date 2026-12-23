@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "تم",
   "video_live_chat_empty": "لا توجد رسائل دردشة حتى هذه النقطة",
   "video_live_chat_failed": "تعذّر تحميل إعادة تشغيل الدردشة",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "العودة إلى الآن",
   "video_live_chat_loading": "جارٍ تحميل إعادة تشغيل الدردشة…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

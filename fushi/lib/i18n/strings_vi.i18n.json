@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "Xong",
   "video_live_chat_empty": "Chưa có tin nhắn chat nào đến thời điểm này",
   "video_live_chat_failed": "Không tải được bản phát lại chat",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "Về hiện tại",
   "video_live_chat_loading": "Đang tải bản phát lại chat…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

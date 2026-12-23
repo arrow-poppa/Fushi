@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "เสร็จสิ้น",
   "video_live_chat_empty": "ไม่มีข้อความแชทจนถึงจุดนี้",
   "video_live_chat_failed": "โหลดแชทย้อนหลังไม่ได้",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "กลับไปยังปัจจุบัน",
   "video_live_chat_loading": "กำลังโหลดแชทย้อนหลัง…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

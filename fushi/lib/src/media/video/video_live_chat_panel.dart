@@ -513,11 +513,6 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           children: <Widget>[
             _buildHeader(context, cs),
             if (widget.headerBanner != null) widget.headerBanner!,
-            if (widget.chat.gap)
-              const Text(
-                '… Some chat messages may be missing …',
-                textAlign: TextAlign.center,
-              ),
             const FushiDividerControl(height: 1),
             Expanded(
               child: Stack(
@@ -845,7 +840,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     final String? amount = m.paidAmount;
     final bool showMeta =
         (widget.showAuthor && m.author.isNotEmpty) || amount != null;
-    return KeyedSubtree(
+    final Widget messageRow = KeyedSubtree(
       key: ValueKey<String>('video-live-chat-row-${m.id}'),
       child: Builder(
         builder: (BuildContext row) {
@@ -963,7 +958,27 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
         },
       ),
     );
+    if (rich == null || !rich.followsGap) return messageRow;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[_buildGapMarker(cs, m.id), messageRow],
+    );
   }
+
+  /// One quiet line where messages may be missing, at their place in the chat.
+  Widget _buildGapMarker(ColorScheme cs, String messageId) => Padding(
+    key: ValueKey<String>('video-live-chat-gap-$messageId'),
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+    child: Text(
+      t.video_live_chat_gap,
+      textAlign: TextAlign.center,
+      style: TextStyle(
+        color: cs.onSurfaceVariant,
+        fontSize: widget.fontSize - 2,
+      ),
+    ),
+  );
 
   Widget _buildJumpToNow(BuildContext context) {
     final bool show = !_following;

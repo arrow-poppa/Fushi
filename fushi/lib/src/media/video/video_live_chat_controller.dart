@@ -53,7 +53,6 @@ abstract class VideoLiveChatController extends ChangeNotifier {
   /// Whether the way out of [notice] is signing in again rather than retrying.
   bool get needsReSignIn => notice?.signInRequired ?? false;
   VoidCallback? get onReSignIn => null;
-  bool get gap => false;
   bool get canSend => false;
   Future<bool> send(String text) async => false;
   void freeze(Object owner, bool frozen) {}
@@ -69,5 +68,8 @@ abstract interface class RichLiveChatEntry implements LiveChatEntry {
   int? get authorArgb;
   String get prefix;
   String get reply;
+
+  /// Whether messages may be missing just before this one.
+  bool get followsGap;
   Iterable<({String text, bool emphasized})> get runs;
 }

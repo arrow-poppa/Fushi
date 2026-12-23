@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "Done",
   "video_live_chat_empty": "No chat messages up to this point",
   "video_live_chat_failed": "Couldn't load the chat replay",
+  "video_live_chat_gap": "Some messages may be missing here",
   "video_live_chat_jump_to_now": "Back to now",
   "video_live_chat_loading": "Loading chat replay…",
   "video_live_chat_reconnecting": "Reconnecting to live chat…",

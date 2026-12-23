@@ -14248,6 +14248,7 @@
   "video_live_chat_done": "完成",
   "video_live_chat_empty": "播放到这里还没有聊天消息",
   "video_live_chat_failed": "聊天回放加载失败",
+  "video_live_chat_gap": "此处可能缺少部分消息",
   "video_live_chat_jump_to_now": "回到当前",
   "video_live_chat_loading": "正在加载聊天回放…",
   "video_live_chat_reconnecting": "正在重新连接实时聊天…",

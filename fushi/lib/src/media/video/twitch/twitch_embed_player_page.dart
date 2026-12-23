@@ -234,6 +234,10 @@ class TwitchEmbedPlayerPage extends StatefulWidget {
 }
 
 class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
+  /// The least height a chat stacked under the player is worth: a header, a few
+  /// lines and the composer.
+  static const double _minStackedChatHeight = 200;
+
   final VideoLiveChatHitTester _chatHitTester = VideoLiveChatHitTester();
   InAppWebViewController? _webController;
   late final WebViewDeathGuard _deathGuard = WebViewDeathGuard(
@@ -455,11 +459,14 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
     );
   }
 
-  Widget _buildSignedOutChatHint(BuildContext context) {
+  Widget _buildSignedOutChatHint(
+    BuildContext context, {
+    EdgeInsets padding = const EdgeInsets.all(24),
+  }) {
     final ThemeData theme = Theme.of(context);
     return Center(
       child: Padding(
-        padding: const EdgeInsets.all(24),
+        padding: padding,
         child: Text(
           TwitchText.embedChatSignInHint,
           textAlign: TextAlign.center,
@@ -521,11 +528,22 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
           ? const Center(child: Text(TwitchText.embedInvalidChannel))
           : LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
-                final bool landscapeWide =
-                    constraints.maxWidth > constraints.maxHeight &&
-                    constraints.maxWidth >= 720;
+                // The window's orientation, not the constraints': the keyboard
+                // over a portrait phone must not turn the layout sideways.
+                // Side by side on a wide window, and also where a full-width
+                // 16:9 player would leave the chat below it no room.
+                final bool sideBySide =
+                    MediaQuery.orientationOf(context) ==
+                        Orientation.landscape &&
+                    (constraints.maxWidth >= 720 ||
+                        constraints.maxHeight - constraints.maxWidth * 9 / 16 <
+                            _minStackedChatHeight);
                 final EdgeInsets padding = MediaQuery.paddingOf(context);
-                if (landscapeWide) {
+                // A live channel without a chat controller: nobody is signed
+                // in. Videos and clips have no chat to miss.
+                final bool signedOutOfChat =
+                    chat == null && widget.embedUriOverride == null;
+                if (sideBySide) {
                   final double chatWidth = (constraints.maxWidth * 0.30).clamp(
                     260.0,
                     420.0,
@@ -537,6 +555,16 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                       Expanded(child: _buildPlayerSurface(context, embedUri)),
                       if (channelBar != null && (chat == null || !_chatVisible))
                         channelBar,
+                      if (signedOutOfChat)
+                        _buildSignedOutChatHint(
+                          context,
+                          padding: EdgeInsets.fromLTRB(
+                            16,
+                            8,
+                            16,
+                            8 + padding.bottom,
+                          ),
+                        ),
                     ],
                   );
                   if (chat == null) return playerColumn;
@@ -581,7 +609,7 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                           channelBar: channelBar,
                         ),
                       )
-                    else if (chat == null && widget.embedUriOverride == null)
+                    else if (signedOutOfChat)
                       Expanded(child: _buildSignedOutChatHint(context)),
                   ],
                 );

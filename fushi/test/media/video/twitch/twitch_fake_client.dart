@@ -10,7 +10,7 @@ import 'package:fushi_twitch/fushi_twitch.dart';
 
 /// Records every command the hub sends, in order, as `initialize`,
 /// `resolvers:<endpoint count>`, `filter`, `direct:<on|off>`, `provider:<on|off>`,
-/// `resolve:<resolver>` and `dispose`.
+/// `resolve:<resolver>`, `chat_join:<channel>`, `chat_leave` and `dispose`.
 final class FakeHubClient extends Fake implements TwitchClient {
   FakeHubClient({TwitchAuthState restored = const TwitchAuthState()})
     : _restored = restored;
@@ -201,11 +201,54 @@ final class FakeHubClient extends Fake implements TwitchClient {
   Future<List<TwitchChannel>> channels(List<String> broadcasterIds) async =>
       const <TwitchChannel>[];
 
+  // Chat. A join succeeds at once; a test sends what the channel says.
+
+  final StreamController<ChatBatchEvent> batches =
+      StreamController<ChatBatchEvent>.broadcast(sync: true);
+  final StreamController<ChatSessionEvent> sessions =
+      StreamController<ChatSessionEvent>.broadcast(sync: true);
+  final StreamController<ChatResyncEvent> resyncs =
+      StreamController<ChatResyncEvent>.broadcast(sync: true);
+
+  /// The joined session, or null.
+  ChatSession? joined;
+  int _generation = 0;
+
+  @override
+  Stream<ChatBatchEvent> get chatBatches => batches.stream;
+
+  @override
+  Stream<ChatSessionEvent> get chatSessions => sessions.stream;
+
+  @override
+  Stream<ChatResyncEvent> get chatResyncs => resyncs.stream;
+
+  @override
+  Future<ChatSession> joinChat(String channel) async {
+    _record('chat_join:$channel');
+    return joined = ChatSession.fromJson(<String, dynamic>{
+      'sessionId': 'fake',
+      'generation': ++_generation,
+      'channel': channel,
+      'broadcasterId': '99',
+    });
+  }
+
+  @override
+  Future<void> leaveChat({ChatSession? only}) async {
+    if (only != null && !identical(joined, only)) return;
+    _record('chat_leave');
+    joined = null;
+  }
+
   @override
   Future<void> dispose() async {
     _record('dispose');
     disposed = true;
     await _events.close();
     await _health.close();
+    await batches.close();
+    await sessions.close();
+    await resyncs.close();
   }
 }

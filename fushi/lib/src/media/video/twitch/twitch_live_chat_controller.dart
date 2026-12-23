@@ -3,6 +3,7 @@ import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
+import 'package:fushi/src/utils/misc/error_log_service.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
@@ -495,17 +496,32 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       }
     } on TwitchException catch (error) {
       if (_disposed || epoch != _epoch) return;
-      for (final StreamSubscription<Object> sub in _subscriptions) {
-        unawaited(sub.cancel());
-      }
-      _subscriptions.clear();
-      status = LiveChatStatus.failed;
-      _notice = _failureNotice(error.code);
+      _failJoin(_failureNotice(error.code));
+    } on Object catch (error, stack) {
+      // Anything else must not leave the panel on "connecting" for good, where
+      // retry is not offered. Only the type is logged: the message of an error
+      // from the stored settings could quote them.
+      ErrorLogService.instance.log(
+        'TwitchLiveChat.join',
+        'join failed: ${error.runtimeType}',
+        stack,
+      );
+      if (_disposed || epoch != _epoch) return;
+      _failJoin(LiveChatNotice.failed);
     } finally {
       // Whatever the join ended with, the next viewer may join again.
       if (epoch == _epoch) _joining = false;
     }
     notifyListeners();
+  }
+
+  void _failJoin(LiveChatNotice notice) {
+    for (final StreamSubscription<Object> sub in _subscriptions) {
+      unawaited(sub.cancel());
+    }
+    _subscriptions.clear();
+    status = LiveChatStatus.failed;
+    _notice = notice;
   }
 
   Future<void> _leave(ChatSession session) async {

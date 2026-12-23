@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/i18n/strings.g.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
@@ -25,6 +28,17 @@ final class _OpenChat extends VideoLiveChatController {
   bool get realtime => true;
   @override
   bool get canSend => true;
+
+  final List<String> sent = <String>[];
+
+  /// The last send, answered by the test.
+  Completer<bool>? pending;
+  @override
+  Future<bool> send(String text) {
+    sent.add(text);
+    return (pending = Completer<bool>()).future;
+  }
+
   @override
   void attachViewer() {}
   @override
@@ -132,5 +146,67 @@ void main() {
     expect(tester.getRect(video), before);
     expect(tester.getRect(composer).bottom, lessThanOrEqualTo(844 - 300));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an unsent draft and a send in flight outlive the panel', (
+    WidgetTester tester,
+  ) async {
+    final _OpenChat chat = _OpenChat();
+    addTearDown(chat.dispose);
+    // A rotation mounts another panel of the same chat.
+    Future<void> mount(String orientation) => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: VideoLiveChatPanel(
+            key: ValueKey<String>(orientation),
+            chat: chat,
+            width: 390,
+            colorScheme: const ColorScheme.dark(),
+            onLookup: (_, _, _) {},
+          ),
+        ),
+      ),
+    );
+    FushiTextFieldControl field() =>
+        tester.widget<FushiTextFieldControl>(composer);
+    Future<void> submit() async {
+      await tester.showKeyboard(composer);
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
+    }
+
+    await mount('portrait');
+    await tester.enterText(composer, 'hello');
+    await mount('landscape');
+    expect(field().controller!.text, 'hello');
+
+    await submit();
+    expect(chat.sent, <String>['hello']);
+    await mount('portrait');
+    expect(field().controller!.text, 'hello');
+    expect(field().enabled, isFalse);
+
+    chat.pending!.complete(true);
+    await tester.pump();
+    expect(field().controller!.text, isEmpty);
+    expect(field().enabled, isTrue);
+    expect(chat.draft, isEmpty);
+
+    await tester.enterText(composer, 'again');
+    await submit();
+    chat.pending!.complete(false);
+    await tester.pumpAndSettle();
+    await mount('landscape');
+    expect(find.text(t.video_live_chat_send_failed), findsOneWidget);
+    expect(field().controller!.text, 'again');
+  });
+
+  test('a send that ends after the chat closed changes nothing', () async {
+    final _OpenChat chat = _OpenChat()..draft = 'bye';
+    final Future<void> sending = chat.sendDraft();
+    chat.dispose();
+    chat.pending!.complete(true);
+    await sending;
+    expect(chat.draft, 'bye');
   });
 }

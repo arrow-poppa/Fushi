@@ -60,6 +60,44 @@ abstract class VideoLiveChatController extends ChangeNotifier {
   bool get canSend => false;
   Future<bool> send(String text) async => false;
   void freeze(Object owner, bool frozen) {}
+
+  /// What is typed and not sent yet. A plain field, so that typing rebuilds
+  /// nothing: each panel keeps its own text and writes it here, and a panel
+  /// mounted later, as after a rotation, starts from it. Never stored.
+  String draft = '';
+  bool _sending = false, _sendFailed = false, _disposed = false;
+
+  /// A message is on its way.
+  bool get sending => _sending;
+
+  /// The last message was not sent.
+  bool get sendFailed => _sendFailed;
+
+  /// Sends [draft]. The outcome stays on the chat, so it also reaches a panel
+  /// mounted after the send started. A draft that was sent unchanged is cleared.
+  Future<void> sendDraft() async {
+    final String text = draft;
+    if (_sending || text.trim().isEmpty) return;
+    _sending = true;
+    notifyListeners();
+    bool sent = false;
+    try {
+      sent = await send(text);
+    } finally {
+      if (!_disposed) {
+        if (sent && draft == text) draft = '';
+        _sending = false;
+        _sendFailed = !sent;
+        notifyListeners();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 }
 
 abstract interface class VideoLiveChatSource {

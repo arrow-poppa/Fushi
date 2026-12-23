@@ -139,8 +139,8 @@ class VideoLiveChatPanel extends StatefulWidget {
 }
 
 class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
+  /// The composer's text, a copy of [VideoLiveChatController.draft].
   final TextEditingController _draft = TextEditingController();
-  bool _sending = false, _sendFailed = false;
   final Set<int> _pointers = {};
   LiveChatHit? _first, _last;
 
@@ -149,19 +149,14 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     !_following || _pointers.isNotEmpty || _first != null,
   );
 
-  Future<void> _send() async {
-    final String text = _draft.text;
-    if (_sending || text.trim().isEmpty) return;
-    final VideoLiveChatController chat = widget.chat;
-    setState(() => _sending = true);
-    final bool sent = await chat.send(text);
-    if (!mounted || chat != widget.chat) return;
-    if (sent && _draft.text == text) _draft.clear();
-    setState(() {
-      _sending = false;
-      _sendFailed = !sent;
-    });
+  void _keepDraft() => widget.chat.draft = _draft.text;
+
+  /// The chat is what changes the text besides the user: it clears a sent draft.
+  void _showDraft() {
+    if (_draft.text != widget.chat.draft) _draft.text = widget.chat.draft;
   }
+
+  Future<void> _send() => widget.chat.sendDraft();
 
   Widget _realtimeBody(Widget child) => Listener(
     onPointerDown: (e) {
@@ -264,6 +259,8 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   void initState() {
     super.initState();
     VideoChatLoad.panels++;
+    _showDraft();
+    _draft.addListener(_keepDraft);
     widget.chat.addListener(_onChatChanged);
     widget.chat.position.addListener(_onPosition);
     widget.chat.attachViewer();
@@ -299,8 +296,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       oldWidget.chat.position.removeListener(_onPosition);
       oldWidget.chat.freeze(this, false);
       oldWidget.chat.detachViewer();
-      _draft.clear();
-      _sending = _sendFailed = false;
+      _showDraft();
       _first = _last = null;
       _pointers.clear();
       widget.chat.addListener(_onChatChanged);
@@ -379,6 +375,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   void _onChatChanged() {
     if (!mounted) return;
     if (VideoDiagLog.instance.enabled) VideoChatLoad.updates++;
+    _showDraft();
     // 会话跳转换了窗口（列表清空）：之前冻结的位置已不在新窗口里，回到跟随。
     if (widget.chat.messages.isEmpty && !widget.chat.realtime) {
       _resetFollow();
@@ -546,12 +543,12 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                 ),
                 child: FushiTextFieldControl(
                   controller: _draft,
-                  enabled: !_sending,
+                  enabled: !widget.chat.sending,
                   textInputAction: TextInputAction.send,
                   onSubmitted: (_) => _send(),
                   decoration: InputDecoration(
                     hintText: t.video_live_chat_input_hint,
-                    errorText: _sendFailed
+                    errorText: widget.chat.sendFailed
                         ? t.video_live_chat_send_failed
                         : null,
                     suffixIcon: FushiIconButtonControl(

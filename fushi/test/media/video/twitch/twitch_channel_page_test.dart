@@ -179,7 +179,7 @@ Route<void> _channelRoute({
     launchGate: launches,
     tryPlayVod: tryPlayVod,
     tryPlayClip: tryPlayClip,
-    onPlayLive: onPlayLive ?? (_, _, _) async {},
+    onPlayLive: onPlayLive ?? (_, _, _, _) async {},
   ),
 );
 
@@ -329,7 +329,7 @@ void main() {
       tester,
       launches: launches,
       // As `playTwitchLive` does: it asks under the launch gate.
-      onPlayLive: (_, String login, _) async {
+      onPlayLive: (_, String login, _, _) async {
         await launches.run(twitchLiveLaunchKey(login), () {
           asked++;
           return answer.future;
@@ -458,6 +458,7 @@ void main() {
       addTearDown(tester.view.reset);
 
       String? playedChannel;
+      TwitchUser? playedProfile;
       TwitchVod? playedVod;
       TwitchClip? playedClip;
       Uri? openedExternal;
@@ -474,9 +475,16 @@ void main() {
             gate: () => true,
             login: 'creator',
             dataSource: ds,
-            onPlayLive: (BuildContext _, String login, TwitchStream? __) async {
-              playedChannel = login;
-            },
+            onPlayLive:
+                (
+                  BuildContext _,
+                  String login,
+                  TwitchStream? __,
+                  TwitchUser? u,
+                ) async {
+                  playedChannel = login;
+                  playedProfile = u;
+                },
             onPlayVod: (BuildContext _, TwitchVod vod) async {
               playedVod = vod;
             },
@@ -511,6 +519,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(playedChannel, 'creator');
+      // The player gets the profile the page already holds, for its avatar.
+      expect(playedProfile?.id, '100');
 
       // Scroll down past the channel header: tab strip stays pinned at top!
       await tester.drag(
@@ -595,7 +605,7 @@ void main() {
             gate: () => true,
             login: 'quiet',
             dataSource: ds,
-            onPlayLive: (_, _, _) async {},
+            onPlayLive: (_, _, _, _) async {},
           ),
         ),
       );
@@ -648,7 +658,7 @@ void main() {
             gate: () => true,
             login: 'creator',
             dataSource: _FakeChannelDataSource(pageData: data),
-            onPlayLive: (_, _, _) async {},
+            onPlayLive: (_, _, _, _) async {},
             onOpenExternal: (Uri uri) async {
               opened.add(uri);
               return true;
@@ -685,7 +695,7 @@ void main() {
               dataSource: _FakeChannelDataSource(
                 pageData: _liveData(following: true),
               ),
-              onPlayLive: (_, _, _) async {},
+              onPlayLive: (_, _, _, _) async {},
             ),
           ),
         );
@@ -725,7 +735,7 @@ void main() {
             gate: () => true,
             login: 'creator',
             dataSource: _FakeChannelDataSource(pageData: _liveData()),
-            onPlayLive: (_, _, _) async {},
+            onPlayLive: (_, _, _, _) async {},
             isSessionActive: () => false,
           ),
         ),

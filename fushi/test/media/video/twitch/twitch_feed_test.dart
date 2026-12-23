@@ -83,6 +83,7 @@ void main() {
     tester,
   ) async {
     final requests = <List<String>>[];
+    final List<(String, TwitchUser?)> played = <(String, TwitchUser?)>[];
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -106,7 +107,8 @@ void main() {
                 TwitchUser.fromJson({'id': '0', 'broadcasterType': 'partner'}),
               ];
             },
-            onPlay: (_) {},
+            onPlay: (TwitchStream s, TwitchUser? u) =>
+                played.add((s.userName, u)),
             onProfile: (_) {},
           ),
         ),
@@ -122,6 +124,11 @@ void main() {
       of: cards,
       matching: find.byType(AspectRatio),
     );
+    // Playing hands over the profile loaded for the card.
+    await tester.tap(previews.first);
+    await tester.pumpAndSettle();
+    expect(played.single.$1, 'Channel 0');
+    expect(played.single.$2?.id, '0');
     final first = tester.getRect(previews.first);
     final second = tester.getRect(previews.at(1));
     expect(second.left, first.left);
@@ -295,7 +302,7 @@ void main() {
                         null,
                       ),
                       fetchUsers: (_) async => const <TwitchUser>[],
-                      onPlay: (_) {},
+                      onPlay: (_, _) {},
                       onProfile: (_) {},
                     ),
                   ),
@@ -556,7 +563,7 @@ void main() {
                 );
               },
               fetchUsers: (_) async => const <TwitchUser>[],
-              onPlay: (_) {},
+              onPlay: (_, _) {},
               onProfile: (_) {},
             ),
           ),

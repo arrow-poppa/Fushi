@@ -265,8 +265,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
         builder: (BuildContext _) => TwitchChannelPage(
           login: login,
           dataSource: ClientTwitchChannelDataSource(client),
-          onPlayLive: (BuildContext ctx, String ch, TwitchStream? stream) =>
-              _play(ctx, ch, stream),
+          onPlayLive: _play,
           tryPlayVod: _vodHook(widget.onPlayRecording, client),
           tryPlayClip: _clipHook(widget.onPlayRecording, client),
           sessionListenable: _hub,
@@ -278,10 +277,10 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
 
   Future<void> _play(
     BuildContext from,
-    String login, [
+    String login,
     TwitchStream? stream,
     TwitchUser? profile,
-  ]) async {
+  ) async {
     final channel = login.trim().toLowerCase();
     if (!RegExp(r'^[a-z0-9_]{1,25}$').hasMatch(channel)) {
       setState(() => _error = 'Enter a Twitch channel name.');
@@ -403,7 +402,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
         TwitchSignInPanel(hub: _hub, onOpenSettings: _settings),
         _QueryField(
           label: 'Channel name',
-          onSubmit: (String login) => _play(context, login),
+          onSubmit: (String login) => _play(context, login, null, null),
           play: true,
         ),
       ]),
@@ -718,9 +717,6 @@ class TwitchFeedTabs extends StatelessWidget {
   }
 }
 
-typedef _Play =
-    Future<void> Function(BuildContext, String, [TwitchStream?, TwitchUser?]);
-
 class _Catalog extends StatefulWidget {
   const _Catalog({
     super.key,
@@ -742,7 +738,7 @@ class _Catalog extends StatefulWidget {
   final List<String> languages;
   final ValueChanged<Set<String>> updateLanguages;
   final VoidCallback settings;
-  final _Play onPlay;
+  final TwitchChannelPlayLive onPlay;
   final TwitchPlayRecording? onPlayRecording;
   final String? error;
   @override
@@ -765,8 +761,7 @@ class _CatalogState extends State<_Catalog> {
         builder: (BuildContext _) => TwitchChannelPage(
           login: login,
           dataSource: ClientTwitchChannelDataSource(widget.client),
-          onPlayLive: (BuildContext ctx, String ch, TwitchStream? stream) =>
-              widget.onPlay(ctx, ch, stream),
+          onPlayLive: widget.onPlay,
           tryPlayVod: _vodHook(widget.onPlayRecording, widget.client),
           tryPlayClip: _clipHook(widget.onPlayRecording, widget.client),
           sessionListenable: widget.hub,
@@ -1057,7 +1052,8 @@ class _CatalogState extends State<_Catalog> {
             page.cursor,
           );
         },
-        onPlay: (TwitchStream s) => widget.onPlay(context, s.userLogin, s),
+        onPlay: (TwitchStream s, TwitchUser? u) =>
+            widget.onPlay(context, s.userLogin, s, u),
         onProfile: (TwitchStream s) => _profile(s.userLogin),
       ),
       _FeedAction.games || _FeedAction.findGames => _Paged<TwitchCategory>(
@@ -1113,7 +1109,10 @@ class TwitchLiveList extends StatefulWidget {
   });
   final Future<TwitchPage<TwitchStream>> Function(String? cursor) fetch;
   final Future<List<TwitchUser>> Function(List<String> ids) fetchUsers;
-  final ValueChanged<TwitchStream> onPlay, onProfile;
+
+  /// [profile] is the channel's user, or null while it has not arrived.
+  final void Function(TwitchStream stream, TwitchUser? profile) onPlay;
+  final ValueChanged<TwitchStream> onProfile;
   final List<Widget> headerSlivers;
 
   @override
@@ -1157,7 +1156,7 @@ class _TwitchLiveListState extends State<TwitchLiveList> {
     item: (TwitchStream s) => TwitchStreamCard(
       stream: s,
       profile: _profiles[s.userId],
-      onPlay: () => widget.onPlay(s),
+      onPlay: () => widget.onPlay(s, _profiles[s.userId]),
       onProfile: () => widget.onProfile(s),
     ),
   );

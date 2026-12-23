@@ -90,11 +90,14 @@ enum TwitchChannelTab {
   final String label;
 }
 
+/// Plays a live channel. [profile] is the channel's user when the caller has
+/// it: the player shows its avatar and asks for nothing before starting.
 typedef TwitchChannelPlayLive =
     Future<void> Function(
       BuildContext context,
       String login,
       TwitchStream? stream,
+      TwitchUser? profile,
     );
 
 class TwitchChannelPage extends StatefulWidget {
@@ -309,12 +312,12 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
   String _channelLogin(TwitchChannelPageData data) =>
       data.user.login.isNotEmpty ? data.user.login : widget.login;
 
-  void _openLive(String login, TwitchStream stream) {
+  void _openLive(TwitchChannelPageData data, TwitchStream stream) {
     if (_asking) return;
     _asking = true;
     unawaited(
       widget
-          .onPlayLive(context, login, stream)
+          .onPlayLive(context, _channelLogin(data), stream, data.user)
           .whenComplete(() => _asking = false),
     );
   }
@@ -578,7 +581,7 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
                 if (stream != null)
                   _LivePreviewCard(
                     stream: stream,
-                    onPlay: () => _openLive(_channelLogin(data), stream),
+                    onPlay: () => _openLive(data, stream),
                     busy: _TileBusy(
                       gate: _launchGate,
                       target: twitchLiveLaunchKey(_channelLogin(data)),

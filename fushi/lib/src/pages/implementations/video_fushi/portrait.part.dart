@@ -53,6 +53,7 @@ extension _VideoPortrait on _VideoFushiPageState {
   /// 方向」时落库。
   void _toggleVideoScreenOrientation() {
     if (!isMobilePlatform) return;
+    _landscapeFromLiveOverlay = false;
     final VideoOrientationLock target = videoOrientationToggleTarget(
       screenIsPortrait: _screenIsPortrait(context),
     );
@@ -98,6 +99,114 @@ extension _VideoPortrait on _VideoFushiPageState {
     if (!mounted || _controller != controller) return;
     if (_portraitLiveChatOnlyNow == _portraitLiveChatOnly) return;
     _rebuild(() {});
+  }
+
+  /// Whether the layout on screen is the live one, video and chat with nothing
+  /// to study from. It has no side rails: their buttons act on subtitles. The
+  /// saved control layout is left alone.
+  bool _isPortraitLiveLayout(BuildContext context) =>
+      _portraitLiveChatOnlyNow &&
+      _portraitLayoutKind(context) != VideoPortraitLayoutKind.none;
+
+  /// The live layout's own controls on the video strip, shown and hidden with
+  /// the player's controls like the centre play button beside them.
+  Widget _buildPortraitLiveOverlay(VideoPlayerController controller) {
+    final VideoControlsDensitySpec density = _controlsDensity;
+    final VideoLiveChatController? chat = _liveChat;
+    if (chat == null ||
+        !videoPortraitShowsLiveOverlay(
+          kind: _portraitLayoutKind(context),
+          liveChatOnly: _portraitLiveChatOnlyNow,
+          playerDrawsBars: !density.showCenterTransport,
+        )) {
+      return const SizedBox.shrink();
+    }
+    final int? viewers = chat.viewerCount;
+    final Widget status = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        const TwitchLiveBadge(),
+        if (viewers != null) ...<Widget>[
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              TwitchText.viewers(twitchFormatCompactCount(context, viewers)),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: videoChromeNeutralForeground,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+    return Positioned.fill(
+      child: ValueListenableBuilder<bool>(
+        valueListenable: _videoControlsVisible,
+        builder: (BuildContext context, bool controlsVisible, Widget? child) =>
+            FadingChromeGate(
+              visible: videoMiniChromeVisible(
+                spec: density,
+                surface: _miniWindowSurface,
+                revealed: _miniChromeRevealed.value,
+                controlsVisible: controlsVisible,
+              ),
+              duration: _videoControlsTransitionDuration,
+              child: child!,
+            ),
+        child: VideoPortraitLiveOverlay(
+          key: const ValueKey<String>('video-portrait-live-overlay'),
+          apple: _appleChrome,
+          status: status,
+          back: (
+            key: const ValueKey<String>('video-portrait-live-back'),
+            icon: _videoControlItemIcon(VideoControlItem.back),
+            tooltip: _videoControlItemTooltip(VideoControlItem.back),
+            onPressed: () => unawaited(_handleBackOrExit()),
+          ),
+          actions: <VideoPortraitLiveAction>[
+            if (_hasQualityMenu)
+              (
+                key: const ValueKey<String>('video-portrait-live-quality'),
+                icon: FushiIcons.highQuality,
+                tooltip: t.video_quality,
+                onPressed: _showQualityMenu,
+              ),
+            (
+              key: const ValueKey<String>('video-portrait-live-settings'),
+              icon: _videoControlButtonIcon(VideoControlButton.settings),
+              tooltip: _videoControlButtonTooltip(VideoControlButton.settings),
+              onPressed: _showPlayerSettings,
+            ),
+          ],
+          fullscreen: (
+            key: const ValueKey<String>('video-portrait-live-fullscreen'),
+            icon: _videoControlItemIcon(VideoControlItem.fullscreen),
+            tooltip: _videoControlItemTooltip(VideoControlItem.fullscreen),
+            onPressed: _openLandscapeFromLiveOverlay,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The live overlay's rotate button: the same rotation as the player's own,
+  /// remembered so that back returns to portrait first.
+  void _openLandscapeFromLiveOverlay() {
+    _toggleVideoScreenOrientation();
+    _landscapeFromLiveOverlay = true;
+  }
+
+  /// Turns back to portrait if the live overlay is what turned the screen.
+  /// Returns true when it did, so that back goes no further.
+  bool _leaveLiveOverlayLandscape() {
+    if (!_landscapeFromLiveOverlay || !mounted || _screenIsPortrait(context)) {
+      return false;
+    }
+    _toggleVideoScreenOrientation();
+    return true;
   }
 
   /// 竖屏学习版式在场时，把「打开字幕列表 / 选集 / 章节」改成切到下半屏对应页签。

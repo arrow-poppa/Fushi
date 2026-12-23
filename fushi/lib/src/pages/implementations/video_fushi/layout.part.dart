@@ -640,6 +640,8 @@ extension _VideoLayout on _VideoFushiPageState {
                         // 非 mini 档两者都返回 SizedBox.shrink()，零开销。
                         _buildMiniWindowTopChrome(),
                         _buildMiniWindowCenterControls(controller),
+                        // The live layout's corners on a phone in portrait.
+                        _buildPortraitLiveOverlay(controller),
                         Positioned.fill(
                           child: _hdrGraphicsWhiteLevel(
                             controller,
@@ -1093,6 +1095,9 @@ extension _VideoLayout on _VideoFushiPageState {
           if (_videoSideActionRailStronglySuppressed) {
             return const SizedBox.shrink();
           }
+          // Below the immersive branch, so that a lock made in landscape can
+          // still be released here.
+          if (_isPortraitLiveLayout(context)) return const SizedBox.shrink();
           if (!controlsVisible && !railHovered) return const SizedBox.shrink();
           return Stack(children: <Widget>[left(), right()]);
         },

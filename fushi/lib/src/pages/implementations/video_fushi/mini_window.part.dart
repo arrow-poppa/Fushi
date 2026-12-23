@@ -379,7 +379,14 @@ extension _VideoMiniWindow on _VideoFushiPageState {
                     // 不再 [_pokeControlsVisible]：mini chrome 的显隐已与 media_kit
                     // 控制条解绑（[videoMiniChromeVisible]），续命那条控制条在小窗里
                     // 既画不出东西、又会让字幕为它避让一格。
-                    onPressed: () => unawaited(controller.playOrPause()),
+                    // On a normal window this chrome does follow the controls,
+                    // so a press keeps them up as a press on the bar would.
+                    onPressed: () {
+                      if (_miniWindowSurface == VideoMiniSurface.none) {
+                        _keepControlsAliveIfVisible();
+                      }
+                      unawaited(controller.playOrPause());
+                    },
                   ),
                 ),
                 if (_mediaCapabilities?.canSeek != false) ...<Widget>[

@@ -47,6 +47,10 @@ abstract class VideoLiveChatController extends ChangeNotifier {
   bool get realtime => false;
   String? get contextTitle => null;
 
+  /// How many were watching the live source when it was opened, if known. It is
+  /// not refreshed.
+  int? get viewerCount => null;
+
   /// Why there is nothing to show yet, or why the chat stopped; null while it is neither.
   LiveChatNotice? get notice => null;
 

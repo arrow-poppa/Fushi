@@ -153,6 +153,15 @@ bool videoPortraitShowsLiveChatOnly({
   required bool subtitleSelected,
 }) => hasRealtimeChat && !hasSubtitleCues && !subtitleSelected;
 
+/// Whether the video strip of the live-only layout ([liveChatOnly]) carries its
+/// own corner controls. Only where the player draws no bars at the strip's
+/// width, as on a phone: a wider strip keeps its bars, which already offer them.
+bool videoPortraitShowsLiveOverlay({
+  required VideoPortraitLayoutKind kind,
+  required bool liveChatOnly,
+  required bool playerDrawsBars,
+}) => kind != VideoPortraitLayoutKind.none && liveChatOnly && !playerDrawsBars;
+
 /// 解析竖屏版式。[liveChatOnly]（[videoPortraitShowsLiveChatOnly]）不受「竖屏时
 /// 显示字幕列表」开关影响：那个开关说的是字幕列表。
 VideoPortraitLayoutKind resolveVideoPortraitLayout({

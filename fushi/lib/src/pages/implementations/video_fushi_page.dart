@@ -501,6 +501,7 @@ import 'package:fushi/src/media/video/video_clip_subtitle_image.dart';
 import 'package:fushi/src/media/video/video_episode_panel.dart';
 import 'package:fushi/src/media/video/video_orientation_policy.dart';
 import 'package:fushi/src/media/video/video_portrait_layout.dart';
+import 'package:fushi/src/media/video/video_portrait_live_overlay.dart';
 import 'package:fushi/src/media/video/video_fullscreen_back_scope.dart';
 import 'package:fushi/src/media/video/video_side_panel.dart';
 import 'package:fushi/src/media/video/video_subtitle_style.dart';
@@ -3095,6 +3096,10 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// Whether the layout on screen was built as video and live chat alone; see
   /// [_syncPortraitLiveChatOnly].
   bool _portraitLiveChatOnly = false;
+
+  /// Whether the live overlay's rotate button is what turned the screen, so
+  /// that back returns to the portrait layout before it leaves the page.
+  bool _landscapeFromLiveOverlay = false;
 
   /// 竖屏查词卡是否拉满到视频下沿（否则半屏）。
   bool _portraitLookupExpanded = false;
@@ -10302,6 +10307,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     // 正片阶段「返回」回盘菜单，不退整个会话（全屏那一级在全屏路由里先退过了）。
     if (_discSessionShowBarOnBack()) return;
     if (_discSessionReturnToMenuOnBack()) return;
+    // The live overlay's rotation is its fullscreen: back leaves that first.
+    if (_leaveLiveOverlayLandscape()) return;
     _exitVideoPage();
   }
 

@@ -111,6 +111,7 @@ extension _VideoLiveChat on _VideoFushiPageState {
       _liveChat = next;
       _liveChatController = controller;
       _liveChatLookupHighlight = null;
+      _landscapeFromLiveOverlay = false;
     });
     if (next == null) {
       if (_liveChatVisible.value) _liveChatVisible.value = false;

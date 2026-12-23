@@ -275,6 +275,8 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   int get positionMs => position.value ?? 0;
   @override
   bool get realtime => true;
+  @override
+  int? get viewerCount => channelInfo?.viewerCount;
 
   /// Whether anything was lost since the chat started.
   bool get gap => _window.gap;

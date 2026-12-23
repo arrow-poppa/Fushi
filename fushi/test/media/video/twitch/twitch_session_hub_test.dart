@@ -13,10 +13,12 @@ import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart'
     show
         ResolverEndpointProfile,
+        TwitchAuthState,
         TwitchClient,
         TwitchEventTransport,
         TwitchException,
-        TwitchVault;
+        TwitchVault,
+        TwitchWebSession;
 
 import 'twitch_fake_client.dart';
 
@@ -95,16 +97,19 @@ class _Rig {
     Map<String, String>? prefs,
     String? profilesJson,
     String? credential,
+    String? webSessionRecord,
     TwitchClient Function(String, TwitchEventTransport)? clientFactory,
   }) : storage = _Storage(prefs),
        profiles = _MemoryVault(profilesJson),
        credentials = _MemoryVault(credential),
+       webSession = _MemoryVault(webSessionRecord),
        _make = clientFactory;
 
   bool gate;
   final _Storage storage;
   final _MemoryVault profiles;
   final _MemoryVault credentials;
+  final _MemoryVault webSession;
   final TwitchClient Function(String, TwitchEventTransport)? _make;
   final FushiDatabase database = _FakeDatabase();
   int clientsCreated = 0;
@@ -130,6 +135,7 @@ class _Rig {
       return TwitchEndpointStore(vault: profiles);
     },
     credentialVaultFactory: () => credentials,
+    webSessionVaultFactory: () => webSession,
   );
 }
 
@@ -139,6 +145,7 @@ _Rig _rig({
   Map<String, String>? prefs,
   String? profilesJson,
   String? credential,
+  String? webSessionRecord,
   TwitchClient Function(String, TwitchEventTransport)? clientFactory,
 }) {
   final _Rig rig = _Rig(
@@ -146,6 +153,7 @@ _Rig _rig({
     prefs: prefs,
     profilesJson: profilesJson,
     credential: credential,
+    webSessionRecord: webSessionRecord,
     clientFactory: clientFactory,
   );
   addTearDown(() => rig.hub.dispose());
@@ -1027,6 +1035,109 @@ void main() {
         expect(broken.clientsCreated, 1);
       },
     );
+  });
+
+  group('the web session', () {
+    test('signing out without a worker deletes it with the sign-in', () async {
+      final _Rig rig = _rig(
+        credential: 'stored-session-record',
+        webSessionRecord: 'stored-web-record',
+      );
+      await rig.hub.prepare(rig.database);
+      await rig.hub.signOut();
+      expect(rig.webSession.value, isNull);
+      expect(rig.credentials.value, isNull);
+      expect(rig.clientsCreated, 0);
+
+      // A vault that refuses the first delete still loses the second record.
+      rig.credentials.value = 'stored-session-record';
+      rig.webSession.failWrite = true;
+      await expectLater(rig.hub.signOut(), throwsStateError);
+      expect(rig.credentials.value, isNull);
+    });
+
+    test('another Client ID deletes it', () async {
+      final _Rig rig = _rig(
+        prefs: _withClientId,
+        webSessionRecord: 'stored-web-record',
+      );
+      await rig.hub.prepare(rig.database);
+      expect(await rig.hub.setClientId(_otherClientId), isTrue);
+      expect(rig.webSession.value, isNull);
+    });
+
+    test('switching it off needs no worker', () async {
+      final _Rig rig = _rig(
+        prefs: _withClientId,
+        webSessionRecord: 'stored-web-record',
+      );
+      await rig.hub.prepare(rig.database);
+      await rig.hub.removeWebSession();
+      expect(rig.webSession.value, isNull);
+      expect(rig.clientsCreated, 0);
+      expect(rig.hub.webSession, isNull);
+    });
+
+    test('switching it off waits for a start in progress', () async {
+      final Completer<void> held = Completer<void>();
+      final FakeHubClient client = FakeHubClient()..initializeGate = held;
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      final Future<TwitchClient> started = rig.hub.ensureReady();
+      for (int i = 0; i < 200 && client.count('initialize') == 0; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(client.count('initialize'), 1);
+
+      bool removed = false;
+      final Future<void> removal = rig.hub.removeWebSession().then(
+        (_) => removed = true,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(removed, isFalse);
+      held.complete();
+      await started;
+      await removal;
+      expect(client.count('web_session_clear'), 1);
+    });
+
+    test('linking goes to the worker and is reported', () async {
+      final FakeHubClient client = FakeHubClient(
+        restored: const TwitchAuthState(
+          authenticated: true,
+          userId: '42',
+          login: 'viewer',
+        ),
+      );
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      int notified = 0;
+      rig.hub.addListener(() => notified++);
+
+      final TwitchWebSession session = await rig.hub.linkWebSession('token');
+      expect(session.login, 'viewer');
+      expect(client.count('web_session_link'), 1);
+      expect(rig.hub.webSession?.userId, '42');
+      expect(notified, greaterThan(0));
+    });
+
+    test('a refusal is remembered until it has been shown', () async {
+      final FakeHubClient client = FakeHubClient();
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      expect(rig.hub.takeWebSessionRejection(), isFalse);
+
+      client.dropWebSession('account');
+      expect(rig.hub.takeWebSessionRejection(), isFalse);
+
+      int notified = 0;
+      rig.hub.addListener(() => notified++);
+      client.dropWebSession('rejected');
+      expect(notified, 1);
+      expect(rig.hub.takeWebSessionRejection(), isTrue);
+      expect(rig.hub.takeWebSessionRejection(), isFalse);
+    });
   });
 
   group('misc', () {

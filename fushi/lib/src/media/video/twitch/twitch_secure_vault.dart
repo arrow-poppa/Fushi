@@ -7,6 +7,10 @@
 /// token record the native core rotates); this class never parses or logs it.
 /// A `null` write deletes the entry.
 ///
+/// The twitch.tv web session the user may link for direct playback has its own
+/// entry ([kTwitchWebSessionVaultKey]). The entry existing is the setting being
+/// on, so there is no preference for it.
+///
 /// A second, separate entry ([kTwitchEndpointsVaultKey]) holds the user's live
 /// resolver endpoint profiles: their URLs may embed a private key, so they
 /// never go to the preferences table, a backup or a log. The credential entry
@@ -22,6 +26,9 @@ const String kTwitchVaultKey = 'fushi.twitch.vault.v1';
 
 /// Storage entry of the user's endpoint profiles (secure, device-local).
 const String kTwitchEndpointsVaultKey = 'fushi.twitch.endpoints.v1';
+
+/// Storage entry of the linked twitch.tv web session, when the user chose it.
+const String kTwitchWebSessionVaultKey = 'fushi.twitch.web_session.v1';
 
 final class FlutterSecureTwitchVault implements TwitchVault {
   FlutterSecureTwitchVault({

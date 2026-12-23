@@ -90,6 +90,7 @@ class _Rig {
   final _Storage storage;
   final _MemoryVault profiles;
   final _MemoryVault credentials = _MemoryVault();
+  final _MemoryVault webSession = _MemoryVault();
   final FushiDatabase database = _FakeDatabase();
   int clientsCreated = 0;
 
@@ -105,6 +106,7 @@ class _Rig {
         TwitchPrefsStore(read: storage.read, write: storage.write),
     endpointsFactory: () => TwitchEndpointStore(vault: profiles),
     credentialVaultFactory: () => credentials,
+    webSessionVaultFactory: () => webSession,
   );
 }
 

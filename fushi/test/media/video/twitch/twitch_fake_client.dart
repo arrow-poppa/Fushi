@@ -10,7 +10,8 @@ import 'package:fushi_twitch/fushi_twitch.dart';
 
 /// Records every command the hub sends, in order, as `initialize`,
 /// `resolvers:<endpoint count>`, `filter`, `direct:<on|off>`, `provider:<on|off>`,
-/// `resolve:<resolver>`, `chat_join:<channel>`, `chat_leave` and `dispose`.
+/// `resolve:<resolver>`, `web_session_link`, `web_session_clear`,
+/// `chat_join:<channel>`, `chat_leave` and `dispose`.
 final class FakeHubClient extends Fake implements TwitchClient {
   FakeHubClient({TwitchAuthState restored = const TwitchAuthState()})
     : _restored = restored;
@@ -145,6 +146,33 @@ final class FakeHubClient extends Fake implements TwitchClient {
     final String? code = failProvider;
     if (code != null) throw TwitchException(code);
     return ResolverSummary.fromJson(<String, dynamic>{'active': active});
+  }
+
+  /// The linked web session, as the worker would report it.
+  TwitchWebSession? linkedWebSession;
+
+  @override
+  TwitchWebSession? get webSession => linkedWebSession;
+
+  @override
+  Future<TwitchWebSession> linkWebSession(String token) async {
+    _record('web_session_link');
+    return linkedWebSession = TwitchWebSession(
+      userId: _auth.userId,
+      login: _auth.login,
+    );
+  }
+
+  @override
+  Future<void> removeWebSession() async {
+    _record('web_session_clear');
+    linkedWebSession = null;
+  }
+
+  /// The worker lets go of the web session, as the real client reports it.
+  void dropWebSession(String why) {
+    linkedWebSession = null;
+    _events.add(TwitchEvent('web_session', loading: false, error: why));
   }
 
   @override

@@ -65,6 +65,9 @@ final class HubRig {
   /// The newest one.
   FakeHubClient get client => clients.last;
 
+  /// Where the hub keeps the web session it handles without a worker.
+  final TwitchVault webSessionVault = _MemoryVault();
+
   final Map<String, String> _storage;
   final TwitchClient Function(String, TwitchEventTransport)? _make;
   final FushiDatabase database = _RigDatabase();
@@ -92,6 +95,7 @@ final class HubRig {
     },
     endpointsFactory: () => TwitchEndpointStore(vault: _MemoryVault()),
     credentialVaultFactory: () => _MemoryVault(),
+    webSessionVaultFactory: () => webSessionVault,
   );
 
   /// Holds the next start of the worker open (also a restart of the newest

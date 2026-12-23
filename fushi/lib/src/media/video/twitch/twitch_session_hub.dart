@@ -180,7 +180,7 @@ enum TwitchRedirectResult {
   failed,
 }
 
-/// Builds the native client. The default uses the secure credential vault.
+/// Builds the native client. The default uses the secure vaults.
 typedef TwitchClientFactory =
     TwitchClient Function(String clientId, TwitchEventTransport transport);
 
@@ -189,6 +189,7 @@ TwitchClient _defaultClientFactory(
   TwitchEventTransport transport,
 ) => TwitchClient(
   vault: FlutterSecureTwitchVault(),
+  webSessionVault: FlutterSecureTwitchVault(key: kTwitchWebSessionVaultKey),
   clientId: clientId,
   eventTransport: transport,
 );
@@ -280,6 +281,9 @@ const Set<String> kTwitchNotifyingOperations = <String>{
   'oauth_validate',
   'oauth_refresh',
   'logout',
+  'web_session',
+  'web_session_link',
+  'web_session_clear',
   'provider_active',
   'resolver_configure',
   'filter_configure',
@@ -293,6 +297,7 @@ class TwitchSessionHub extends ChangeNotifier {
     TwitchPrefsStore Function(FushiDatabase database)? prefsFactory,
     TwitchEndpointStore Function()? endpointsFactory,
     TwitchVault Function()? credentialVaultFactory,
+    TwitchVault Function()? webSessionVaultFactory,
   }) : _gate = gate ?? (() => isTwitchSourcesAvailable),
        _clientFactory = clientFactory ?? _defaultClientFactory,
        _prefsFactory = prefsFactory ?? TwitchPrefsStore.forDatabase,
@@ -302,7 +307,10 @@ class TwitchSessionHub extends ChangeNotifier {
              vault: FlutterSecureTwitchVault(key: kTwitchEndpointsVaultKey),
            )),
        _credentialVaultFactory =
-           credentialVaultFactory ?? (() => FlutterSecureTwitchVault());
+           credentialVaultFactory ?? (() => FlutterSecureTwitchVault()),
+       _webSessionVaultFactory =
+           webSessionVaultFactory ??
+           (() => FlutterSecureTwitchVault(key: kTwitchWebSessionVaultKey));
 
   /// The app's single session. Created on first use, never at startup.
   static final TwitchSessionHub instance = TwitchSessionHub._();
@@ -315,12 +323,14 @@ class TwitchSessionHub extends ChangeNotifier {
     TwitchPrefsStore Function(FushiDatabase database)? prefsFactory,
     TwitchEndpointStore Function()? endpointsFactory,
     TwitchVault Function()? credentialVaultFactory,
+    TwitchVault Function()? webSessionVaultFactory,
   }) => TwitchSessionHub._(
     gate: gate,
     clientFactory: clientFactory,
     prefsFactory: prefsFactory,
     endpointsFactory: endpointsFactory,
     credentialVaultFactory: credentialVaultFactory,
+    webSessionVaultFactory: webSessionVaultFactory,
   );
 
   final bool Function() _gate;
@@ -328,6 +338,9 @@ class TwitchSessionHub extends ChangeNotifier {
   final TwitchPrefsStore Function(FushiDatabase database) _prefsFactory;
   final TwitchEndpointStore Function() _endpointsFactory;
   final TwitchVault Function() _credentialVaultFactory;
+  final TwitchVault Function() _webSessionVaultFactory;
+
+  bool _webSessionRejected = false;
 
   TwitchPrefsStore? _prefs;
   TwitchEndpointStore? _endpoints;
@@ -411,6 +424,20 @@ class TwitchSessionHub extends ChangeNotifier {
   /// the worker is ready it is the empty state of "not signed in", which is
   /// not what the session is, only what is not known yet. Ask [sessionState].
   TwitchAuthState get auth => _client?.auth ?? const TwitchAuthState();
+
+  /// The linked twitch.tv web session direct playback uses, or null. Like
+  /// [auth] it says nothing before the worker is ready: ask [sessionState]
+  /// first.
+  TwitchWebSession? get webSession => client?.webSession;
+
+  /// True once when Twitch refused the web session and nobody has said so yet.
+  /// A preview resolves through the same worker as a player, so the refusal can
+  /// happen where there is no place to show it.
+  bool takeWebSessionRejection() {
+    final bool rejected = _webSessionRejected;
+    _webSessionRejected = false;
+    return rejected;
+  }
 
   /// What is known about the session right now. [TwitchSessionState.signedIn]
   /// and [TwitchSessionState.signedOut] come only from a ready worker (which
@@ -874,6 +901,9 @@ class TwitchSessionHub extends ChangeNotifier {
       return;
     }
     if (event.loading) return;
+    if (event.operation == 'web_session' && event.error == 'rejected') {
+      _webSessionRejected = true;
+    }
     if (kTwitchNotifyingOperations.contains(event.operation)) _notify();
   }
 
@@ -1013,7 +1043,7 @@ class TwitchSessionHub extends ChangeNotifier {
   }
 
   /// Signs out: asks the core (which revokes and forgets the session) or, when
-  /// it cannot start, deletes the stored credential record.
+  /// it cannot start, deletes the stored records, the web session included.
   Future<void> signOut() async {
     _login?.cancel();
     TwitchClient? current = client;
@@ -1027,17 +1057,64 @@ class TwitchSessionHub extends ChangeNotifier {
     if (current != null) {
       await current.logout();
     } else {
-      await _credentialVaultFactory().write(null);
+      // The web session first; a vault that refuses it still has to delete the
+      // credential record.
+      try {
+        await _webSessionVaultFactory().write(null);
+      } finally {
+        await _credentialVaultFactory().write(null);
+      }
     }
+    _webSessionRejected = false;
     _notify();
+  }
+
+  // ── web session ──────────────────────────────────────────────────────────
+
+  /// Links the twitch.tv session cookie [token] to the signed-in account,
+  /// starting the worker when needed. Throws [TwitchHubException] when it cannot
+  /// start and what [TwitchClient.linkWebSession] reports.
+  Future<TwitchWebSession> linkWebSession(String token) async {
+    final TwitchClient current = await ensureReady();
+    final TwitchWebSession session = await current.linkWebSession(token);
+    _webSessionRejected = false;
+    _notify();
+    return session;
+  }
+
+  /// Switches the web session off. It works without a worker: the stored copy is
+  /// deleted either way.
+  Future<void> removeWebSession() async {
+    // A start in progress may already have read the stored copy: let it finish,
+    // then tell that worker too.
+    final Future<TwitchClient>? starting = _starting;
+    if (starting != null) {
+      try {
+        await starting;
+      } on Object {
+        // The start's own failure is already recorded.
+      }
+    }
+    try {
+      final TwitchClient? current = client;
+      if (current != null) {
+        await current.removeWebSession();
+      } else {
+        await _webSessionVaultFactory().write(null);
+      }
+      _webSessionRejected = false;
+    } finally {
+      _notify();
+    }
   }
 
   // ── settings ─────────────────────────────────────────────────────────────
 
   /// Saves the user's Client ID (empty removes it). A different ID is a
   /// different Twitch application: the running client is shut down and the
-  /// stored session, which belongs to the old one, is deleted. Returns false
-  /// for a value that is not a Client ID.
+  /// stored sign-in, which belongs to the old one, is deleted together with the
+  /// web session linked to it. Returns false for a value that is not a Client
+  /// ID.
   Future<bool> setClientId(String value) async {
     final TwitchPrefsStore? prefs = _prefs;
     if (!_gate() || prefs == null) return false;
@@ -1046,11 +1123,18 @@ class TwitchSessionHub extends ChangeNotifier {
     final bool saved = await prefs.setClientId(value);
     if (saved && prefs.clientId != previous) {
       await _teardown();
-      try {
-        await _credentialVaultFactory().write(null);
-      } on Object {
-        // The record is unreadable by the new application anyway.
+      for (final TwitchVault vault in <TwitchVault>[
+        _webSessionVaultFactory(),
+        _credentialVaultFactory(),
+      ]) {
+        try {
+          await vault.write(null);
+        } on Object {
+          // The next start drops both: the new application cannot read the old
+          // record, and a web session does not survive being signed out.
+        }
       }
+      _webSessionRejected = false;
     }
     return saved;
   }

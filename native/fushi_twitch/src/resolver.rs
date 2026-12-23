@@ -401,6 +401,14 @@ pub async fn fetch_text(
     }
 }
 
+/// The rows of a list the host replaces. Something that is not a list is refused: it must not be
+/// read as an empty one.
+fn list_rows<'a>(rows: &'a Value, name: &str) -> TwResult<&'a [Value]> {
+    rows.as_array().map(Vec::as_slice).ok_or_else(|| {
+        TwError::with_message(code::INVALID_PROFILE, &format!("{name} must be a list"))
+    })
+}
+
 // ------------------------------------------------------------------ fixture resolver
 
 #[derive(Debug, Clone)]
@@ -481,7 +489,7 @@ impl ControlledFixtureResolver {
         allow_local: bool,
     ) -> TwResult<Self> {
         let mut entries = HashMap::new();
-        for row in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        for row in list_rows(rows, "fixtures")? {
             let (key, entry) = FixtureEntry::from_json(row, allow_local)?;
             entries.insert(key, entry);
         }
@@ -1017,7 +1025,7 @@ impl CustomEndpointResolver {
         clock: Clock,
     ) -> TwResult<Self> {
         let mut parsed = Vec::new();
-        for row in profiles.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        for row in list_rows(profiles, "endpoints")? {
             parsed.push(EndpointProfile::from_json(row, allow_local)?);
         }
         Self::new(
@@ -1617,16 +1625,17 @@ impl ResolverHub {
         Ok(self.summary())
     }
 
-    /// The resolver for an `endpoints` list, or none for a list with nothing in it.
+    /// The resolver for an `endpoints` list, or none for an empty one. Anything that is not a
+    /// list is refused like any other list the core cannot use.
     fn endpoint_resolver(
         &self,
         rows: &Value,
         policy: Option<&Value>,
         allow_local: bool,
     ) -> TwResult<Option<Arc<CustomEndpointResolver>>> {
-        let Some([_, ..]) = rows.as_array().map(Vec::as_slice) else {
+        if rows.as_array().is_some_and(Vec::is_empty) {
             return Ok(None);
-        };
+        }
         let empty = json!({});
         let resolver = CustomEndpointResolver::from_json(
             rows,
@@ -3132,6 +3141,8 @@ mod tests {
                 {"id": "x", "url": "https://t.example"},
             ]),
             json!([{"id": "x", "url": "http://s.example"}]),
+            // Not a list at all.
+            json!({"id": "x", "url": "https://s.example"}),
         ] {
             let (hub, fetcher, direct) = hub_with_working_endpoint();
             assert!(

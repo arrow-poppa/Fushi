@@ -34,6 +34,8 @@ pub mod code {
     pub const DEVICE_EXPIRED: &str = "device_code_expired";
     pub const UNSUPPORTED_BY_HELIX: &str = "unsupported_by_helix_api";
     pub const AUTHORIZATION_REQUIRED: &str = "authorization_required";
+    /// The web session belongs to another account than the one signed in.
+    pub const ACCOUNT_MISMATCH: &str = "account_mismatch";
     pub const DIRECT_UNAVAILABLE: &str = "direct_unavailable";
     /// Twitch's internal API asked for a client-integrity proof, which this client cannot give.
     pub const INTEGRITY_REQUIRED: &str = "integrity_required";

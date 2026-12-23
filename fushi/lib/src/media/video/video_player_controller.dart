@@ -3893,7 +3893,7 @@ class VideoPlayerController extends ChangeNotifier
     // 远端流 URL 带 api_key / PlaySessionId；调试日志可一键上传，先脱敏。
     debugPrint(
       '[video-load] cues=${cues.length} '
-      'uri=${aacsSession.hasProtectedStreams ? '[decrypted Blu-ray]' : redactCredentialsInText(sourceUri)}',
+      'uri=${aacsSession.hasProtectedStreams ? '[decrypted Blu-ray]' : redactPlaylistSecrets(redactCredentialsInText(sourceUri))}',
     );
     // TODO-1312：换片复位副字幕 cue 流（旧下标对新片失效；新集副字幕由页面
     // _restoreSecondarySubtitle 重挂）。在 setCues 之前复位，让 setCues 的单次

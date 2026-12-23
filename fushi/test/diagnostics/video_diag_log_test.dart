@@ -244,7 +244,9 @@ void main() {
           '[ffmpeg] Opening https://video-weaver.syn01.hls.ttvnw.net/v1/'
           'playlist/$pathToken.m3u8\n'
           '[ffmpeg] Opening https://video-edge.syn.abs.hls.ttvnw.net/v1/'
-          'segment/$pathToken.ts\n'
+          'segment/$pathToken.ts?dna=SyntheticOpaqueValue\n'
+          "[ffmpeg] hls: Skip ('#EXT-X-TWITCH-INFO:NODE=\"video-edge\","
+          "USER-IP=\"203.0.113.10\"')\n"
           "[ffmpeg] hls: Skip ('#EXT-X-SESSION-DATA:DATA-ID=\"USER-IP\","
           "VALUE=\"203.0.113.9\"')\n"
           "[ffmpeg] hls: Skip ('#EXT-X-DATERANGE:ID=\"ad\","
@@ -256,6 +258,7 @@ void main() {
         'feedface',
         'cafed00d',
         'SyntheticPathToken',
+        'SyntheticOpaqueValue',
         'synthetic-viewer',
         'user_ip',
       ]) {
@@ -266,7 +269,8 @@ void main() {
       expect(out, contains('token=[redacted]&fast_bread=true'));
       expect(out, contains('token=[redacted]&allow_source=true'));
       expect(out, contains('/v1/playlist/[redacted].m3u8'));
-      expect(out, contains('/v1/segment/[redacted].ts'));
+      expect(out, contains('/v1/segment/[redacted].ts?[redacted]'));
+      expect(out, contains('#EXT-X-TWITCH-INFO:[redacted]'));
       expect(out, contains('#EXT-X-SESSION-DATA:[redacted]'));
       expect(out, contains('#EXT-X-DATERANGE:[redacted]'));
     });

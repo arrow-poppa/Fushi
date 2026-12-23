@@ -147,6 +147,19 @@ void main() {
     expect(redactFeedbackLog(s), s);
   });
 
+  test('a Twitch playlist loses its path token and its header attributes', () {
+    final String token = 'SyntheticPathToken${'A' * 40}';
+    final String out = redactFeedbackLog(
+      '[video-load] uri=https://video-weaver.syn01.hls.ttvnw.net/v1/playlist/'
+      '$token.m3u8\n'
+      "Skip ('#EXT-X-TWITCH-INFO:USER-IP=\"203.0.113.11\"')",
+    );
+    expect(out, contains('/v1/playlist/[redacted].m3u8'));
+    expect(out, contains('#EXT-X-TWITCH-INFO:[redacted]'));
+    expect(out, isNot(contains('SyntheticPathToken')));
+    expect(out, isNot(contains('203.0.113.')));
+  });
+
   group('collectFeedbackLogText', () {
     late Directory tmp;
 

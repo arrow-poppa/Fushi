@@ -153,6 +153,15 @@ void main() {
       );
     });
 
+    test('the load line drops a signed playlist path', () {
+      // The debug log can be copied or uploaded, and a Twitch playlist carries
+      // its token in the path, which the query rules cannot see.
+      expect(
+        src,
+        contains('redactPlaylistSecrets(redactCredentialsInText(sourceUri))'),
+      );
+    });
+
     test('采样读的是共享的属性清单，不另写一份字符串', () {
       expect(src, contains('VideoMpvStatsSnapshot.properties'));
       expect(src, contains('VideoMpvStatsSnapshot.fromProperties(raw)'));

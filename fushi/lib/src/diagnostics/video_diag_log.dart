@@ -472,15 +472,23 @@ String redactVideoDiagSecrets(String text) {
     _kPresignedPathSecret,
     (Match m) => '${m.group(1)}[redacted]',
   );
-  out = out.replaceAllMapped(
+  return redactPlaylistSecrets(out);
+}
+
+/// What a Twitch playlist gives away outside its query: the token in the path and
+/// the header lines. Apart from the rules above so that the feedback upload and
+/// the video load line, which have their own query rules, can drop these too.
+String redactPlaylistSecrets(String text) {
+  final String out = text.replaceAllMapped(
     _kPlaylistPathToken,
-    (Match m) => '${m.group(1)}[redacted]',
+    (Match m) =>
+        '${m.group(1)}[redacted]${m.group(2) ?? ''}'
+        '${m.group(3) == null ? '' : '?[redacted]'}',
   );
-  out = out.replaceAllMapped(
+  return out.replaceAllMapped(
     _kPlaylistPrivateTag,
     (Match m) => '${m.group(1)}[redacted]',
   );
-  return out;
 }
 
 /// A value that opens a `{` is a signed JSON document printed undecoded (Twitch's
@@ -494,17 +502,20 @@ final RegExp _kSecretQueryParam = RegExp(
 
 /// Twitch's playlist and segment addresses carry their signed token in the path,
 /// which names the viewer's address. Not tied to a host: a proxy that keeps the
-/// shape passes the same token on.
+/// shape passes the same token on. A query on such an address goes whole: it is
+/// opaque too, under names no list can know in advance.
 final RegExp _kPlaylistPathToken = RegExp(
-  r'(/v1/(?:playlist|segment)/)[A-Za-z0-9_\-=]{40,}',
+  r'(/v1/(?:playlist|segment)/)[A-Za-z0-9_\-=]{40,}(\.\w+)?'
+  r'''(\?[^\s"'<>]*)?''',
   caseSensitive: false,
 );
 
 /// Playlist header lines that libmpv's `all=v` log repeats in full: the session
-/// data holds the viewer's address and the date ranges hold advertising tracking
-/// addresses. The tag stays and its attributes go.
+/// data (and the older single `TWITCH-INFO` line) holds the viewer's address and
+/// the date ranges hold advertising tracking addresses. The tag stays and its
+/// attributes go.
 final RegExp _kPlaylistPrivateTag = RegExp(
-  r'(#EXT-X-(?:SESSION-DATA|DATERANGE):)[^\r\n]+',
+  r'(#EXT-X-(?:SESSION-DATA|DATERANGE|TWITCH-INFO):)[^\r\n]+',
   caseSensitive: false,
 );
 

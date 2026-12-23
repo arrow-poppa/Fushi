@@ -8,6 +8,9 @@
 // 只遮会泄露身份 / 凭据的片段，其余原样保留（排查要看的异常、栈、模块名不受影响）。
 // 宁可多遮：请求头一类的值遮到行尾。
 
+import 'package:fushi/src/diagnostics/video_diag_log.dart'
+    show redactPlaylistSecrets;
+
 /// 遮蔽后的占位符。
 const String kFeedbackRedactedMark = '***';
 
@@ -111,6 +114,8 @@ String redactFeedbackLog(String text) {
     _secretQuery,
     (Match m) => '${m[1]}$kFeedbackRedactedMark',
   );
+  // A playlist address also carries a token in its path.
+  out = redactPlaylistSecrets(out);
   out = out.replaceAllMapped(
     _bearer,
     (Match m) => '${m[1]} $kFeedbackRedactedMark',

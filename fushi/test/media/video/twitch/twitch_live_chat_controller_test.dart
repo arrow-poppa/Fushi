@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
+import 'package:fushi/src/media/video/video_sidebar_gamepad_host.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 final class _Transport implements TwitchChatTransport {
@@ -178,6 +179,60 @@ void main() {
       await transport.close();
     },
   );
+
+  testWidgets('the gamepad cursor stays on its message while batches arrive', (
+    tester,
+  ) async {
+    final transport = _Transport();
+    final position = ValueNotifier<int?>(0);
+    final chat = TwitchLiveChatController(
+      transport: transport,
+      channel: 'language',
+      position: position,
+    );
+    final gamepad = VideoSidebarGamepadController();
+    final looked = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => VideoLiveChatPanel(
+              chat: chat,
+              width: 480,
+              colorScheme: Theme.of(context).colorScheme,
+              gamepadController: gamepad,
+              onLookup: (message, _, _) => looked.add(message.id),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    for (final id in ['a', 'b', 'c']) {
+      transport.emit(id);
+    }
+    await tester.pumpAndSettle();
+    // Entering selects the newest message; one step up is the one before it.
+    gamepad.moveSelection(-1);
+    gamepad.moveSelection(-1);
+    await tester.pumpAndSettle();
+    transport.emit('d');
+    transport.emit('e');
+    transport.emit('a', delete: true);
+    await tester.pumpAndSettle();
+    expect(gamepad.openSelectionAction(), isTrue);
+    expect(looked, ['b']);
+    // Back on the newest row the list follows again and shows the held batch.
+    gamepad.moveSelection(1);
+    await tester.pumpAndSettle();
+    expect(gamepad.openSelectionAction(), isTrue);
+    expect(looked, ['b', 'e']);
+    await tester.pumpWidget(const SizedBox.shrink());
+    gamepad.dispose();
+    chat.dispose();
+    position.dispose();
+    await transport.close();
+  });
 
   test(
     'shared viewers, concurrent holds, moderation and a non-blocking resync',

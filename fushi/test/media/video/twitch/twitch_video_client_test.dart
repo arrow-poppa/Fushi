@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/mpv_cache_snapshot.dart';
+import 'package:fushi/src/media/video/video_player_controller.dart';
 import 'package:fushi/src/media/video/video_watch_tracker.dart'
     show shouldPersistStreamPosition;
 import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
@@ -44,6 +45,31 @@ void main() {
         },
     ],
   });
+
+  test(
+    'the player refuses a speed change and a seek on a live source',
+    () async {
+      final TwitchVideoClient video = TwitchVideoClient(
+        channel: 'test',
+        title: 'Test',
+        latencyProfile: 'low_latency',
+        resolve: () async => source(),
+        probe: (url) async =>
+            HlsPlaylistInfo.fromJson({'kind': 'media', 'isLive': true}),
+      );
+      final VideoPlayerController controller = VideoPlayerController()
+        ..mediaCapabilities = video;
+      addTearDown(() {
+        controller.dispose();
+        video.close();
+      });
+      await video.remoteVideoStreamUrls(video.info.id);
+      expect(video.isLive, isTrue);
+      await controller.setSpeed(2.0);
+      expect(controller.speed, 1.0);
+      expect(controller.allowedSeekTarget(1000), isNull);
+    },
+  );
 
   test(
     'live master probes selected media, supports DVR independently of rate',

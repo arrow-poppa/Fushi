@@ -13,6 +13,10 @@ const Map<String, String> kVideoConstructionSites = <String, String>{
   // 歌词页 MV 背景：控制器自己按 App 生命周期停画面、回前台按音频位置重新对齐。
   'lib/src/pages/implementations/music/music_lyrics_mv_backdrop.dart':
       '歌词页 MV 背景',
+  // Twitch card previews and the Clips pager: the feed watches the app lifecycle
+  // and releases the native player as soon as the app leaves the foreground.
+  'lib/src/media/video/twitch/twitch_inline_preview.dart':
+      'Twitch feed preview',
 };
 
 /// 没有页面级生命周期接管、直接用 media_kit 自带那套的 [Video] 构造点：必须显式写成

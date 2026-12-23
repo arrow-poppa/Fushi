@@ -149,6 +149,15 @@ jobs:
           bash ci/apply-patches.sh
       - uses: ./.github/actions/gen-i18n
         if: matrix.platform == 'linux'
+      # Same native cores as the `flutter` job; only Linux runs `flutter test` here.
+      - if: matrix.platform == 'linux'
+        uses: ./.github/actions/setup-fushi-compute
+      - if: matrix.platform == 'linux'
+        uses: ./.github/actions/setup-fushi-rwkv
+      - if: matrix.platform == 'linux'
+        uses: ./.github/actions/setup-fushi-music
+      - if: matrix.platform == 'linux'
+        uses: ./.github/actions/setup-fushi-corpus
       - name: Exercise Flutter session recovery with release B2 and JSON transports
         if: matrix.platform == 'linux'
         working-directory: fushi
@@ -251,6 +260,12 @@ jobs:
           flutter pub get --enforce-lockfile
           bash ci/apply-patches.sh
       - uses: ./.github/actions/gen-i18n
+      # The app's native cores are hard dependencies with no Dart fallback, so every job
+      # that runs `flutter test` builds them first (fushi_*_hard_dependency_guard_test).
+      - uses: ./.github/actions/setup-fushi-compute
+      - uses: ./.github/actions/setup-fushi-rwkv
+      - uses: ./.github/actions/setup-fushi-music
+      - uses: ./.github/actions/setup-fushi-corpus
       - name: Analyze player, chat and feed
         working-directory: fushi
         run: >

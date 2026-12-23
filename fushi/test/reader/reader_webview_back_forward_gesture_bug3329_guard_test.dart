@@ -23,6 +23,9 @@ void main() {
     'lib/src/pages/implementations/reader_fushi/lyrics.part.dart',
     'lib/src/media/manga/reader/manga_fushi_page.dart',
     'lib/src/pages/implementations/srs/srs_card_face.dart',
+    // Twitch player embeds: their history is the player's, not the user's.
+    'lib/src/media/video/twitch/twitch_clip_player.dart',
+    'lib/src/media/video/twitch/twitch_embed_player_page.dart',
   ];
 
   /// 不需要关的 WebView 及理由（保持默认）。

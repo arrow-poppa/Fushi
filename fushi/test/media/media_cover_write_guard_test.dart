@@ -166,7 +166,7 @@ kCoverPathDerivers = <String, (CoverDeriverRole, String)>{
   ),
   'lib/src/media/video/scraper/cover_scraper_service.dart': (
     CoverDeriverRole.writesViaService,
-    '本地 sidecar 封面复制走 applyCoverFile。',
+    '本地 sidecar 封面复制走引擎 copyCoverFileAtomically（applyCoverFile 委派的同一个 writer）。',
   ),
   'lib/src/media/video/scraper/member_cover_cleanup.dart': (
     CoverDeriverRole.writesViaService,
@@ -183,7 +183,7 @@ kCoverPathDerivers = <String, (CoverDeriverRole, String)>{
     CoverDeriverRole.derivesPathOnly,
     '运行时依赖组装层只派生 coversDir，并把封面目录注入 CoverMetaStore 与 '
         'CoverScraperService；实际 sidecar 图片由服务经 '
-        'MediaCoverService.applyCoverFile 落盘。',
+        '引擎 copyCoverFileAtomically 落盘。',
   ),
   '../packages/fushi_engine/lib/media/video/video_book_repository.dart': (
     CoverDeriverRole.derivesPathOnly,

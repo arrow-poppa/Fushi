@@ -290,10 +290,11 @@ class _BrowseOnlineSourcesViewState
           onTap: () => Navigator.of(context).push(
             adaptivePageRoute<void>(
               context: context,
-              builder: (BuildContext context) => FushiPageScaffold(
+              builder: (BuildContext context) => BrowseSubPage(
                 title: 'Twitch',
-                extendBodyBehindHeader: false,
-                body: TwitchFeedPage(
+                // The feed reserves the floating header itself, as it does
+                // under the library shell's floating chrome.
+                child: TwitchFeedPage(
                   onPlay: playTwitchLive,
                   onPlayRecording: playTwitchRecording,
                   database: _appModel.database,

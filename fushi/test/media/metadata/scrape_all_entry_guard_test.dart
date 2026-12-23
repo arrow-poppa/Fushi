@@ -66,7 +66,16 @@ void main() {
       expect(videoActions, isNot(contains(retired)), reason: retired);
     }
     expect(service, contains('SidecarScanner.scan'));
-    expect(service, contains('MediaCoverService.applyCoverFile'));
+    // The sidecar copy goes through the one atomic, cache-evicting writer
+    // that MediaCoverService.applyCoverFile delegates to (BUG-1118), and the
+    // service writes no file any other way.
+    expect(service, contains('copyCoverFileAtomically('));
+    expect(
+      RegExp(
+        r'\.copy\(|writeAsBytes\(|openWrite\(|\.rename\(',
+      ).hasMatch(service),
+      isFalse,
+    );
     expect(service, contains('CoverOrigin.sidecar'));
     expect(service, contains('origin == CoverOrigin.autoFrame'));
 

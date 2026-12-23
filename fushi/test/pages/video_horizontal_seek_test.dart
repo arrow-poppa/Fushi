@@ -11,7 +11,7 @@ import 'video_fushi_page_source_corpus.dart';
 /// 真实手势 seek 在 headless widget 测试里驱动不了（与 `video_double_tap_seek_guard`
 /// 同范式），故分两层守住：
 ///  1. 纯函数 [VideoSeekIndicatorLabel] 的目标/增量标签与边界 clamp 直接单测。
-///  2. 源码守卫：`_mobileControlsTheme` 启用 `seekGesture: true` +
+///  2. 源码守卫：`_mobileControlsTheme` 对可 seek 的媒体启用 `seekGesture` +
 ///     `seekIndicatorBuilder`，桌面 `_desktopControlsTheme` 不含横滑字段（仅移动端，
 ///     诚实降级），改回旧值即红。
 ///
@@ -131,8 +131,12 @@ void main() {
         corpus,
         'MaterialVideoControlsThemeData _mobileControlsTheme(',
       );
+      // On for everything seekable: only a source that cannot seek (a live
+      // stream) may turn it off.
       expect(
-        body.contains('seekGesture: true'),
+        body
+            .replaceAll(RegExp(r'\s+'), '')
+            .contains('seekGesture:_mediaCapabilities?.canSeek??true,'),
         isTrue,
         reason: '移动控制条必须启用横滑 seek（TODO-916），改回 false 即红',
       );

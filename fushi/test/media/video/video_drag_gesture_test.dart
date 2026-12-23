@@ -75,7 +75,14 @@ void main() {
           reason:
               'TODO-916 enabled horizontal seek; stale disable must be gone',
         );
-        expect(videoPage.contains('seekGesture: true'), isTrue);
+        // On for everything seekable: only a source that cannot seek (a live
+        // stream) may turn it off.
+        expect(
+          mobileThemeBody()
+              .replaceAll(RegExp(r'\s+'), '')
+              .contains('seekGesture:_mediaCapabilities?.canSeek??true,'),
+          isTrue,
+        );
         // BUG-1506：换算入口在 BUG-1485 换掉了，这条锚点没跟上，把 develop 守成恒红。
         // 旧断言钉的是 fork 内建的 `horizontalGestureSensitivity:`（每像素时间与总时长
         // 成正比 = 「一拽就起飞」的根因）；现在换算由 Fushi 侧注入的

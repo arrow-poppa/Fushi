@@ -348,6 +348,9 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
           transparentBackground: false,
           supportMultipleWindows: false,
           javaScriptCanOpenWindowsAutomatically: false,
+          // The WebView history is the player's, not the user's: an edge swipe on iOS
+          // must leave the page, never step back inside the embed.
+          allowsBackForwardNavigationGestures: false,
         ),
         onWebViewCreated: (InAppWebViewController controller) {
           _webController = controller;

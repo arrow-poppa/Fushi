@@ -295,7 +295,8 @@ void main() {
     test('桌面主题开启触屏横滑 / 竖滑，复用移动端 resolver / HUD / 回调', () {
       final String body = desktopTheme();
       for (final String wiring in <String>[
-        'touchSeekGesture:true,',
+        // On for everything seekable: only a live stream turns it off.
+        'touchSeekGesture:_mediaCapabilities?.canSeek??true,',
         'horizontalSeekResolver:_resolveTouchSeekDelta,',
         '_buildSeekIndicator(controller,delta)',
         'touchVolumeGesture:_asbConfig.volumeSwipeGesture,',

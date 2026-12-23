@@ -490,6 +490,8 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     final List<ChatResyncEvent> pendingResyncs = <ChatResyncEvent>[];
     final List<ChatSessionEvent> pendingSessions = <ChatSessionEvent>[];
     bool joined = false;
+    // Whether this join is still the one the chat waits for.
+    bool current() => !_disposed && epoch == _epoch;
 
     _subscriptions.add(
       transport.batches.listen((ChatBatchEvent batch) {
@@ -521,8 +523,8 @@ final class TwitchLiveChatController extends VideoLiveChatController {
 
     try {
       final ChatSession session = await transport.join(channel);
-      trace.joined();
-      if (_disposed || epoch != _epoch) {
+      trace.joined(current: current());
+      if (!current()) {
         // A newer join replaces this session in the client; a disposed chat
         // has to leave it itself.
         if (_disposed) unawaited(_leave(session));
@@ -540,8 +542,8 @@ final class TwitchLiveChatController extends VideoLiveChatController {
         _handleBatch(batch);
       }
     } on TwitchException catch (error) {
-      trace.joinFailed(error.code);
-      if (_disposed || epoch != _epoch) return;
+      trace.joinFailed(error.code, current: current());
+      if (!current()) return;
       _failJoin(_failureNotice(error.code));
     } on Object catch (error, stack) {
       // Anything else must not leave the panel on "connecting" for good, where
@@ -552,8 +554,8 @@ final class TwitchLiveChatController extends VideoLiveChatController {
         'join failed: ${error.runtimeType}',
         stack,
       );
-      trace.joinFailed('internal');
-      if (_disposed || epoch != _epoch) return;
+      trace.joinFailed('internal', current: current());
+      if (!current()) return;
       _failJoin(LiveChatNotice.failed);
     } finally {
       // Whatever the join ended with, the next viewer may join again.

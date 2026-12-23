@@ -24,6 +24,9 @@ final class _Transport implements TwitchChatTransport {
   /// When set, `join` fails with it, as the real client does when the worker is gone.
   TwitchException? joinError;
 
+  /// When set, `join` answers once it completes.
+  Completer<void>? joinGate;
+
   /// What the next `send` answers: false is Twitch refusing the message.
   bool sendResult = true;
 
@@ -37,6 +40,8 @@ final class _Transport implements TwitchChatTransport {
   Stream<ChatResyncEvent> get resyncs => gaps.stream;
   @override
   Future<ChatSession> join(String channel) async {
+    final Completer<void>? gate = joinGate;
+    if (gate != null) await gate.future;
     final TwitchException? error = joinError;
     if (error != null) throw error;
     return ChatSession.fromJson({
@@ -921,6 +926,32 @@ void main() {
         expect(transport.joins, 0);
       },
     );
+
+    for (final String? error in <String?>[null, 'network']) {
+      test('a join that ends after the chat closed is counted and says nothing '
+          'about it (${error ?? 'success'})', () async {
+        transport
+          ..joinGate = Completer<void>()
+          ..joinError = error == null ? null : TwitchException(error);
+        final TwitchLiveChatController closed = TwitchLiveChatController(
+          transport: transport,
+          channel: 'livechan',
+          position: position,
+        );
+        closed.attachViewer();
+        await settle();
+        expect(closed.trace.state, 'joining');
+        closed.dispose();
+        transport.joinGate!.complete();
+        await settle();
+        expect(closed.trace.state, 'joining');
+        expect(closed.trace.code, isNull);
+        expect(closed.trace.joinsStarted, 1);
+        expect(closed.trace.joinsSucceeded, error == null ? 1 : 0);
+        expect(closed.trace.joinsFailed, error == null ? 0 : 1);
+        expect(transport.leaves, error == null ? 1 : 0);
+      });
+    }
 
     test('a chat nobody is signed in for joins once they are', () async {
       LiveChatNotice? blocked = LiveChatNotice.signedOut;

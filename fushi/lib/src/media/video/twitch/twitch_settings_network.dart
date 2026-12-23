@@ -326,6 +326,7 @@ List<String> _chatLines(TwitchChatTrace? chat) {
     'chat: ${chat.player.name} player, '
         'panel attached ${chat.viewerAttached}, '
         'joins ${chat.joinsStarted} started, ${chat.joinsSucceeded} succeeded, '
+        '${chat.joinsFailed} failed, '
         'last join ${age == null ? '-' : '$age s ago'}',
     'chat session: ${chat.state ?? 'none'}$code',
     'chat counts: messages ${chat.messages}, resyncs ${chat.resyncs}, '

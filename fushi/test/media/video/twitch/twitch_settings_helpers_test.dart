@@ -267,7 +267,7 @@ void main() {
         ..scopeMissing();
       expect(_chatLines(refused), <String>[
         'chat: native player, panel attached true, joins 0 started, '
-            '0 succeeded, last join -',
+            '0 succeeded, 0 failed, last join -',
         'chat session: not joined (scope_missing)',
         'chat counts: messages 0, resyncs 0, sends failed 0, '
             'other sessions: 0 messages, 0 events',
@@ -282,7 +282,7 @@ void main() {
       );
       expect(_chatLines(chat), <String>[
         'chat: official player, panel attached false, joins 0 started, '
-            '0 succeeded, last join -',
+            '0 succeeded, 0 failed, last join -',
         'chat session: none',
         'chat counts: messages 0, resyncs 0, sends failed 0, '
             'other sessions: 0 messages, 0 events',
@@ -293,7 +293,7 @@ void main() {
         ..joinStarted();
       now = now.add(const Duration(seconds: 42));
       chat
-        ..joined()
+        ..joined(current: true)
         ..sessionChanged('connected', null)
         ..messages = 3
         ..otherSessionMessages = 2
@@ -301,17 +301,41 @@ void main() {
         ..sendFailures = 4;
       expect(_chatLines(chat), <String>[
         'chat: official player, panel attached true, joins 1 started, '
-            '1 succeeded, last join 42 s ago',
+            '1 succeeded, 0 failed, last join 42 s ago',
         'chat session: connected',
         'chat counts: messages 3, resyncs 1, sends failed 4, '
             'other sessions: 2 messages, 0 events',
       ]);
     });
 
+    test('two overlapping joins: the older one is counted, the newer one says '
+        'the state', () {
+      final TwitchChatTrace chat = TwitchChatTrace(TwitchChatPlayer.native)
+        ..joinStarted()
+        ..joinStarted()
+        ..joined(current: false);
+      expect(chat.state, 'joining', reason: 'the newer one has not answered');
+      chat.joinFailed('forbidden', current: true);
+      expect(_chatLines(chat).take(2), <Matcher>[
+        contains('joins 2 started, 1 succeeded, 1 failed'),
+        equals('chat session: join failed (forbidden)'),
+      ]);
+
+      chat
+        ..joinStarted()
+        ..joinStarted()
+        ..joined(current: true)
+        ..joinFailed('network', current: false);
+      expect(_chatLines(chat).take(2), <Matcher>[
+        contains('joins 4 started, 2 succeeded, 2 failed'),
+        equals('chat session: joined'),
+      ]);
+    });
+
     test('prints only codes it knows', () {
       final TwitchChatTrace chat = TwitchChatTrace(TwitchChatPlayer.native)
         ..joinStarted()
-        ..joinFailed('forbidden');
+        ..joinFailed('forbidden', current: true);
       expect(_chatLines(chat)[1], 'chat session: join failed (forbidden)');
       // A login is shaped like a code, so an unknown one is never copied.
       chat.sessionChanged('some_state', 'some_streamer_name');

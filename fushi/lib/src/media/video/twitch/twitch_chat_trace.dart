@@ -24,6 +24,7 @@ final class TwitchChatTrace {
   bool viewerAttached = false;
   int joinsStarted = 0;
   int joinsSucceeded = 0;
+  int joinsFailed = 0;
   int messages = 0;
   int resyncs = 0;
   int sendFailures = 0;
@@ -50,13 +51,20 @@ final class TwitchChatTrace {
     _code = null;
   }
 
-  void joined() {
+  /// How a join ended. Every one is counted, but only the [current] one says
+  /// what the chat is doing: the result of an older one can arrive after a newer
+  /// join has started, or after the chat was closed.
+  void joined({required bool current}) {
     joinsSucceeded++;
+    if (!current) return;
     _state = 'joined';
     _code = null;
   }
 
-  void joinFailed(String code) {
+  /// See [joined].
+  void joinFailed(String code, {required bool current}) {
+    joinsFailed++;
+    if (!current) return;
     _state = 'join failed';
     _code = _known(code);
   }

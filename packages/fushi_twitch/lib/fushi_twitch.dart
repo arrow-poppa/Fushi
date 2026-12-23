@@ -1151,11 +1151,16 @@ interface class TwitchClient {
     },
   );
 
-  Future<void> leaveChat() => _schedule('chat_leave', () async {
-    await _call('chat_leave');
-    _drain();
-    _chatSession = null;
-  });
+  /// Leaves the chat. With [only], leaves only if that session is still the
+  /// current one when the command runs: a join queued earlier replaces it, and
+  /// the new session must not be the one that is left.
+  Future<void> leaveChat({ChatSession? only}) =>
+      _schedule('chat_leave', () async {
+        if (only != null && !identical(_chatSession, only)) return;
+        await _call('chat_leave');
+        _drain();
+        _chatSession = null;
+      });
 
   Future<ChatSessionMetrics> chatMetrics() => _schedule(
     'chat_metrics',

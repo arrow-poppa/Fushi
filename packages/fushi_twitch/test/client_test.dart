@@ -1923,6 +1923,24 @@ void _nativeChat(TwitchEventTransport transport) {
         'not_joined',
       );
     });
+
+    test('leaving a replaced session does not end the new one', () async {
+      final rig = await _Rig.start();
+      final first = await rig.client.joinChat('somechannel');
+      // The page that replaces another joins before the old one leaves: the old
+      // session is still the current one when the leave is asked for.
+      final next = rig.client.joinChat('somechannel');
+      await rig.client.leaveChat(only: first);
+      final second = await next;
+      expect(rig.client.chatSession, same(second));
+      await _until(
+        () => rig.sessions.any(
+          (e) => e.sessionId == second.sessionId && e.state == 'connected',
+        ),
+        reason: 'second session connected',
+      );
+      expect(await rig.client.injectSyntheticChat(1), 1);
+    });
   });
 }
 

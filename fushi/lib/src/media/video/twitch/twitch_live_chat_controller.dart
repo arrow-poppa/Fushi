@@ -187,9 +187,7 @@ final class ClientChatTransport implements TwitchChatTransport {
   }
 
   @override
-  Future<void> leave(ChatSession session) async {
-    if (identical(client.chatSession, session)) await client.leaveChat();
-  }
+  Future<void> leave(ChatSession session) => client.leaveChat(only: session);
 
   @override
   bool get writable => client.auth.scopes.contains('user:write:chat');

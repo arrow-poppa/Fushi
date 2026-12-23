@@ -10,7 +10,6 @@ import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
-import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/utils/misc/error_log_service.dart';
@@ -99,12 +98,14 @@ ChatSessionEvent _connected(String sessionId, int generation) =>
 
 TwitchLiveChatController _controller(
   TwitchChatTransport transport, {
-  bool missingChatScope = false,
+  LiveChatNotice? blockedBy,
+  VoidCallback? onReSignIn,
 }) => TwitchLiveChatController(
   transport: transport,
   channel: 'demo',
   position: ValueNotifier<int?>(0),
-  missingChatScope: missingChatScope,
+  blockedBy: () => blockedBy,
+  onReSignIn: onReSignIn,
 );
 
 Widget _page(VideoLiveChatController? chat, {Uri? embedUriOverride}) =>
@@ -227,34 +228,49 @@ void main() {
     _view(tester, _portrait);
     final _Transport transport = _Transport();
     await tester.pumpWidget(
-      _page(_controller(transport, missingChatScope: true)),
+      _page(_controller(transport, blockedBy: LiveChatNotice.scopeMissing)),
     );
     await _frames(tester);
     expect(find.text(t.video_live_chat_scope_missing), findsOneWidget);
     expect(transport.joins, 0);
   });
 
-  testWidgets('without a signed-in account every layout says why there is no '
-      'chat', (WidgetTester tester) async {
+  testWidgets('without a signed-in account every layout offers the sign-in in '
+      'the chat', (WidgetTester tester) async {
     _view(tester, _portrait);
+    final _Transport transport = _Transport();
+    int signIns = 0;
+    final Finder signIn = find.text(t.video_live_chat_sign_in);
     for (final Size size in <Size>[_portrait, _landscape, _smallLandscape]) {
       tester.view.physicalSize = size;
-      await tester.pumpWidget(_page(null));
+      await tester.pumpWidget(
+        _page(
+          _controller(
+            transport,
+            blockedBy: LiveChatNotice.signedOut,
+            onReSignIn: () => signIns++,
+          ),
+        ),
+      );
       await _frames(tester);
       expect(
-        find.text(TwitchText.embedChatSignInHint),
+        find.text(t.video_live_chat_signed_out),
         findsOneWidget,
         reason: '$size',
       );
+      await tester.tap(signIn);
       expect(tester.takeException(), isNull, reason: '$size');
     }
+    expect(signIns, 3);
+    expect(transport.joins, 0);
 
     // A video or a clip has no chat to miss.
     await tester.pumpWidget(
       _page(null, embedUriOverride: Uri.parse('https://player.twitch.tv/?v=1')),
     );
     await _frames(tester);
-    expect(find.text(TwitchText.embedChatSignInHint), findsNothing);
+    expect(signIn, findsNothing);
+    expect(find.byType(VideoLiveChatPanel), findsNothing);
   });
 
   testWidgets('a small landscape window keeps the chat beside the player', (

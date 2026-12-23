@@ -320,12 +320,11 @@ String twitchDiagnosticsText(TwitchDiagnostics d) {
 /// from one that joined and received nothing.
 List<String> _chatLines(TwitchChatTrace? chat) {
   if (chat == null) return <String>['chat: none since the app started'];
-  final String player = 'chat: ${chat.player.name} player';
-  if (chat.signedOut) return <String>['$player, not created: signed out'];
   final int? age = chat.secondsSinceLastJoin;
   final String code = chat.code == null ? '' : ' (${chat.code})';
   return <String>[
-    '$player, panel attached ${chat.viewerAttached}, '
+    'chat: ${chat.player.name} player, '
+        'panel attached ${chat.viewerAttached}, '
         'joins ${chat.joinsStarted} started, ${chat.joinsSucceeded} succeeded, '
         'last join ${age == null ? '-' : '$age s ago'}',
     'chat session: ${chat.state ?? 'none'}$code',

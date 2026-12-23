@@ -10,16 +10,10 @@ enum TwitchChatPlayer { native, official }
 /// it can be read in the settings after the page closes, and a late event of an
 /// earlier chat cannot land in it.
 final class TwitchChatTrace {
-  TwitchChatTrace(
-    this.player, {
-    this.signedOut = false,
-    DateTime Function() clock = DateTime.now,
-  }) : _clock = clock;
+  TwitchChatTrace(this.player, {DateTime Function() clock = DateTime.now})
+    : _clock = clock;
 
   final TwitchChatPlayer player;
-
-  /// No chat was made, because nobody is signed in.
-  final bool signedOut;
 
   final DateTime Function() _clock;
   DateTime? _lastJoin;
@@ -65,6 +59,12 @@ final class TwitchChatTrace {
   void joinFailed(String code) {
     _state = 'join failed';
     _code = _known(code);
+  }
+
+  /// No join was asked for, because nobody is signed in.
+  void signedOut() {
+    _state = 'not joined';
+    _code = 'signed_out';
   }
 
   /// No join was asked for, because the sign-in lacks the chat scope.

@@ -1080,19 +1080,23 @@ Future<void> playTwitchLive(
   // rejected must not keep it from joining.
   Future<void> ensureChatSession() =>
       hub.ensurePlayerSession(client, use: TwitchSessionUse.chat);
-  final bool signedIn = client.authenticated;
-  final bool canReadChat =
-      signedIn && client.auth.scopes.contains('user:read:chat');
-  void openReSignIn() {
+  LiveChatNotice? chatBlockedBy() {
+    if (!client.authenticated) return LiveChatNotice.signedOut;
+    return client.auth.scopes.contains('user:read:chat')
+        ? null
+        : LiveChatNotice.scopeMissing;
+  }
+
+  // The settings hold the sign-in. The chat then joins with what it left.
+  Future<void> signInForChat(TwitchLiveChatController chat) async {
     if (!navigator.mounted) return;
-    unawaited(
-      navigator.push(
-        adaptivePageRoute<void>(
-          context: navigator.context,
-          builder: (_) => TwitchSettingsPage(database: app.database),
-        ),
+    await navigator.push(
+      adaptivePageRoute<void>(
+        context: navigator.context,
+        builder: (_) => TwitchSettingsPage(database: app.database),
       ),
     );
+    chat.retry();
   }
 
   final TwitchPlayerChannelInfo resolvedInfo =
@@ -1105,7 +1109,7 @@ Future<void> playTwitchLive(
 
   // Each chat keeps its own trace for the diagnostics; the hub holds the last.
   TwitchChatTrace traceChat(TwitchChatPlayer player) {
-    final TwitchChatTrace trace = TwitchChatTrace(player, signedOut: !signedIn);
+    final TwitchChatTrace trace = TwitchChatTrace(player);
     hub.recordChatTrace(trace);
     return trace;
   }
@@ -1113,16 +1117,19 @@ Future<void> playTwitchLive(
   TwitchLiveChatController buildLiveChat(
     ValueListenable<int?> position,
     TwitchChatPlayer player,
-  ) => TwitchLiveChatController(
-    transport: ClientChatTransport(client, ensureSession: ensureChatSession),
-    channel: channel,
-    position: position,
-    channelInfo: resolvedInfo,
-    onOpenChannel: onOpenChannel,
-    missingChatScope: !canReadChat,
-    onReSignIn: openReSignIn,
-    trace: traceChat(player),
-  );
+  ) {
+    late final TwitchLiveChatController chat;
+    return chat = TwitchLiveChatController(
+      transport: ClientChatTransport(client, ensureSession: ensureChatSession),
+      channel: channel,
+      position: position,
+      channelInfo: resolvedInfo,
+      onOpenChannel: onOpenChannel,
+      blockedBy: chatBlockedBy,
+      onReSignIn: () => unawaited(signInForChat(chat)),
+      trace: traceChat(player),
+    );
+  }
 
   bool retryRequested = true;
   while (retryRequested && context.mounted) {
@@ -1163,12 +1170,9 @@ Future<void> playTwitchLive(
                 )
               : null,
           probe: client.fetchPlaylist,
-          chat: signedIn
-              ? (ValueListenable<int?> position) =>
-                    buildLiveChat(position, TwitchChatPlayer.native)
-              : null,
+          chat: (ValueListenable<int?> position) =>
+              buildLiveChat(position, TwitchChatPlayer.native),
         );
-        if (!signedIn) traceChat(TwitchChatPlayer.native);
         await navigator.push(
           adaptivePageRoute<void>(
             context: context,
@@ -1190,10 +1194,10 @@ Future<void> playTwitchLive(
           hub.recordPlaybackFailure(fallbackDetail ?? fallbackErrorCode);
         }
         final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
-        final TwitchLiveChatController? chat = signedIn
-            ? buildLiveChat(livePosition, TwitchChatPlayer.official)
-            : null;
-        if (!signedIn) traceChat(TwitchChatPlayer.official);
+        final TwitchLiveChatController chat = buildLiveChat(
+          livePosition,
+          TwitchChatPlayer.official,
+        );
         final String? notice = plan.isFallback
             ? TwitchText.fallbackNotice(
                 customEndpoint:

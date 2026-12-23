@@ -1,12 +1,18 @@
-import 'package:flutter/foundation.dart' show ValueNotifier;
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/mpv_cache_snapshot.dart';
+import 'package:fushi/src/media/video/video_live_chat_controller.dart'
+    show VideoLiveChatController;
 import 'package:fushi/src/media/video/video_player_controller.dart';
 import 'package:fushi/src/media/video/video_watch_tracker.dart'
     show shouldPersistStreamPosition;
 import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
+
+/// These tests drive the source, not its chat.
+VideoLiveChatController _noChat(ValueListenable<int?> position) =>
+    throw UnimplementedError();
 
 void main() {
   test(
@@ -50,6 +56,7 @@ void main() {
     'the player refuses a speed change and a seek on a live source',
     () async {
       final TwitchVideoClient video = TwitchVideoClient(
+        chat: _noChat,
         channel: 'test',
         title: 'Test',
         latencyProfile: 'low_latency',
@@ -75,6 +82,7 @@ void main() {
     'live master probes selected media, supports DVR independently of rate',
     () async {
       final TwitchVideoClient video = TwitchVideoClient(
+        chat: _noChat,
         channel: 'test',
         title: 'Test',
         latencyProfile: 'low_bandwidth',
@@ -121,6 +129,7 @@ void main() {
       String resolver = 'custom';
       final TwitchTakeoverWatch takeover = TwitchTakeoverWatch();
       final TwitchVideoClient video = TwitchVideoClient(
+        chat: _noChat,
         channel: 'test',
         title: 'Test',
         latencyProfile: 'standard',
@@ -151,6 +160,7 @@ void main() {
         source(),
       ]) {
         final TwitchVideoClient video = TwitchVideoClient(
+          chat: _noChat,
           channel: 'test',
           title: 'Test',
           latencyProfile: 'standard',
@@ -172,6 +182,7 @@ void main() {
     () async {
       int calls = 0;
       final TwitchVideoClient video = TwitchVideoClient(
+        chat: _noChat,
         channel: 'test',
         title: 'Test',
         latencyProfile: 'standard',
@@ -324,6 +335,7 @@ void main() {
 
     test('a live channel keeps its own id and its live defaults', () {
       final TwitchVideoClient video = TwitchVideoClient(
+        chat: _noChat,
         channel: 'SomeChannel',
         title: 'Live',
         latencyProfile: 'standard',

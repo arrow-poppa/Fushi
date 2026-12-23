@@ -283,8 +283,6 @@ abstract final class TwitchText {
   static const String embedReload = 'Reload player';
   static const String embedOpenExternal = 'Open on Twitch';
   static const String embedRetry = 'Retry';
-  static const String embedChatSignInHint =
-      'Sign in to Twitch in settings to view live chat and look up words.';
   static const String embedInvalidChannel = 'This channel name is not valid.';
 
   /// Shown over the player when the chosen proxy or endpoints did not answer and

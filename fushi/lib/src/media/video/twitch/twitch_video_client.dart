@@ -67,6 +67,10 @@ final class TwitchVideoClient
         VideoLiveChatSource {
   /// [noticeFor] says what the player should tell the viewer about a source it
   /// is playing, or null; it keeps track of what it has said.
+  ///
+  /// [chat] is required: a live channel always has a chat, which says itself
+  /// when it cannot be joined, such as when nobody is signed in. A player
+  /// without one would show the layout of a seekable video.
   TwitchVideoClient({
     required String channel,
     required String title,
@@ -74,7 +78,7 @@ final class TwitchVideoClient
     required String latencyProfile,
     required Future<ResolvedPlaybackSource> Function() resolve,
     Future<HlsPlaylistInfo> Function(String)? probe,
-    VideoLiveChatController Function(ValueListenable<int?>)? chat,
+    required VideoLiveChatController Function(ValueListenable<int?>) chat,
     ResolvedPlaybackSource? initialSource,
     String? Function(ResolvedPlaybackSource source)? noticeFor,
   }) : this._(

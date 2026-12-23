@@ -245,7 +245,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     required this.position,
     this.channelInfo,
     this.onOpenChannel,
-    this.missingChatScope = false,
+    this.blockedBy,
     this.onReSignIn,
     TwitchChatTrace? trace,
   }) : trace = trace ?? TwitchChatTrace(TwitchChatPlayer.native);
@@ -256,7 +256,11 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   final String channel;
   final TwitchPlayerChannelInfo? channelInfo;
   final VoidCallback? onOpenChannel;
-  final bool missingChatScope;
+
+  /// Why this chat cannot be joined now (nobody is signed in, or the sign-in
+  /// lacks chat), or null when it can. Asked before every join, so signing in
+  /// from the chat is enough to start it.
+  final LiveChatNotice? Function()? blockedBy;
   @override
   final VoidCallback? onReSignIn;
   int? _refreshing;
@@ -345,7 +349,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
 
   @override
   void retry() {
-    if (_viewers > 0 && status == LiveChatStatus.failed && !missingChatScope) {
+    if (_viewers > 0 && status == LiveChatStatus.failed) {
       _stop();
       unawaited(_join());
       notifyListeners();
@@ -458,10 +462,15 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   Future<void> _join() async {
     final int epoch = ++_epoch;
     _joining = false;
-    if (missingChatScope) {
-      trace.scopeMissing();
+    final LiveChatNotice? blocked = blockedBy?.call();
+    if (blocked != null) {
+      if (blocked == LiveChatNotice.signedOut) {
+        trace.signedOut();
+      } else {
+        trace.scopeMissing();
+      }
       status = LiveChatStatus.failed;
-      _notice = LiveChatNotice.scopeMissing;
+      _notice = blocked;
       notifyListeners();
       return;
     }

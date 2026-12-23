@@ -22,14 +22,18 @@ enum LiveChatNotice {
   /// The connection stopped underneath the chat (the background worker died).
   connectionStopped,
 
+  /// Nobody is signed in to the service: signing in is what helps.
+  signedOut,
+
   /// The service refused the chat sign-in: signing in again is what helps.
   accessRejected,
 
   /// The sign-in the user holds does not include chat: signing in again is what helps.
   scopeMissing;
 
-  /// True when the way out is signing in again, where retrying cannot help.
-  bool get signInRequired => this == accessRejected || this == scopeMissing;
+  /// True when the way out is signing in, where retrying alone cannot help.
+  bool get signInRequired =>
+      this == signedOut || this == accessRejected || this == scopeMissing;
 }
 
 /// Sessions belong to the player. Overlapping landscape and portrait views
@@ -54,7 +58,7 @@ abstract class VideoLiveChatController extends ChangeNotifier {
   /// Why there is nothing to show yet, or why the chat stopped; null while it is neither.
   LiveChatNotice? get notice => null;
 
-  /// Whether the way out of [notice] is signing in again rather than retrying.
+  /// Whether the way out of [notice] is signing in rather than retrying.
   bool get needsReSignIn => notice?.signInRequired ?? false;
   VoidCallback? get onReSignIn => null;
   bool get canSend => false;

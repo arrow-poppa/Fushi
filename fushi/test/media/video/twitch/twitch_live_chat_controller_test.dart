@@ -683,7 +683,7 @@ void main() {
         transport: transport,
         channel: 'livechan',
         position: position,
-        missingChatScope: true,
+        blockedBy: () => LiveChatNotice.scopeMissing,
         onReSignIn: () => reSignInCalls++,
       );
       addTearDown(missingScopeChat.dispose);
@@ -908,7 +908,7 @@ void main() {
           transport: transport,
           channel: 'livechan',
           position: position,
-          missingChatScope: true,
+          blockedBy: () => LiveChatNotice.scopeMissing,
         );
         addTearDown(noScope.dispose);
         noScope.attachViewer();
@@ -921,6 +921,34 @@ void main() {
         expect(transport.joins, 0);
       },
     );
+
+    test('a chat nobody is signed in for joins once they are', () async {
+      LiveChatNotice? blocked = LiveChatNotice.signedOut;
+      final TwitchLiveChatController chat = TwitchLiveChatController(
+        transport: transport,
+        channel: 'livechan',
+        position: position,
+        blockedBy: () => blocked,
+      );
+      addTearDown(chat.dispose);
+      chat.attachViewer();
+      await settle();
+      expect(chat.realtime, isTrue, reason: 'it keeps the live layout');
+      expect(chat.notice, LiveChatNotice.signedOut);
+      expect(chat.needsReSignIn, isTrue);
+      expect(chat.trace.code, 'signed_out');
+
+      // Back from the settings without a sign-in, then with one.
+      chat.retry();
+      await settle();
+      expect(chat.notice, LiveChatNotice.signedOut);
+      expect(transport.joins, 0);
+      blocked = null;
+      chat.retry();
+      await settle();
+      expect(transport.joins, 1);
+      expect(chat.notice, isNot(LiveChatNotice.signedOut));
+    });
   });
 
   group('the panel words each notice in the language of the app', () {
@@ -952,6 +980,7 @@ void main() {
       LiveChatNotice.failed => t.video_live_chat_connect_failed,
       LiveChatNotice.timedOut => t.video_live_chat_timed_out,
       LiveChatNotice.connectionStopped => t.video_live_chat_stopped,
+      LiveChatNotice.signedOut => t.video_live_chat_signed_out,
       LiveChatNotice.accessRejected => t.video_live_chat_access_rejected,
       LiveChatNotice.scopeMissing => t.video_live_chat_scope_missing,
     };
@@ -965,6 +994,7 @@ void main() {
       }
       expect(isEnglish(t.video_live_chat_waiting), isFalse);
       expect(isEnglish(t.video_live_chat_sign_in_again), isFalse);
+      expect(isEnglish(t.video_live_chat_sign_in), isFalse);
     });
 
     for (final LiveChatNotice notice in LiveChatNotice.values) {
@@ -992,7 +1022,14 @@ void main() {
         if (notice.signInRequired) {
           expect(find.byKey(resignIn), findsOneWidget);
           expect(find.byKey(retry), findsNothing);
-          expect(find.text(t.video_live_chat_sign_in_again), findsOneWidget);
+          expect(
+            find.text(
+              notice == LiveChatNotice.signedOut
+                  ? t.video_live_chat_sign_in
+                  : t.video_live_chat_sign_in_again,
+            ),
+            findsOneWidget,
+          );
           await tester.tap(find.byKey(resignIn));
           await tester.pump();
           expect(signIns, 1);

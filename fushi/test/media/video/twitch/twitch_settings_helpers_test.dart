@@ -257,11 +257,11 @@ void main() {
       expect(text, isNot(contains('http')));
     });
 
-    test('says why a player opened without a chat', () {
-      expect(
-        _chatLines(TwitchChatTrace(TwitchChatPlayer.official, signedOut: true)),
-        <String>['chat: official player, not created: signed out'],
-      );
+    test('says why a chat was not joined', () {
+      final TwitchChatTrace signedOut = TwitchChatTrace(
+        TwitchChatPlayer.official,
+      )..signedOut();
+      expect(_chatLines(signedOut)[1], 'chat session: not joined (signed_out)');
       final TwitchChatTrace refused = TwitchChatTrace(TwitchChatPlayer.native)
         ..viewerAttached = true
         ..scopeMissing();

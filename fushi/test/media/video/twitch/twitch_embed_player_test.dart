@@ -229,6 +229,7 @@ void main() {
           gate: () => false,
           channel: 'demo',
           title: 'Demo',
+          chat: _FakeLiveChatController(const <LiveChatEntry>[]),
         ),
       ),
     );

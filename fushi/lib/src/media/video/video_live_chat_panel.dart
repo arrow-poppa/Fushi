@@ -1165,9 +1165,14 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     LiveChatNotice.failed => t.video_live_chat_connect_failed,
     LiveChatNotice.timedOut => t.video_live_chat_timed_out,
     LiveChatNotice.connectionStopped => t.video_live_chat_stopped,
+    LiveChatNotice.signedOut => t.video_live_chat_signed_out,
     LiveChatNotice.accessRejected => t.video_live_chat_access_rejected,
     LiveChatNotice.scopeMissing => t.video_live_chat_scope_missing,
   };
+
+  String get _signInLabel => widget.chat.notice == LiveChatNotice.signedOut
+      ? t.video_live_chat_sign_in
+      : t.video_live_chat_sign_in_again;
 
   Widget _buildFailed(ColorScheme cs) {
     final String message = widget.chat.realtime
@@ -1201,7 +1206,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                     child: FushiFilledButton(
                       key: const ValueKey<String>('video-live-chat-resign-in'),
                       onPressed: onReSignIn,
-                      child: Text(t.video_live_chat_sign_in_again),
+                      child: Text(_signInLabel),
                     ),
                   ),
                 if (!widget.chat.needsReSignIn)
@@ -1244,7 +1249,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
             FushiTextButton(
               key: const ValueKey<String>('video-live-chat-resign-in'),
               onPressed: onReSignIn,
-              child: Text(t.video_live_chat_sign_in_again),
+              child: Text(_signInLabel),
             )
           else
             FushiTextButton(

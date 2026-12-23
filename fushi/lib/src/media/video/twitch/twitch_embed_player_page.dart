@@ -187,10 +187,15 @@ class TwitchEmbedPlayerPage extends StatefulWidget {
     this.webViewBuilder,
     this.onOpenExternal,
     this.gate,
-  });
+  }) : assert(
+         chat != null || embedUriOverride != null,
+         'a live channel always has a chat',
+       );
 
   final String channel;
   final String title;
+
+  /// The chat of a live channel; null for a video or a clip.
   final VideoLiveChatController? chat;
   final bool ownsChat;
 
@@ -459,25 +464,6 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
     );
   }
 
-  Widget _buildSignedOutChatHint(
-    BuildContext context, {
-    EdgeInsets padding = const EdgeInsets.all(24),
-  }) {
-    final ThemeData theme = Theme.of(context);
-    return Center(
-      child: Padding(
-        padding: padding,
-        child: Text(
-          TwitchText.embedChatSignInHint,
-          textAlign: TextAlign.center,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final bool available = widget.gate?.call() ?? isTwitchSourcesAvailable;
@@ -541,10 +527,6 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                         constraints.maxHeight - constraints.maxWidth * 9 / 16 <
                             _minStackedChatHeight);
                 final EdgeInsets padding = MediaQuery.paddingOf(context);
-                // A live channel without a chat controller: nobody is signed
-                // in. Videos and clips have no chat to miss.
-                final bool signedOutOfChat =
-                    chat == null && widget.embedUriOverride == null;
                 if (sideBySide) {
                   final double chatWidth = (constraints.maxWidth * 0.30).clamp(
                     260.0,
@@ -557,16 +539,6 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                       Expanded(child: _buildPlayerSurface(context, embedUri)),
                       if (channelBar != null && (chat == null || !_chatVisible))
                         channelBar,
-                      if (signedOutOfChat)
-                        _buildSignedOutChatHint(
-                          context,
-                          padding: EdgeInsets.fromLTRB(
-                            16,
-                            8,
-                            16,
-                            8 + padding.bottom,
-                          ),
-                        ),
                     ],
                   );
                   if (chat == null) return playerColumn;
@@ -610,9 +582,7 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                           safeInsets: EdgeInsets.only(bottom: padding.bottom),
                           channelBar: channelBar,
                         ),
-                      )
-                    else if (signedOutOfChat)
-                      Expanded(child: _buildSignedOutChatHint(context)),
+                      ),
                   ],
                 );
               },

@@ -11,6 +11,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:fushi/src/media/video/twitch/twitch_chat_trace.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
@@ -311,7 +312,28 @@ String twitchDiagnosticsText(TwitchDiagnostics d) {
         'stale events dropped ${d.staleEventsDropped}',
     if (d.lastPlaybackFailure != null)
       'last playback failure: ${d.lastPlaybackFailure}',
+    ..._chatLines(d.chat),
   ].join('\n');
+}
+
+/// The last chat a player asked for: enough to tell a chat that never joined
+/// from one that joined and received nothing.
+List<String> _chatLines(TwitchChatTrace? chat) {
+  if (chat == null) return <String>['chat: none since the app started'];
+  final String player = 'chat: ${chat.player.name} player';
+  if (chat.signedOut) return <String>['$player, not created: signed out'];
+  final int? age = chat.secondsSinceLastJoin;
+  final String code = chat.code == null ? '' : ' (${chat.code})';
+  return <String>[
+    '$player, panel attached ${chat.viewerAttached}, '
+        'joins ${chat.joinsStarted} started, ${chat.joinsSucceeded} succeeded, '
+        'last join ${age == null ? '-' : '$age s ago'}',
+    'chat session: ${chat.state ?? 'none'}$code',
+    'chat counts: messages ${chat.messages}, resyncs ${chat.resyncs}, '
+        'sends failed ${chat.sendFailures}, other sessions: '
+        '${chat.otherSessionMessages} messages, '
+        '${chat.otherSessionEvents} events',
+  ];
 }
 
 class TwitchDiagnosticsSection extends StatefulWidget {

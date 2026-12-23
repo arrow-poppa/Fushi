@@ -24,6 +24,9 @@ final class _Transport implements TwitchChatTransport {
   /// When set, `join` fails with it, as the real client does when the worker is gone.
   TwitchException? joinError;
 
+  /// What the next `send` answers: false is Twitch refusing the message.
+  bool sendResult = true;
+
   @override
   bool writable = false;
   @override
@@ -58,7 +61,7 @@ final class _Transport implements TwitchChatTransport {
   @override
   Future<bool> send(String broadcaster, String text) async {
     sent.add('$broadcaster/$text');
-    return true;
+    return sendResult;
   }
 
   void emit(String id, {int generation = 1, bool delete = false}) {
@@ -235,6 +238,61 @@ void main() {
     position.dispose();
     await transport.close();
   });
+
+  test(
+    'the chat keeps counts of what reached it for the diagnostics',
+    () async {
+      final transport = _Transport();
+      final position = ValueNotifier<int?>(0);
+      final chat = TwitchLiveChatController(
+        transport: transport,
+        channel: 'language',
+        position: position,
+      );
+      addTearDown(() async {
+        chat.dispose();
+        position.dispose();
+        await transport.close();
+      });
+      expect(chat.trace.viewerAttached, isFalse);
+      expect(chat.trace.joinsStarted, 0);
+      chat.attachViewer();
+      await Future<void>.value();
+      expect(chat.trace.viewerAttached, isTrue);
+      expect(chat.trace.joinsStarted, 1);
+      expect(chat.trace.joinsSucceeded, 1);
+      expect(chat.trace.state, 'joined');
+      transport.emit('old', generation: 0);
+      transport.emit('first');
+      // A send Twitch refuses, while the chat can still write.
+      transport
+        ..writable = true
+        ..sendResult = false;
+      expect(await chat.send('hello'), isFalse);
+      expect(chat.trace.sendFailures, 1);
+      transport.updates.add(
+        const ChatSessionEvent.local(
+          sessionId: 's',
+          generation: 1,
+          channel: 'language',
+          state: 'reconnecting',
+          code: 'network_error',
+        ),
+      );
+      transport.gaps.add(
+        ChatResyncEvent.fromJson({
+          'sessionId': 's',
+          'generation': 1,
+          'epoch': 0,
+        }),
+      );
+      expect(chat.trace.messages, 1);
+      expect(chat.trace.otherSessionMessages, 1);
+      expect(chat.trace.resyncs, 1);
+      expect(chat.trace.state, 'reconnecting');
+      expect(chat.trace.code, 'network_error');
+    },
+  );
 
   test(
     'shared viewers, concurrent holds, moderation and a non-blocking resync',

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
+import 'package:fushi/src/media/video/twitch/twitch_chat_trace.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/utils/misc/error_log_service.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
@@ -246,7 +247,11 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     this.onOpenChannel,
     this.missingChatScope = false,
     this.onReSignIn,
-  });
+    TwitchChatTrace? trace,
+  }) : trace = trace ?? TwitchChatTrace(TwitchChatPlayer.native);
+
+  /// What happened to this chat, for the diagnostics.
+  final TwitchChatTrace trace;
   final TwitchChatTransport transport;
   final String channel;
   final TwitchPlayerChannelInfo? channelInfo;
@@ -295,8 +300,11 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     final ChatSession? session = _session;
     if (!canSend || session == null || text.trim().isEmpty) return false;
     try {
-      return await transport.send(session.broadcasterId, text);
+      final bool sent = await transport.send(session.broadcasterId, text);
+      if (!sent) trace.sendFailures++;
+      return sent;
     } on TwitchException {
+      trace.sendFailures++;
       return false;
     }
   }
@@ -323,6 +331,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   /// failed is joined again by the next viewer.
   @override
   void attachViewer() {
+    trace.viewerAttached = true;
     if (++_viewers > 1 || _joining) return;
     if (_session != null && status != LiveChatStatus.failed) return;
     _stop();
@@ -371,7 +380,12 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   };
 
   void _handleBatch(ChatBatchEvent batch) {
-    if (!_accept(batch.sessionId, batch.generation)) return;
+    final int received = batch.items.whereType<ChatMessageItem>().length;
+    if (!_accept(batch.sessionId, batch.generation)) {
+      trace.otherSessionMessages += received;
+      return;
+    }
+    trace.messages += received;
     bool changed = false;
     if (status == LiveChatStatus.loading || status == LiveChatStatus.idle) {
       status = LiveChatStatus.ready;
@@ -389,7 +403,11 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   }
 
   void _handleResync(ChatResyncEvent event, int epoch) {
-    if (!_accept(event.sessionId, event.generation)) return;
+    if (!_accept(event.sessionId, event.generation)) {
+      trace.otherSessionEvents++;
+      return;
+    }
+    trace.resyncs++;
     _window.markGap();
     unawaited(_refreshMetadata(epoch));
     notifyListeners();
@@ -398,7 +416,11 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   /// An `error` and the `closed` that follows it carry the same code, so either one says the
   /// same thing and the later one needs no memory of the earlier.
   void _handleSession(ChatSessionEvent event) {
-    if (!_accept(event.sessionId, event.generation)) return;
+    if (!_accept(event.sessionId, event.generation)) {
+      trace.otherSessionEvents++;
+      return;
+    }
+    trace.sessionChanged(event.state, event.code);
     if (event.code == 'worker_crashed') _window.markGap();
     switch (event.state) {
       case 'connected':
@@ -437,11 +459,13 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     final int epoch = ++_epoch;
     _joining = false;
     if (missingChatScope) {
+      trace.scopeMissing();
       status = LiveChatStatus.failed;
       _notice = LiveChatNotice.scopeMissing;
       notifyListeners();
       return;
     }
+    trace.joinStarted();
     _joining = true;
     status = LiveChatStatus.loading;
     _notice = LiveChatNotice.connecting;
@@ -488,6 +512,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
 
     try {
       final ChatSession session = await transport.join(channel);
+      trace.joined();
       if (_disposed || epoch != _epoch) {
         // A newer join replaces this session in the client; a disposed chat
         // has to leave it itself.
@@ -506,6 +531,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
         _handleBatch(batch);
       }
     } on TwitchException catch (error) {
+      trace.joinFailed(error.code);
       if (_disposed || epoch != _epoch) return;
       _failJoin(_failureNotice(error.code));
     } on Object catch (error, stack) {
@@ -517,6 +543,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
         'join failed: ${error.runtimeType}',
         stack,
       );
+      trace.joinFailed('internal');
       if (_disposed || epoch != _epoch) return;
       _failJoin(LiveChatNotice.failed);
     } finally {

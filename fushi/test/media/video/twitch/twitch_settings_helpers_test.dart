@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/media/video/twitch/twitch_chat_trace.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
@@ -12,7 +13,11 @@ import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi_twitch/fushi_twitch.dart'
     show BridgeLifecycleState, TwitchEventTransport;
 
-TwitchDiagnostics _diagnostics({bool fallback = false}) => TwitchDiagnostics(
+TwitchDiagnostics _diagnostics({
+  bool fallback = false,
+  TwitchChatTrace? chat,
+}) => TwitchDiagnostics(
+  chat: chat,
   bridgeState: BridgeLifecycleState.open,
   activeTransport: TwitchEventTransport.dartPortBinary,
   usingFallbackTransport: fallback,
@@ -31,6 +36,11 @@ TwitchDiagnostics _diagnostics({bool fallback = false}) => TwitchDiagnostics(
   crashReclaimed: false,
   teardownConfirmed: true,
 );
+
+/// The diagnostics lines about [chat].
+List<String> _chatLines(TwitchChatTrace? chat) => twitchDiagnosticsText(
+  _diagnostics(chat: chat),
+).split('\n').where((String line) => line.startsWith('chat')).toList();
 
 void main() {
   group('header lines', () {
@@ -242,8 +252,71 @@ void main() {
       expect(text, contains('abi: 2'));
       expect(text, contains('binary lane: polls 40, decode failures 3'));
       expect(text, contains('teardown: confirmed true'));
-      expect(text.split('\n'), hasLength(8));
+      expect(text.split('\n'), hasLength(9));
+      expect(text, contains('chat: none since the app started'));
       expect(text, isNot(contains('http')));
+    });
+
+    test('says why a player opened without a chat', () {
+      expect(
+        _chatLines(TwitchChatTrace(TwitchChatPlayer.official, signedOut: true)),
+        <String>['chat: official player, not created: signed out'],
+      );
+      final TwitchChatTrace refused = TwitchChatTrace(TwitchChatPlayer.native)
+        ..viewerAttached = true
+        ..scopeMissing();
+      expect(_chatLines(refused), <String>[
+        'chat: native player, panel attached true, joins 0 started, '
+            '0 succeeded, last join -',
+        'chat session: not joined (scope_missing)',
+        'chat counts: messages 0, resyncs 0, sends failed 0, '
+            'other sessions: 0 messages, 0 events',
+      ]);
+    });
+
+    test('tells a chat that never joined from one that got nothing', () {
+      DateTime now = DateTime(2026);
+      final TwitchChatTrace chat = TwitchChatTrace(
+        TwitchChatPlayer.official,
+        clock: () => now,
+      );
+      expect(_chatLines(chat), <String>[
+        'chat: official player, panel attached false, joins 0 started, '
+            '0 succeeded, last join -',
+        'chat session: none',
+        'chat counts: messages 0, resyncs 0, sends failed 0, '
+            'other sessions: 0 messages, 0 events',
+      ]);
+
+      chat
+        ..viewerAttached = true
+        ..joinStarted();
+      now = now.add(const Duration(seconds: 42));
+      chat
+        ..joined()
+        ..sessionChanged('connected', null)
+        ..messages = 3
+        ..otherSessionMessages = 2
+        ..resyncs = 1
+        ..sendFailures = 4;
+      expect(_chatLines(chat), <String>[
+        'chat: official player, panel attached true, joins 1 started, '
+            '1 succeeded, last join 42 s ago',
+        'chat session: connected',
+        'chat counts: messages 3, resyncs 1, sends failed 4, '
+            'other sessions: 2 messages, 0 events',
+      ]);
+    });
+
+    test('prints only codes it knows', () {
+      final TwitchChatTrace chat = TwitchChatTrace(TwitchChatPlayer.native)
+        ..joinStarted()
+        ..joinFailed('forbidden');
+      expect(_chatLines(chat)[1], 'chat session: join failed (forbidden)');
+      // A login is shaped like a code, so an unknown one is never copied.
+      chat.sessionChanged('some_state', 'some_streamer_name');
+      expect(_chatLines(chat)[1], 'chat session: other (other)');
+      expect(_chatLines(chat).join(), isNot(contains('some_')));
     });
 
     test('says when the fallback lane is used', () {

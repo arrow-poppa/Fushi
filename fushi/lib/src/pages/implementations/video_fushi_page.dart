@@ -361,6 +361,7 @@ import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart'
 import 'package:fushi/src/media/audiobook/floating_lyric_lookup_host.dart'
     show FloatingLyricLookupNotifier;
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
+import 'package:fushi/src/media/video/twitch/twitch_chat_trace.dart';
 import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
@@ -1102,19 +1103,26 @@ Future<void> playTwitchLive(
         title: title,
       );
 
-  TwitchLiveChatController buildLiveChat(ValueListenable<int?> position) =>
-      TwitchLiveChatController(
-        transport: ClientChatTransport(
-          client,
-          ensureSession: ensureChatSession,
-        ),
-        channel: channel,
-        position: position,
-        channelInfo: resolvedInfo,
-        onOpenChannel: onOpenChannel,
-        missingChatScope: !canReadChat,
-        onReSignIn: openReSignIn,
-      );
+  // Each chat keeps its own trace for the diagnostics; the hub holds the last.
+  TwitchChatTrace traceChat(TwitchChatPlayer player) {
+    final TwitchChatTrace trace = TwitchChatTrace(player, signedOut: !signedIn);
+    hub.recordChatTrace(trace);
+    return trace;
+  }
+
+  TwitchLiveChatController buildLiveChat(
+    ValueListenable<int?> position,
+    TwitchChatPlayer player,
+  ) => TwitchLiveChatController(
+    transport: ClientChatTransport(client, ensureSession: ensureChatSession),
+    channel: channel,
+    position: position,
+    channelInfo: resolvedInfo,
+    onOpenChannel: onOpenChannel,
+    missingChatScope: !canReadChat,
+    onReSignIn: openReSignIn,
+    trace: traceChat(player),
+  );
 
   bool retryRequested = true;
   while (retryRequested && context.mounted) {
@@ -1155,8 +1163,12 @@ Future<void> playTwitchLive(
                 )
               : null,
           probe: client.fetchPlaylist,
-          chat: signedIn ? buildLiveChat : null,
+          chat: signedIn
+              ? (ValueListenable<int?> position) =>
+                    buildLiveChat(position, TwitchChatPlayer.native)
+              : null,
         );
+        if (!signedIn) traceChat(TwitchChatPlayer.native);
         await navigator.push(
           adaptivePageRoute<void>(
             context: context,
@@ -1179,8 +1191,9 @@ Future<void> playTwitchLive(
         }
         final ValueNotifier<int?> livePosition = ValueNotifier<int?>(0);
         final TwitchLiveChatController? chat = signedIn
-            ? buildLiveChat(livePosition)
+            ? buildLiveChat(livePosition, TwitchChatPlayer.official)
             : null;
+        if (!signedIn) traceChat(TwitchChatPlayer.official);
         final String? notice = plan.isFallback
             ? TwitchText.fallbackNotice(
                 customEndpoint:

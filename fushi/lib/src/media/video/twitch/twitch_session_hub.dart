@@ -34,6 +34,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:fushi/src/media/video/twitch/twitch_chat_trace.dart';
 import 'package:fushi/src/media/video/twitch/twitch_device_login.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_store.dart';
@@ -213,11 +214,13 @@ final class TwitchDiagnostics {
     required this.crashReclaimed,
     required this.teardownConfirmed,
     this.lastPlaybackFailure,
+    this.chat,
   });
 
   factory TwitchDiagnostics.of(
     TwitchClient client, {
     String? lastPlaybackFailure,
+    TwitchChatTrace? chat,
   }) => TwitchDiagnostics(
     bridgeState: client.bridgeState,
     activeTransport: client.activeEventTransport,
@@ -237,6 +240,7 @@ final class TwitchDiagnostics {
     crashReclaimed: client.crashReclaimed,
     teardownConfirmed: client.teardownConfirmed,
     lastPlaybackFailure: lastPlaybackFailure,
+    chat: chat,
   );
 
   final BridgeLifecycleState bridgeState;
@@ -261,6 +265,10 @@ final class TwitchDiagnostics {
   /// (`endpointId:reason[:status]`), or null when playback succeeded or was not
   /// attempted.
   final String? lastPlaybackFailure;
+
+  /// The last chat a player asked for, or null when none did since the app
+  /// started.
+  final TwitchChatTrace? chat;
 }
 
 /// Native operations after which the sign-in or the configuration may differ.
@@ -347,6 +355,7 @@ class TwitchSessionHub extends ChangeNotifier {
   bool _restartNeeded = false;
   String? _lastRedirectError;
   String? _lastPlaybackFailure;
+  TwitchChatTrace? _chatTrace;
   int _configVersion = 0;
   int _appliedConfigVersion = -1;
   bool _disposed = false;
@@ -500,6 +509,10 @@ class TwitchSessionHub extends ChangeNotifier {
     _notify();
   }
 
+  /// Keeps the trace of the chat a player just asked for, so that the settings
+  /// can show what became of it after the player closed.
+  void recordChatTrace(TwitchChatTrace trace) => _chatTrace = trace;
+
   /// Counters of the native client, or null while there is none.
   TwitchDiagnostics? get diagnostics {
     final TwitchClient? current = _client;
@@ -508,6 +521,7 @@ class TwitchSessionHub extends ChangeNotifier {
         : TwitchDiagnostics.of(
             current,
             lastPlaybackFailure: _lastPlaybackFailure,
+            chat: _chatTrace,
           );
   }
 

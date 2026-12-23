@@ -189,6 +189,24 @@ void main() {
       expect(visible(preferenceEnabled: false), isFalse);
     });
 
+    test('a source that cannot seek has no progress line', () {
+      for (final VideoControlsDensitySpec spec in <VideoControlsDensitySpec>[
+        full,
+        mini,
+      ]) {
+        expect(
+          videoSlimProgressBarVisible(
+            spec: spec,
+            surface: VideoMiniSurface.none,
+            preferenceEnabled: true,
+            controlsVisible: false,
+            canSeek: false,
+          ),
+          isFalse,
+        );
+      }
+    });
+
     test('mini 档恒显，不受开关管（它是唯一的进度指示）', () {
       expect(visible(spec: mini, preferenceEnabled: false), isTrue);
       expect(

@@ -355,15 +355,18 @@ extension _VideoMiniWindow on _VideoFushiPageState {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                _miniWindowRoundButton(
-                  icon: Icons.fast_rewind_rounded,
-                  tooltip: _videoControlItemTooltip(
-                    VideoControlItem.seekBackward,
+                // A live source cannot skip, so only play / pause is offered.
+                if (_mediaCapabilities?.canSeek != false) ...<Widget>[
+                  _miniWindowRoundButton(
+                    icon: Icons.fast_rewind_rounded,
+                    tooltip: _videoControlItemTooltip(
+                      VideoControlItem.seekBackward,
+                    ),
+                    colorScheme: cs,
+                    onPressed: () => unawaited(_seekRelative(-seekMs)),
                   ),
-                  colorScheme: cs,
-                  onPressed: () => unawaited(_seekRelative(-seekMs)),
-                ),
-                SizedBox(width: 16 * _videoUiScale),
+                  SizedBox(width: 16 * _videoUiScale),
+                ],
                 ListenableBuilder(
                   listenable: controller,
                   builder: (BuildContext context, _) => _miniWindowRoundButton(
@@ -379,15 +382,17 @@ extension _VideoMiniWindow on _VideoFushiPageState {
                     onPressed: () => unawaited(controller.playOrPause()),
                   ),
                 ),
-                SizedBox(width: 16 * _videoUiScale),
-                _miniWindowRoundButton(
-                  icon: Icons.fast_forward_rounded,
-                  tooltip: _videoControlItemTooltip(
-                    VideoControlItem.seekForward,
+                if (_mediaCapabilities?.canSeek != false) ...<Widget>[
+                  SizedBox(width: 16 * _videoUiScale),
+                  _miniWindowRoundButton(
+                    icon: Icons.fast_forward_rounded,
+                    tooltip: _videoControlItemTooltip(
+                      VideoControlItem.seekForward,
+                    ),
+                    colorScheme: cs,
+                    onPressed: () => unawaited(_seekRelative(seekMs)),
                   ),
-                  colorScheme: cs,
-                  onPressed: () => unawaited(_seekRelative(seekMs)),
-                ),
+                ],
               ],
             ),
           ),
@@ -457,6 +462,7 @@ extension _VideoMiniWindow on _VideoFushiPageState {
                 surface: _miniWindowSurface,
                 preferenceEnabled: enabled,
                 controlsVisible: controlsVisible,
+                canSeek: _mediaCapabilities?.canSeek != false,
               );
               if (!visible) return const SizedBox.shrink();
               final double lineHeight = 3 * _videoUiScale;

@@ -77,7 +77,27 @@ extension _VideoPortrait on _VideoFushiPageState {
       videoAspectRatio: _videoAspectRatio,
       showSubtitleList: _portraitSubtitleListPref,
       miniSurface: _miniSurface.value != VideoMiniSurface.none,
+      liveChatOnly: _portraitLiveChatOnlyNow,
     );
+  }
+
+  /// Whether the portrait layout is the video and the live chat alone, as of
+  /// now. [_VideoFushiPageState._portraitLiveChatOnly] is what was last built.
+  bool get _portraitLiveChatOnlyNow {
+    final String? subtitle = _currentSubtitleSource;
+    return videoPortraitShowsLiveChatOnly(
+      hasRealtimeChat: _liveChat?.realtime == true,
+      hasSubtitleCues: _controller?.cues.isNotEmpty ?? false,
+      subtitleSelected: subtitle != null && !SubtitleSource.isOff(subtitle),
+    );
+  }
+
+  /// Subtitles can arrive while the page stands still (loaded or generated), so
+  /// the player's notifications are what bring the study layout back.
+  void _syncPortraitLiveChatOnly(VideoPlayerController controller) {
+    if (!mounted || _controller != controller) return;
+    if (_portraitLiveChatOnlyNow == _portraitLiveChatOnly) return;
+    _rebuild(() {});
   }
 
   /// 竖屏学习版式在场时，把「打开字幕列表 / 选集 / 章节」改成切到下半屏对应页签。
@@ -87,11 +107,17 @@ extension _VideoPortrait on _VideoFushiPageState {
     if (_portraitLayoutKind(context) == VideoPortraitLayoutKind.none) {
       return false;
     }
+    if (_portraitLiveChatOnlyNow) {
+      // There are no panes to switch between; the chat is already on screen.
+      if (tab != VideoPortraitTab.chat) _showOsd(t.video_portrait_no_cue);
+      return true;
+    }
     _portraitTab.value = tab;
     return true;
   }
 
-  /// 竖屏学习版式（[kind] 非 none）：视频条 + 当前句 + 页签 + 浮动工具栏。
+  /// 竖屏学习版式（[kind] 非 none）：视频条 + 当前句 + 页签 + 浮动工具栏。只有实时
+  /// 聊天、没有字幕的源（[_portraitLiveChatOnlyNow]）则是视频条 + 聊天栏。
   Widget _buildPortraitLayout(
     VideoPlayerController controller,
     Widget video,
@@ -106,28 +132,35 @@ extension _VideoPortrait on _VideoFushiPageState {
         _portraitTab.value = VideoPortraitTab.episodes;
       });
     }
+    final VideoLiveChatController? chatOnly = _portraitLiveChatOnlyNow
+        ? _liveChat
+        : null;
     final Widget layout = VideoPortraitLayout(
       key: const ValueKey<String>('video-portrait-layout'),
       kind: kind,
       videoAspectRatio: _videoAspectRatio,
       video: _webMode ? _wrapWebVideoSurface(video) : video,
-      currentCue: VideoPortraitCurrentCue(
-        listenable: controller,
-        currentCue: () => controller.currentCue,
-        onLookup: _handleSubtitleListLookup,
-        onTapCue: _handleSubtitleJumpTap,
-        emptyHint: t.video_portrait_no_cue,
-        fontFamily: appModel.subtitleFontFamily,
-        fontSize: 22 * _videoUiScale,
-      ),
-      pane: (EdgeInsets insets) => VideoPortraitPane(
-        tabs: _portraitTabs(controller),
-        selected: _portraitTab,
-        onSelect: (VideoPortraitTab tab) => _portraitTab.value = tab,
-        insets: insets,
-        trailing: <Widget>[_portraitMineQueueButton()],
-      ),
-      toolbar: _portraitToolbar(controller),
+      currentCue: chatOnly != null
+          ? null
+          : VideoPortraitCurrentCue(
+              listenable: controller,
+              currentCue: () => controller.currentCue,
+              onLookup: _handleSubtitleListLookup,
+              onTapCue: _handleSubtitleJumpTap,
+              emptyHint: t.video_portrait_no_cue,
+              fontFamily: appModel.subtitleFontFamily,
+              fontSize: 22 * _videoUiScale,
+            ),
+      pane: (EdgeInsets insets) => chatOnly != null
+          ? _portraitLiveChatPane(chatOnly, insets)
+          : VideoPortraitPane(
+              tabs: _portraitTabs(controller),
+              selected: _portraitTab,
+              onSelect: (VideoPortraitTab tab) => _portraitTab.value = tab,
+              insets: insets,
+              trailing: <Widget>[_portraitMineQueueButton()],
+            ),
+      toolbar: chatOnly != null ? null : _portraitToolbar(controller),
     );
     // 设置 / 速度 / 画质等侧栏挂在整页上（手机竖屏是贴底面板），不压进视频那一条。
     return Stack(
@@ -198,6 +231,25 @@ extension _VideoPortrait on _VideoFushiPageState {
       if (_liveChat case final VideoLiveChatController chat)
         _portraitLiveChatTab(chat),
     ];
+  }
+
+  /// The live layout's lower part: the chat with no tabs, and the mining queue
+  /// entry only while something is queued, so it takes no room otherwise.
+  Widget _portraitLiveChatPane(
+    VideoLiveChatController chat,
+    EdgeInsets insets,
+  ) {
+    return ValueListenableBuilder<int>(
+      valueListenable: _stagedMineCount,
+      builder: (BuildContext context, int queued, Widget? _) =>
+          VideoPortraitPane(
+            tabs: <VideoPortraitTabSpec>[_portraitLiveChatTab(chat)],
+            selected: _portraitTab,
+            onSelect: (VideoPortraitTab tab) => _portraitTab.value = tab,
+            insets: insets,
+            trailing: <Widget>[if (queued > 0) _portraitMineQueueButton()],
+          ),
+    );
   }
 
   /// 页签行尾部的「待写入 Anki」入口：只在「看完再制卡」列表里有卡时出现，角标是张数。

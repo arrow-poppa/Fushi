@@ -1364,6 +1364,7 @@ extension _VideoLayout on _VideoFushiPageState {
         // 当前句 + 页签在下）。竖版视频、关了「竖屏时显示字幕列表」、小窗都走下面
         // 的普通布局（画面铺满、字幕压在画面上、右侧竖排按钮）。
         final VideoPortraitLayoutKind portrait = _portraitLayoutKind(context);
+        _portraitLiveChatOnly = _portraitLiveChatOnlyNow;
         // 记下视频条下沿，供竖屏查词卡停靠（根 Overlay 里读，见 portrait.part.dart）。
         _portraitVideoBottom = videoPortraitVideoBottom(
           kind: portrait,

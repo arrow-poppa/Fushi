@@ -192,7 +192,8 @@ bool videoMiniChromeVisible({
 
 /// 视频最下方那条细进度条此刻该不该显形。纯函数，页面与测试同源。
 ///
-/// 三条规则，按优先级：
+/// 四条规则，按优先级：
+///  0. 源不能跳转（直播且无时移，[canSeek] 为假）时进度条没有意义 → 恒不显。
 ///  1. 系统画中画里系统自己画进度，本仓再画一条就是重影 → 恒不显。
 ///  2. mini 档没有常规进度条（[VideoControlsDensitySpec.showSeekBar] 为假），
 ///     细线是**唯一**进度指示 → 恒显，不受开关管（开关管的是「常规档控制条
@@ -204,8 +205,9 @@ bool videoSlimProgressBarVisible({
   required VideoMiniSurface surface,
   required bool preferenceEnabled,
   required bool controlsVisible,
+  bool canSeek = true,
 }) {
-  if (surface.systemOwnsChrome) return false;
+  if (!canSeek || surface.systemOwnsChrome) return false;
   if (!spec.showSeekBar) return true;
   return preferenceEnabled && !controlsVisible;
 }

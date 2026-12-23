@@ -117,6 +117,9 @@ extension _VideoLiveChat on _VideoFushiPageState {
       if (_portraitTab.value == VideoPortraitTab.chat) {
         _portraitTab.value = VideoPortraitTab.subtitles;
       }
+    } else if (next.realtime) {
+      // A live chat is what there is to read first.
+      _portraitTab.value = VideoPortraitTab.chat;
     }
     if (old != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
@@ -367,7 +370,9 @@ extension _VideoLiveChat on _VideoFushiPageState {
     return VideoPortraitTabSpec(
       tab: VideoPortraitTab.chat,
       icon: FushiIcons.forum,
-      label: t.video_live_chat_title,
+      label: chat.realtime
+          ? t.video_live_chat_live_title
+          : t.video_live_chat_title,
       builder: (BuildContext context, EdgeInsets insets) => LayoutBuilder(
         builder: (BuildContext _, BoxConstraints box) => _buildLiveChatPanel(
           chat,

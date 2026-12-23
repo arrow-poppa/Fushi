@@ -143,19 +143,31 @@ enum VideoPortraitLayoutKind {
 /// 平板竖屏改左右分栏的最小宽度（dp）。
 const double kVideoPortraitSplitMinWidth = 600;
 
-/// 解析竖屏版式。
+/// Whether the source has a live chat and nothing to study from, so that the
+/// portrait layout is the video and the chat alone: no current line, tabs or
+/// study toolbar. [subtitleSelected] covers a track that has no text cues yet, or
+/// is graphical.
+bool videoPortraitShowsLiveChatOnly({
+  required bool hasRealtimeChat,
+  required bool hasSubtitleCues,
+  required bool subtitleSelected,
+}) => hasRealtimeChat && !hasSubtitleCues && !subtitleSelected;
+
+/// 解析竖屏版式。[liveChatOnly]（[videoPortraitShowsLiveChatOnly]）不受「竖屏时
+/// 显示字幕列表」开关影响：那个开关说的是字幕列表。
 VideoPortraitLayoutKind resolveVideoPortraitLayout({
   required bool mobile,
   required Size screen,
   required double? videoAspectRatio,
   required bool showSubtitleList,
   required bool miniSurface,
+  bool liveChatOnly = false,
 }) {
   if (!mobile || miniSurface) return VideoPortraitLayoutKind.none;
   if (screen.height <= screen.width) return VideoPortraitLayoutKind.none;
   // 竖版视频竖屏看：画面本来就是竖的，铺满屏幕即可，不再切上下两块。
   if (isPortraitVideo(videoAspectRatio)) return VideoPortraitLayoutKind.none;
-  if (!showSubtitleList) return VideoPortraitLayoutKind.none;
+  if (!showSubtitleList && !liveChatOnly) return VideoPortraitLayoutKind.none;
   return screen.width >= kVideoPortraitSplitMinWidth
       ? VideoPortraitLayoutKind.split
       : VideoPortraitLayoutKind.stacked;

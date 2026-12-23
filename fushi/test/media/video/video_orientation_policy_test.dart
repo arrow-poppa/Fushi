@@ -188,6 +188,42 @@ void main() {
     );
   });
 
+  group('live chat only', () {
+    bool liveOnly({
+      bool chat = true,
+      bool cues = false,
+      bool selected = false,
+    }) => videoPortraitShowsLiveChatOnly(
+      hasRealtimeChat: chat,
+      hasSubtitleCues: cues,
+      subtitleSelected: selected,
+    );
+
+    test('a live chat with nothing to study from', () {
+      expect(liveOnly(), isTrue);
+      expect(liveOnly(chat: false), isFalse);
+    });
+
+    test('cues or a chosen track bring the study layout back', () {
+      expect(liveOnly(cues: true), isFalse);
+      expect(liveOnly(selected: true), isFalse);
+    });
+
+    test('does not depend on the subtitle list switch', () {
+      expect(
+        resolveVideoPortraitLayout(
+          mobile: true,
+          screen: const Size(390, 844),
+          videoAspectRatio: 16 / 9,
+          showSubtitleList: false,
+          miniSurface: false,
+          liveChatOnly: true,
+        ),
+        VideoPortraitLayoutKind.stacked,
+      );
+    });
+  });
+
   group('portrait geometry', () {
     test('strip follows the video aspect, clamped and capped', () {
       expect(

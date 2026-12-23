@@ -43,9 +43,9 @@ class VideoPortraitLayout extends StatelessWidget {
   const VideoPortraitLayout({
     required this.kind,
     required this.video,
-    required this.currentCue,
     required this.pane,
-    required this.toolbar,
+    this.currentCue,
+    this.toolbar,
     this.videoAspectRatio,
     super.key,
   }) : assert(kind != VideoPortraitLayoutKind.none);
@@ -54,14 +54,14 @@ class VideoPortraitLayout extends StatelessWidget {
   final Widget video;
   final double? videoAspectRatio;
 
-  /// 当前句大字（[VideoPortraitCurrentCue]）。
-  final Widget currentCue;
+  /// 当前句大字（[VideoPortraitCurrentCue]）；源没有可学的字幕时为 null。
+  final Widget? currentCue;
 
   /// 页签面板（[VideoPortraitPane]），收到的边距由本组件决定。
   final Widget Function(EdgeInsets insets) pane;
 
-  /// 底部浮动工具栏。
-  final Widget toolbar;
+  /// 底部浮动工具栏；为 null 时不占位。
+  final Widget? toolbar;
 
   /// 浮动工具栏占的高度（含上下留白），页签内容据此让位。
   static const double toolbarReserve = 76;
@@ -88,10 +88,12 @@ class VideoPortraitLayout extends StatelessWidget {
         ),
       ),
     );
-    final Widget floatingToolbar = Padding(
-      padding: EdgeInsets.only(bottom: padding.bottom + 12),
-      child: Center(child: toolbar),
-    );
+    final Widget? floatingToolbar = toolbar == null
+        ? null
+        : Padding(
+            padding: EdgeInsets.only(bottom: padding.bottom + 12),
+            child: Center(child: toolbar),
+          );
     final Color surface = Theme.of(context).colorScheme.surface;
     return FushiEntranceScope(
       child: ColoredBox(
@@ -112,7 +114,8 @@ class VideoPortraitLayout extends StatelessWidget {
                         child: SingleChildScrollView(child: currentCue),
                       ),
                     ),
-                    FushiStaggeredEntrance(index: 2, child: floatingToolbar),
+                    if (floatingToolbar != null)
+                      FushiStaggeredEntrance(index: 2, child: floatingToolbar),
                   ],
                 ),
               ),
@@ -132,7 +135,12 @@ class VideoPortraitLayout extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
               strip,
-              FushiStaggeredEntrance(index: 0, child: currentCue),
+              // Kept as a slot so the pane is not remounted when a subtitle
+              // arrives.
+              FushiStaggeredEntrance(
+                index: 0,
+                child: currentCue ?? const SizedBox.shrink(),
+              ),
               Expanded(
                 child: Stack(
                   children: <Widget>[
@@ -141,20 +149,23 @@ class VideoPortraitLayout extends StatelessWidget {
                         index: 1,
                         child: pane(
                           EdgeInsets.only(
-                            bottom: padding.bottom + toolbarReserve,
+                            bottom:
+                                padding.bottom +
+                                (floatingToolbar == null ? 0 : toolbarReserve),
                           ),
                         ),
                       ),
                     ),
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: FushiStaggeredEntrance(
-                        index: 2,
-                        child: floatingToolbar,
+                    if (floatingToolbar != null)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: FushiStaggeredEntrance(
+                          index: 2,
+                          child: floatingToolbar,
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ),

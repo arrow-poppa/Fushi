@@ -3092,6 +3092,10 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// 「竖屏时显示字幕列表」上次看到的值：偏好仓库每次通知都比一下，真变了才重建。
   bool _portraitSubtitleListPref = true;
 
+  /// Whether the layout on screen was built as video and live chat alone; see
+  /// [_syncPortraitLiveChatOnly].
+  bool _portraitLiveChatOnly = false;
+
   /// 竖屏查词卡是否拉满到视频下沿（否则半屏）。
   bool _portraitLookupExpanded = false;
 

@@ -59,6 +59,7 @@ extension _VideoChapter on _VideoFushiPageState {
     // 同一条 controller 通知里顺带看画面尺寸（拍板台 P9AS-fvjJh 竖版视频判据），
     // 只在比例真变时重建。
     _syncVideoAspectRatio(controller);
+    _syncPortraitLiveChatOnly(controller);
   }
 
   void _syncControllerChapterAvailability(VideoPlayerController controller) {

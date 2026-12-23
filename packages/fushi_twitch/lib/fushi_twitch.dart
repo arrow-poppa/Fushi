@@ -2,7 +2,8 @@
 ///
 /// All state (tokens, PKCE verifier, chat queues, resolver circuit breakers)
 /// lives in the Rust core. Dart keeps one opaque credential record in the
-/// [TwitchVault], thin typed models and the chat poll timer.
+/// [TwitchVault] (and, when the user opted into it, their web session in a
+/// second one), thin typed models and the chat poll timer.
 library;
 
 import 'dart:async';
@@ -17,6 +18,7 @@ import 'package:ffi/ffi.dart';
 part 'src/models.dart';
 part 'src/bridge.dart';
 part 'src/ftb1.dart';
+part 'src/vault.dart';
 
 /// How chat and health events travel from the native core to Dart. The choice
 /// changes the transport only: the events, their order and the models are the
@@ -45,6 +47,7 @@ interface class TwitchClient {
   TwitchClient({
     required TwitchVault vault,
     required this.clientId,
+    TwitchVault? webSessionVault,
     String? libraryPath,
     this.allowLocalOverrides = false,
     this.oauthBaseUrl,
@@ -55,6 +58,7 @@ interface class TwitchClient {
     this.closeGrace = const Duration(seconds: 5),
     this.eventTransport = TwitchEventTransport.auto,
   }) : _vault = vault,
+       _webSessionVault = webSessionVault,
        _libraryPath = libraryPath;
 
   /// Scopes needed for chat read/write and the followed-streams list.
@@ -65,6 +69,9 @@ interface class TwitchClient {
   ];
 
   final TwitchVault _vault;
+
+  /// Where the user's web session is kept; null when this client cannot use one.
+  final TwitchVault? _webSessionVault;
   final String clientId;
   final bool allowLocalOverrides;
   final String? oauthBaseUrl, helixBaseUrl, eventsubUrl;
@@ -414,6 +421,8 @@ interface class TwitchClient {
     _ready = false;
     _restored = false;
     _chatSession = null;
+    // The next start restores it from its vault.
+    _webSession = null;
     _emit(const TwitchEvent('worker', loading: false, error: 'worker_crashed'));
     if (session != null && !_sessions.isClosed) {
       _sessions.add(
@@ -430,13 +439,20 @@ interface class TwitchClient {
 
   bool _ready = false, _closing = false, _restored = false;
   Future<void> _tail = Future.value();
-  Future<void> _authTail = Future.value();
   int _queued = 0;
   Future<void>? _disposed;
 
-  // The credential record is the only thing the core asks Dart to remember.
-  bool _hasPendingAuth = false;
-  Object? _pendingAuth;
+  // What the core asks Dart to remember: the account record and, when the user
+  // opted into it, the web session.
+  late final _VaultSlot _account = _VaultSlot(_vault, _storageFailed);
+  late final _VaultSlot? _web = _webSessionVault == null
+      ? null
+      : _VaultSlot(_webSessionVault, _storageFailed);
+  TwitchWebSession? _webSession;
+
+  /// How many times the web session was let go of: a link compares it, so that a
+  /// session dropped while it was being linked is never stored.
+  int _webDrops = 0;
 
   // -------------------------------------------------------------- scheduling
 
@@ -494,16 +510,26 @@ interface class TwitchClient {
       ...fields,
       'generation': _bridge._generation,
     });
+    // Before the error check: a failed command can still have dropped it.
+    if (envelope.containsKey('webSessionDropped')) {
+      await _forgetWebSession(_s(envelope['webSessionDropped']));
+    } else if (_web?.hasPending ?? false) {
+      try {
+        await _web!.retry();
+      } on TwitchException {
+        // Retried again on the next envelope and at dispose.
+      }
+    }
     if (envelope.containsKey('auth')) {
       _noteAuth(envelope['auth']);
       try {
-        await _persist(envelope['auth']);
+        await _account.store(envelope['auth']);
       } on TwitchException {
         if (strictAuth && envelope['error'] == null) rethrow;
       }
-    } else if (_hasPendingAuth) {
+    } else if (_account.hasPending) {
       try {
-        await _persist(_pendingAuth);
+        await _account.retry();
       } on TwitchException {
         // Retried again on the next envelope and at dispose.
       }
@@ -525,31 +551,68 @@ interface class TwitchClient {
         expiresAt: _epoch(data['expiresAtMs']),
         validated: _auth.validated,
       );
+      // As in the core: the web session never outlives the account it was
+      // linked for. An account not identified yet says nothing either way.
+      final linked = _webSession;
+      if (linked != null &&
+          _auth.userId.isNotEmpty &&
+          _auth.userId != linked.userId) {
+        unawaited(_forgetWebSession('account'));
+      }
     } else {
       _auth = const TwitchAuthState();
+      unawaited(_forgetWebSession('account'));
     }
   }
 
-  Future<void> _persist(Object? auth) {
-    _hasPendingAuth = true;
-    _pendingAuth = auth;
-    final done = _authTail.then((_) => _flushAuth());
-    _authTail = done.catchError((_) {});
-    return done;
-  }
-
-  Future<void> _flushAuth() async {
-    if (!_hasPendingAuth) return;
-    final value = _pendingAuth;
-    try {
-      await _vault.write(value == null ? null : jsonEncode(value));
-    } catch (_) {
+  void _storageFailed() =>
       _emit(const TwitchEvent('storage', loading: false, error: 'storage'));
-      throw const TwitchException('storage');
+
+  /// Lets go of the web session and deletes its stored copy. A delete the vault
+  /// refuses stays pending and is retried, so this never fails its caller.
+  Future<void> _forgetWebSession(String why) async {
+    _webDrops++;
+    final had = _webSession != null;
+    _webSession = null;
+    if (had) {
+      _emit(TwitchEvent('web_session', loading: false, error: why));
     }
-    if (identical(value, _pendingAuth)) {
-      _hasPendingAuth = false;
-      _pendingAuth = null;
+    try {
+      await _web?.store(null);
+    } on TwitchException {
+      // Reported as a storage event.
+    }
+  }
+
+  /// Hands the stored web session back to the core, or deletes it when it can no
+  /// longer be the signed-in account's. An offline start keeps the account, so it
+  /// keeps this too, and nothing here fails the start.
+  Future<void> _restoreWebSession() async {
+    final web = _web;
+    if (web == null) return;
+    final String? saved;
+    try {
+      // A write still pending, such as a delete the vault refused, comes first.
+      await web.retry();
+      await web.settled;
+      saved = await web.vault.read();
+    } on TwitchException {
+      return;
+    } catch (_) {
+      _storageFailed();
+      return;
+    }
+    if (saved == null) return;
+    // Signed out: the core holds nothing to report as dropped.
+    if (!_auth.authenticated) return _forgetWebSession('account');
+    try {
+      _webSession = TwitchWebSession.fromJson(
+        _asJson(await _call('web_session_restore', {'record': saved})),
+      );
+    } on TwitchException catch (e) {
+      // Anything else leaves the entry for the next start.
+      if (e.code == 'account_mismatch') await _forgetWebSession('account');
+      if (e.code == 'invalid_request') await _forgetWebSession('unusable');
     }
   }
 
@@ -623,6 +686,7 @@ interface class TwitchClient {
         _asJson(await _call('restore', {'record': record}, true)),
       );
       _auth = restored;
+      await _restoreWebSession();
       // Settles the event lane. Everything from here to `_ready` runs in one
       // synchronous step, so no ring of the doorbell can be handled before the
       // client is ready for it.
@@ -670,14 +734,21 @@ interface class TwitchClient {
         final envelope = await _bridge
             .invoke({'op': 'auth_snapshot'})
             .timeout(closeGrace);
-        if (envelope.containsKey('auth')) await _persist(envelope['auth']);
+        if (envelope.containsKey('webSessionDropped')) {
+          await _forgetWebSession(_s(envelope['webSessionDropped']));
+        }
+        if (envelope.containsKey('auth')) {
+          _noteAuth(envelope['auth']);
+          await _account.store(envelope['auth']);
+        }
       } catch (_) {}
     }
-    if (_hasPendingAuth) {
-      try {
-        await _persist(_pendingAuth);
-      } catch (_) {}
-    }
+    try {
+      await _account.retry();
+    } catch (_) {}
+    try {
+      await _web?.retry();
+    } catch (_) {}
     await _bridge.close();
     if (_bridge.closeTimedOut) {
       _emit(
@@ -691,7 +762,8 @@ interface class TwitchClient {
         if (old.workerCrashed)
           old.whenWorkerTerminated.timeout(closeGrace, onTimeout: () {}),
     ]);
-    await _authTail;
+    await _account.settled;
+    await _web?.settled;
     _chatSession = null;
     await _events.close();
     await _batches.close();
@@ -793,9 +865,77 @@ interface class TwitchClient {
         await _call('logout');
       } finally {
         _auth = const TwitchAuthState();
-        await _persist(null);
+        // First, because it never throws: a failed account delete must not
+        // skip it.
+        await _forgetWebSession('account');
+        await _account.store(null);
       }
     });
+  }
+
+  // ------------------------------------------------------------- web session
+
+  /// The twitch.tv web session direct playback uses, or null when the user has
+  /// not switched that on. It says whose it is, never the token.
+  TwitchWebSession? get webSession => _webSession;
+
+  /// Checks that [token], the session cookie of a twitch.tv sign-in, belongs to
+  /// the signed-in account, then stores it and hands it to the core. Throws
+  /// `authorization_required` (not signed in, or direct playback off),
+  /// `account_mismatch`, `unauthorized`, `storage`, `unsupported` without a
+  /// vault, and what the validation request reports. On any failure nothing is
+  /// kept.
+  Future<TwitchWebSession> linkWebSession(String token) => _schedule(
+    'web_session_link',
+    () async {
+      final web = _web;
+      if (web == null) throw const TwitchException('unsupported');
+      final drops = _webDrops;
+      final session = TwitchWebSession.fromJson(
+        _asJson(await _call('web_session_link', {'token': token})),
+      );
+      final sameAccount =
+          _auth.authenticated &&
+          (_auth.userId.isEmpty || _auth.userId == session.userId);
+      if (drops != _webDrops || !sameAccount) {
+        await _clearCoreWebSession();
+        throw const TwitchException('account_mismatch');
+      }
+      try {
+        await web.store({
+          'v': 1,
+          'token': token,
+          'userId': session.userId,
+          'login': session.login,
+        });
+      } on TwitchException {
+        // Not stored, so not kept: the retry must delete, not write the token.
+        unawaited(web.store(null).catchError((_) {}));
+        await _clearCoreWebSession();
+        rethrow;
+      }
+      _webSession = session;
+      return session;
+    },
+  );
+
+  /// Switches the web session off. The stored copy is deleted whether or not the
+  /// core answers; Twitch is not asked to revoke anything.
+  Future<void> removeWebSession() => _schedule('web_session_clear', () async {
+    try {
+      await _call('web_session_clear');
+    } finally {
+      _webSession = null;
+      await _web?.store(null);
+    }
+  });
+
+  Future<void> _clearCoreWebSession() async {
+    try {
+      await _call('web_session_clear');
+    } on TwitchException {
+      // The stored copy is gone either way.
+    }
   }
 
   // ------------------------------------------------------------------- helix
@@ -1259,7 +1399,7 @@ interface class TwitchClient {
   void _handlePoll(_Json out) {
     if (out.containsKey('auth')) {
       _noteAuth(out['auth']);
-      unawaited(_persist(out['auth']).catchError((_) {}));
+      unawaited(_account.store(out['auth']).catchError((_) {}));
     }
     if (out['metrics'] is Map) {
       _lastMetrics = ChatSessionMetrics.fromJson(_asJson(out['metrics']));
@@ -1415,11 +1555,11 @@ interface class TwitchClient {
         break;
       case Ftb1AuthDelta.cleared:
         _noteAuth(null);
-        unawaited(_persist(null).catchError((_) {}));
+        unawaited(_account.store(null).catchError((_) {}));
       case Ftb1AuthDelta.updated:
         final record = result.authRecord;
         _noteAuth(record);
-        unawaited(_persist(record).catchError((_) {}));
+        unawaited(_account.store(record).catchError((_) {}));
     }
     _lastMetrics = result.metrics;
     final active = _chatSession?.sessionId;

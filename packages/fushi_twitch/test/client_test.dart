@@ -1342,6 +1342,212 @@ void main() {
     );
   });
 
+  group('web session', skip: _skip, () {
+    test(
+      'a linked session is kept in its own vault and rides only the token request',
+      () async {
+        final rig = await _WebRig.start();
+        final session = await rig.client.linkWebSession(_webToken);
+        expect(session.userId, '42');
+        expect(session.login, 'viewer');
+        expect(rig.client.webSession?.userId, '42');
+        expect(_record(rig.web), {
+          'v': 1,
+          'token': _webToken,
+          'userId': '42',
+          'login': 'viewer',
+        });
+
+        final (source, carried) = await rig.resolve();
+        expect(source.recovery.warnings, isEmpty);
+        expect(carried, ['OAuth $_webToken']);
+        await rig.client.currentUser();
+
+        // Validation and the token request carry it. Nothing else does.
+        expect(
+          [
+            for (final seen in rig.twitch.mock.seen)
+              if (seen.headers.values.any((v) => v.contains(_webToken)))
+                seen.route,
+          ],
+          ['GET /oauth2/validate', 'POST /gql'],
+        );
+        expect(
+          [
+            for (final seen in rig.twitch.mock.seen) '${seen.uri} ${seen.body}',
+            ...rig.vault.writes,
+            for (final event in rig.events) '${event.operation} ${event.error}',
+            source.sourceUri,
+            '${source.headers} ${source.recovery.warnings}',
+          ].join('\n'),
+          isNot(contains(_webToken)),
+        );
+      },
+    );
+
+    test('the next start restores it, an offline one included', () async {
+      final rig = await _WebRig.start();
+      await rig.client.linkWebSession(_webToken);
+      await rig.client.dispose();
+
+      // Twitch cannot be asked who is signed in: both are kept.
+      rig.twitch.mock.routes['GET /oauth2/validate'] = (seen, response) =>
+          _reply(response, 503, null);
+      final next = await rig.open();
+      expect(next.authenticated, isTrue);
+      expect(next.webSession?.login, 'viewer');
+      final (_, carried) = await rig.resolve(next);
+      expect(carried, ['OAuth $_webToken']);
+      expect(rig.web.value, isNotNull);
+    });
+
+    test('a session Twitch refuses is deleted and playback goes on', () async {
+      final rig = await _WebRig.start();
+      await rig.client.linkWebSession(_webToken);
+      final answer = rig.twitch.mock.routes['POST /gql']!;
+      rig.twitch.mock.routes['POST /gql'] = (seen, response) =>
+          seen.headers.containsKey('authorization')
+          ? _reply(response, 401, {'message': 'invalid token'})
+          : answer(seen, response);
+
+      final (source, carried) = await rig.resolve();
+      expect(source.recovery.warnings, ['web_session_rejected']);
+      expect(carried, ['OAuth $_webToken', null]);
+      expect(rig.client.webSession, isNull);
+      expect(rig.web.value, isNull);
+      await _until(
+        () => rig.events.any(
+          (e) => e.operation == 'web_session' && e.error == 'rejected',
+        ),
+        reason: 'the refusal to be reported',
+      );
+      final (_, after) = await rig.resolve();
+      expect(after, [null]);
+    });
+
+    test('a request that fails keeps the session', () async {
+      final rig = await _WebRig.start();
+      await rig.client.linkWebSession(_webToken);
+      final answer = rig.twitch.mock.routes['POST /gql']!;
+      rig.twitch.mock.routes['POST /gql'] = (seen, response) =>
+          seen.headers.containsKey('authorization')
+          ? _reply(response, 403, {'message': 'forbidden'})
+          : answer(seen, response);
+
+      final (source, carried) = await rig.resolve();
+      expect(
+        source.recovery.warnings.single,
+        startsWith('web_session_failed:'),
+      );
+      expect(carried, ['OAuth $_webToken', null]);
+      expect(rig.client.webSession?.userId, '42');
+      expect(rig.web.value, isNotNull);
+    });
+
+    test('signing out deletes it', () async {
+      final rig = await _WebRig.start();
+      await rig.client.linkWebSession(_webToken);
+      await rig.client.logout();
+      expect(rig.client.webSession, isNull);
+      expect(rig.web.value, isNull);
+      final (_, carried) = await rig.resolve();
+      expect(carried, [null]);
+    });
+
+    test('switching it off deletes it, a refusing vault included', () async {
+      final rig = await _WebRig.start();
+      await rig.client.linkWebSession(_webToken);
+      await rig.client.removeWebSession();
+      expect(rig.client.webSession, isNull);
+      expect(rig.web.value, isNull);
+      expect((await rig.resolve()).$2, [null]);
+
+      await rig.client.linkWebSession(_webToken);
+      rig.web.failWrites = true;
+      expect((await _fails(rig.client.removeWebSession())).code, 'storage');
+      // The core let go of it at once; the delete is retried.
+      expect(rig.client.webSession, isNull);
+      expect((await rig.resolve()).$2, [null]);
+      rig.web.failWrites = false;
+      await rig.client.currentUser();
+      expect(rig.web.value, isNull);
+    });
+
+    test('a session the vault cannot hold is not used', () async {
+      final rig = await _WebRig.start();
+      rig.web.failWrites = true;
+      final error = await _fails(rig.client.linkWebSession(_webToken));
+      expect(error.code, 'storage');
+      expect('${error.message} $error', isNot(contains(_webToken)));
+      expect(rig.client.webSession, isNull);
+      expect((await rig.resolve()).$2, [null]);
+
+      rig.web.failWrites = false;
+      await rig.client.currentUser();
+      expect(rig.web.value, isNull);
+      expect(rig.web.writes.whereType<String>(), isEmpty);
+    });
+
+    test('a link that does not check out keeps nothing', () async {
+      final rig = await _WebRig.start(signedIn: false);
+      Future<String> refused() async {
+        final error = await _fails(rig.client.linkWebSession(_webToken));
+        expect('${error.message} $error', isNot(contains(_webToken)));
+        expect(rig.client.webSession, isNull);
+        expect(rig.web.writes.whereType<String>(), isEmpty);
+        return error.code;
+      }
+
+      expect(await refused(), 'authorization_required');
+      await _signIn(rig.client);
+      await rig.client.setDirectPlayback(false);
+      expect(await refused(), 'authorization_required');
+      await rig.client.setDirectPlayback(true);
+      _answerWebToken(rig.twitch, userId: '7');
+      expect(await refused(), 'account_mismatch');
+      _answerWebToken(rig.twitch, status: 401);
+      expect(await refused(), 'unauthorized');
+      expect((await rig.resolve()).$2, [null]);
+
+      final without = await _newClient(rig.twitch, rig.vault);
+      expect(
+        (await _fails(without.linkWebSession(_webToken))).code,
+        'unsupported',
+      );
+    });
+
+    test(
+      'a stored session that is not the signed-in account\'s is deleted at start',
+      () async {
+        String stored(String userId) => jsonEncode({
+          'v': 1,
+          'token': _webToken,
+          'userId': userId,
+          'login': 'viewer',
+        });
+        final rig = await _WebRig.start(signedIn: false);
+        await rig.client.dispose();
+
+        for (final (value, reason) in [
+          (stored('42'), 'signed out'),
+          (stored('7'), 'another account'),
+          ('not a record', 'unusable'),
+        ]) {
+          if (reason != 'signed out' && rig.vault.value == null) {
+            final signIn = await rig.open();
+            await _signIn(signIn);
+            await signIn.dispose();
+          }
+          rig.web.value = value;
+          final next = await rig.open();
+          expect(next.webSession, isNull, reason: reason);
+          expect(rig.web.value, isNull, reason: reason);
+          await next.dispose();
+        }
+      },
+    );
+  });
+
   // The chat flow is the same on every lane: run it on the default (the
   // coalesced DartPort doorbell and binary FTB1 frames with the real library)
   // and on the timer-driven JSON poll.
@@ -2518,14 +2724,74 @@ Map<String, Object?> _stubDirectPlayback(_Twitch twitch) {
   };
 }
 
+/// The web session of the tests: a canary that must never turn up elsewhere.
+const _webToken = 'webcanarytoken0123456789abcdef';
+
+/// Teaches the mock's validate endpoint whose web session [_webToken] is.
+void _answerWebToken(_Twitch twitch, {String userId = '42', int status = 200}) {
+  final account = twitch.mock.routes['GET /oauth2/validate']!;
+  twitch.mock.routes['GET /oauth2/validate'] = (seen, response) =>
+      seen.headers['authorization'] != 'OAuth $_webToken'
+      ? account(seen, response)
+      : _reply(response, status, {'user_id': userId, 'login': 'viewer'});
+}
+
+/// A mock that plays direct playback and knows [_webToken], and a client over it
+/// with direct playback on and a vault for a web session.
+final class _WebRig {
+  _WebRig._(this.twitch, this.options);
+
+  final _Twitch twitch;
+  final Map<String, Object?> options;
+  final vault = _Vault();
+  final web = _Vault();
+  final events = <TwitchEvent>[];
+  late final TwitchClient client;
+
+  static Future<_WebRig> start({bool signedIn = true}) async {
+    final twitch = await _Twitch.start();
+    final rig = _WebRig._(twitch, _stubDirectPlayback(twitch));
+    _answerWebToken(twitch);
+    rig.client = await rig.open();
+    rig.client.events.listen(rig.events.add);
+    if (signedIn) await _signIn(rig.client);
+    return rig;
+  }
+
+  /// Another client over the same vaults: the next start of the app.
+  Future<TwitchClient> open() =>
+      _newClient(twitch, vault, web: web, direct: true, options: options);
+
+  /// Resolves the channel directly: the source, and the `authorization` header
+  /// of each token request that took.
+  Future<(ResolvedPlaybackSource, List<String?>)> resolve([
+    TwitchClient? on,
+  ]) async {
+    final before = twitch.mock.count('POST /gql');
+    final source = await (on ?? client).resolve(
+      channel: 'somechannel',
+      resolver: 'direct',
+    );
+    return (
+      source,
+      [
+        for (final seen in twitch.mock.where('POST /gql').skip(before))
+          seen.headers['authorization'],
+      ],
+    );
+  }
+}
+
 Future<TwitchClient> _newClient(
   _Twitch twitch,
   _Vault vault, {
+  _Vault? web,
   bool direct = false,
   Map<String, Object?> options = const {},
 }) async {
   final client = TwitchClient(
     vault: vault,
+    webSessionVault: web,
     clientId: 'testclient',
     libraryPath: _library,
     allowLocalOverrides: true,

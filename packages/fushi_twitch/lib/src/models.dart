@@ -100,6 +100,18 @@ final class TwitchAuthState {
   final bool? validated;
 }
 
+/// Whose twitch.tv web session direct playback uses. The token itself stays in
+/// its vault entry and in the native core.
+final class TwitchWebSession {
+  const TwitchWebSession({required this.userId, required this.login});
+
+  factory TwitchWebSession.fromJson(Map<String, dynamic> data) =>
+      TwitchWebSession(userId: _s(data['userId']), login: _s(data['login']));
+
+  final String userId;
+  final String login;
+}
+
 final class DeviceAuthChallenge {
   const DeviceAuthChallenge({
     required this.userCode,

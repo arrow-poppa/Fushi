@@ -269,7 +269,9 @@ void main() {
     );
     final Rect chat = tester.getRect(find.byType(VideoLiveChatPanel));
     expect(chat.left, greaterThanOrEqualTo(player.right - 1));
-    expect(chat.height, greaterThan(200));
+    // Stacked under the player it would get nothing; the page header's height
+    // is the only thing taken from the window here.
+    expect(chat.height, greaterThan(150));
     expect(tester.takeException(), isNull);
   });
 

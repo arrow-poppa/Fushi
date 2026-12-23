@@ -94,5 +94,23 @@ void main() {
         reason: '判失败要给出「打不开」这句专用文案。',
       );
     });
+
+    test('the error log gets the player error redacted', () {
+      // libmpv quotes the stream address with its signed parts, and the error
+      // log can be copied or shared without going through the upload redaction.
+      final String src = readVideoFushiSource();
+      final String handler = maskComments(
+        methodBody(src, 'void _handlePlaybackError('),
+      );
+      expect(handler, contains('redactVideoDiagSecrets(message)'));
+      // The failure diagnosis looks the address up, so the kept text stays whole.
+      expect(handler, contains('_lastPlaybackErrorMessage = message;'));
+      expect(
+        RegExp(
+          r"'VideoFushi\.mediaNeverOpened',\s*redactVideoDiagSecrets\(",
+        ).allMatches(src).length,
+        2,
+      );
+    });
   });
 }

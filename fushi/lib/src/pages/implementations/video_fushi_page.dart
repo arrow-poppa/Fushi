@@ -5249,9 +5249,11 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
         // 会把失败态自愈掉（见那里），不必让用户手动点重试。
         ErrorLogService.instance.log(
           'VideoFushi.mediaNeverOpened',
-          'media never opened within ${2500 + _kMediaOpenGraceMs}ms '
-              '(duration/position stayed 0); '
-              'lastPlayerError=${_lastPlaybackErrorMessage ?? "<none>"}',
+          redactVideoDiagSecrets(
+            'media never opened within ${2500 + _kMediaOpenGraceMs}ms '
+            '(duration/position stayed 0); '
+            'lastPlayerError=${_lastPlaybackErrorMessage ?? "<none>"}',
+          ),
           StackTrace.current,
         );
         setState(() {
@@ -5293,10 +5295,12 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
         }
         ErrorLogService.instance.log(
           'VideoFushi.mediaNeverOpened',
-          'network stream never opened within '
-              '${2500 + _kNetworkMediaOpenGraceMs}ms '
-              '(duration/position stayed 0); '
-              '${nativeOpenFailureDiagnosis(_lastPlaybackErrorMessage)}',
+          redactVideoDiagSecrets(
+            'network stream never opened within '
+            '${2500 + _kNetworkMediaOpenGraceMs}ms '
+            '(duration/position stayed 0); '
+            '${nativeOpenFailureDiagnosis(_lastPlaybackErrorMessage)}',
+          ),
           StackTrace.current,
         );
         controller.removeListener(_promoteVideoReadyOnFirstFrame);
@@ -15039,9 +15043,12 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// [_promoteVideoReadyOrDiagnose]）。本方法只做两件事：落日志留证、把最后一条错误
   /// 文本记下来，供那条判据在真判失败时附进诊断日志。
   void _handlePlaybackError(String message) {
+    // libmpv quotes the stream address, signed parts and all, and this log can
+    // be copied or shared as it is. The kept message stays whole: the failure
+    // diagnosis looks its address up.
     ErrorLogService.instance.log(
       'VideoFushi.playerError',
-      message,
+      redactVideoDiagSecrets(message),
       StackTrace.current,
     );
     _lastPlaybackErrorMessage = message;

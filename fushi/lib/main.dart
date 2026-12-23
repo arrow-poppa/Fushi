@@ -2165,6 +2165,7 @@ class _FushiReaderAppState extends ConsumerState<FushiReaderApp>
       visibility: appModel.moduleVisibility,
       onboardingCompleted: appModel.onboardingCompleted,
       stremioAvailable: isStremioSourcesAvailable,
+      twitchAvailable: isTwitchSourcesAvailable,
       navigator: appModel.navigatorKey.currentState,
       selectHomeTab: (HomeTab tab) => homeShellTabNotifier.value = tab,
       selectSubtab: requestExternalSubtab,

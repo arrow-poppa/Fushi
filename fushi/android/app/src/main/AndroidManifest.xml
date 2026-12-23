@@ -131,6 +131,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="${fushiDeepLinkScheme}" android:host="home" />
                 <data android:scheme="${fushiDeepLinkScheme}" android:host="stremio" />
+                <data android:scheme="${fushiDeepLinkScheme}" android:host="twitch" />
                 <data android:scheme="${fushiDeepLinkScheme}" android:host="videos" />
                 <data android:scheme="${fushiDeepLinkScheme}" android:host="video" />
                 <data android:scheme="${fushiDeepLinkScheme}" android:host="books" />

@@ -77,6 +77,14 @@ sealed class AppDeepLink {
         subtabDomain: SubtabDomain.video,
         subtabToken: kSubtabGroupStremio,
       ),
+      // `fushi://twitch` only: a Twitch sign-in redirect is
+      // `fushi://auth/twitch`, host `auth`, which this parser never takes.
+      'twitch' when sub == null => const AppDeepLinkTab(
+        HomeTab.video,
+        module: ModuleId.video,
+        subtabDomain: SubtabDomain.video,
+        subtabToken: kSubtabGroupTwitch,
+      ),
       'videos' || 'video' => switch (sub) {
         null => const AppDeepLinkTab(HomeTab.video, module: ModuleId.video),
         'library' => const AppDeepLinkTab(
@@ -90,6 +98,12 @@ sealed class AppDeepLink {
           module: ModuleId.video,
           subtabDomain: SubtabDomain.video,
           subtabToken: kSubtabGroupStremio,
+        ),
+        'twitch' => const AppDeepLinkTab(
+          HomeTab.video,
+          module: ModuleId.video,
+          subtabDomain: SubtabDomain.video,
+          subtabToken: kSubtabGroupTwitch,
         ),
         'online' => const AppDeepLinkTab(
           HomeTab.video,
@@ -315,6 +329,7 @@ Future<void> runAppDeepLink(
   required ModuleVisibility visibility,
   required bool onboardingCompleted,
   required bool stremioAvailable,
+  bool twitchAvailable = false,
   required NavigatorState? navigator,
   required void Function(HomeTab tab) selectHomeTab,
   required void Function(SubtabDomain domain, String token) selectSubtab,
@@ -343,10 +358,11 @@ Future<void> runAppDeepLink(
       }
 
       if (link.subtabDomain != null && link.subtabToken != null) {
-        final String resolvedToken =
+        final bool unavailable =
             link.subtabDomain == SubtabDomain.video &&
-                link.subtabToken == kSubtabGroupStremio &&
-                !stremioAvailable
+            ((link.subtabToken == kSubtabGroupStremio && !stremioAvailable) ||
+                (link.subtabToken == kSubtabGroupTwitch && !twitchAvailable));
+        final String resolvedToken = unavailable
             ? kSubtabGroupLibrary
             : link.subtabToken!;
         selectSubtab(link.subtabDomain!, resolvedToken);

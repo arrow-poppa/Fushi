@@ -435,6 +435,7 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
     required VideoLiveChatController chat,
     required double width,
     required EdgeInsets safeInsets,
+    Widget? channelBar,
     VoidCallback? onClose,
   }) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
@@ -448,6 +449,7 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
       width: width,
       safeAreaInsets: safeInsets,
       showAuthor: true,
+      headerBanner: channelBar,
       onClose: onClose,
       hitTester: _chatHitTester,
     );
@@ -545,23 +547,16 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                     curve: FushiMotion.standard,
                     gapColor: theme.colorScheme.surfaceContainerLow,
                     content: playerColumn,
-                    builder: (BuildContext _) => Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        if (channelBar != null) channelBar,
-                        Expanded(
-                          child: _buildChatPanel(
-                            context,
-                            chat: chat,
-                            width: chatWidth,
-                            safeInsets: EdgeInsets.only(
-                              right: padding.right,
-                              bottom: padding.bottom,
-                            ),
-                            onClose: () => setState(() => _chatVisible = false),
-                          ),
-                        ),
-                      ],
+                    builder: (BuildContext _) => _buildChatPanel(
+                      context,
+                      chat: chat,
+                      width: chatWidth,
+                      safeInsets: EdgeInsets.only(
+                        right: padding.right,
+                        bottom: padding.bottom,
+                      ),
+                      channelBar: channelBar,
+                      onClose: () => setState(() => _chatVisible = false),
                     ),
                   );
                 }
@@ -573,7 +568,9 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                       aspectRatio: 16 / 9,
                       child: _buildPlayerSurface(context, embedUri),
                     ),
-                    if (channelBar != null) channelBar,
+                    // A visible chat shows the channel bar as its title.
+                    if (channelBar != null && !(chat != null && _chatVisible))
+                      channelBar,
                     if (chat != null && _chatVisible)
                       Expanded(
                         child: _buildChatPanel(
@@ -581,6 +578,7 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                           chat: chat,
                           width: constraints.maxWidth,
                           safeInsets: EdgeInsets.only(bottom: padding.bottom),
+                          channelBar: channelBar,
                         ),
                       )
                     else if (chat == null && widget.embedUriOverride == null)

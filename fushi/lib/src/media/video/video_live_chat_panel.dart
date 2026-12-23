@@ -474,6 +474,10 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       final SubtitleListCharHit? hit = subtitleListCharHitFromParagraph(
         ro,
         message.text,
+        // A live line starts with the sender's name; the message ends it.
+        textStart:
+            ro.text.toPlainText(includeSemanticsLabels: false).length -
+            message.text.length,
         localPosition: local,
         globalPosition: globalPos,
         exactOnly: exactOnly,
@@ -512,7 +516,6 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             _buildHeader(context, cs),
-            if (widget.headerBanner != null) widget.headerBanner!,
             const FushiDividerControl(height: 1),
             Expanded(
               child: Stack(
@@ -529,18 +532,25 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
               ),
             ),
             if (widget.chat.canSend)
-              SafeArea(
-                top: false,
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  8,
+                  4,
+                  8,
+                  4 + widget.safeAreaInsets.bottom,
+                ),
                 child: FushiTextFieldControl(
                   controller: _draft,
                   enabled: !_sending,
                   textInputAction: TextInputAction.send,
                   onSubmitted: (_) => _send(),
                   decoration: InputDecoration(
-                    hintText: 'Chat',
-                    errorText: _sendFailed ? 'Message not sent' : null,
+                    hintText: t.video_live_chat_input_hint,
+                    errorText: _sendFailed
+                        ? t.video_live_chat_send_failed
+                        : null,
                     suffixIcon: FushiIconButtonControl(
-                      tooltip: 'Send',
+                      tooltip: t.send,
                       icon: const FushiIcon(FushiIcons.arrowUp),
                       onPressed: _send,
                     ),
@@ -553,25 +563,41 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     );
   }
 
+  /// What the list has to keep clear at the bottom: nothing when the composer
+  /// is there, which takes the inset itself.
+  double get _listBottomInset =>
+      widget.chat.canSend ? 0 : widget.safeAreaInsets.bottom;
+
+  /// The title row. A channel bar ([VideoLiveChatPanel.headerBanner]) already
+  /// says what this chat is, so it takes the title's place.
   Widget _buildHeader(BuildContext context, ColorScheme cs) {
     final VoidCallback? onClose = widget.onClose;
+    final Widget? banner = widget.headerBanner;
+    if (banner != null && onClose == null) return banner;
     return Padding(
-      padding: const EdgeInsets.only(left: 16, right: 4, top: 4, bottom: 4),
+      padding: EdgeInsets.only(
+        left: banner == null ? 16 : 0,
+        right: 4,
+        top: 4,
+        bottom: 4,
+      ),
       child: Row(
         children: <Widget>[
           Expanded(
-            child: Text(
-              widget.chat.realtime
-                  ? widget.chat.contextTitle ?? 'Chat'
-                  : t.video_live_chat_title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: cs.onSurface,
-                fontSize: widget.fontSize + 1,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
+            child:
+                banner ??
+                Text(
+                  widget.chat.realtime
+                      ? widget.chat.contextTitle ?? t.video_live_chat_live_title
+                      : t.video_live_chat_title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: cs.onSurface,
+                    fontSize: widget.fontSize + 1,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
           ),
           // 方案 b：Apple 风格是文字「完成」，MD3 是 ×。
           if (onClose != null)
@@ -630,7 +656,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           controller: _scroll,
           // 最新的在最下面：倒序列表的 0 号是最新一条，「停在底部」就是 offset 0。
           reverse: true,
-          padding: EdgeInsets.only(bottom: widget.safeAreaInsets.bottom),
+          padding: EdgeInsets.only(bottom: _listBottomInset),
           itemCount: shown,
           itemBuilder: fushiStaggeredItemBuilder((BuildContext context, int i) {
             final LiveChatEntry m = messages[shown - 1 - i];
@@ -837,9 +863,6 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       selected: current,
     );
     final RichLiveChatEntry? rich = m is RichLiveChatEntry ? m : null;
-    final String? amount = m.paidAmount;
-    final bool showMeta =
-        (widget.showAuthor && m.author.isNotEmpty) || amount != null;
     final Widget messageRow = KeyedSubtree(
       key: ValueKey<String>('video-live-chat-row-${m.id}'),
       child: Builder(
@@ -856,104 +879,44 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                     borderRadius: BorderRadius.circular(8),
                   )
                 : const BoxDecoration(),
-            child: SubtitleTranscriptRow(
-              colorScheme: cs,
-              selected: current,
-              leading: Text(
-                formatCueTimestamp(m.offsetMs),
-                maxLines: 1,
-                softWrap: false,
-                style: TextStyle(
-                  color: secondary,
-                  fontSize: widget.fontSize - 2,
-                  fontFeatures: const <FontFeature>[
-                    FontFeature.tabularFigures(),
-                  ],
-                ),
-              ),
-              text: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  if (showMeta)
-                    Text.rich(
-                      TextSpan(
-                        children: <InlineSpan>[
-                          if (widget.showAuthor && m.author.isNotEmpty)
-                            TextSpan(
-                              text: '${rich?.prefix ?? ''}${m.author}',
-                              style: rich?.authorArgb == null
-                                  ? null
-                                  : TextStyle(color: Color(rich!.authorArgb!)),
-                            ),
-                          if (widget.showAuthor &&
-                              m.author.isNotEmpty &&
-                              amount != null)
-                            const TextSpan(text: '  '),
-                          if (amount != null)
-                            TextSpan(
-                              text: amount,
-                              style: TextStyle(
-                                color: cs.tertiary,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                        ],
-                      ),
+            child: widget.chat.realtime
+                ? SubtitleTranscriptRow(
+                    colorScheme: cs,
+                    selected: current,
+                    dense: true,
+                    text: _buildLiveLine(
+                      cs,
+                      m,
+                      rich,
+                      baseStyle.copyWith(color: textColor),
+                      secondary,
+                      textKey,
+                    ),
+                  )
+                : SubtitleTranscriptRow(
+                    colorScheme: cs,
+                    selected: current,
+                    leading: Text(
+                      formatCueTimestamp(m.offsetMs),
                       maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      softWrap: false,
                       style: TextStyle(
                         color: secondary,
                         fontSize: widget.fontSize - 2,
-                        fontWeight: FontWeight.w600,
+                        fontFeatures: const <FontFeature>[
+                          FontFeature.tabularFigures(),
+                        ],
                       ),
                     ),
-                  if (rich != null && rich.reply.isNotEmpty)
-                    Text(
-                      rich.reply,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                    text: _buildReplayText(
+                      cs,
+                      m,
+                      rich,
+                      baseStyle.copyWith(color: textColor),
+                      secondary,
+                      textKey,
                     ),
-                  if (m.text.isNotEmpty)
-                    SubtitleTranscriptText(
-                      text: m.text,
-                      style: baseStyle.copyWith(color: textColor),
-                      textKey: textKey,
-                      richSpan: rich == null
-                          ? null
-                          : TextSpan(
-                              children: [
-                                for (final run in rich.runs)
-                                  TextSpan(
-                                    text: run.text,
-                                    style: run.emphasized
-                                        ? TextStyle(
-                                            color: cs.primary,
-                                            fontWeight: FontWeight.w600,
-                                          )
-                                        : null,
-                                  ),
-                              ],
-                            ),
-                      lookupHighlight:
-                          _first?.message.id == m.id && _last != null
-                          ? (
-                              start: math.min(
-                                _first!.graphemeIndex,
-                                _last!.graphemeIndex,
-                              ),
-                              count:
-                                  (_first!.graphemeIndex - _last!.graphemeIndex)
-                                      .abs() +
-                                  1,
-                            )
-                          : widget.lookupHighlightOf?.call(m),
-                      onLookup: (int index, Rect rect) =>
-                          widget.onLookup(m, index, rect),
-                    ),
-                ],
-              ),
-            ),
+                  ),
           );
         },
       ),
@@ -965,6 +928,152 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       children: <Widget>[_buildGapMarker(cs, m.id), messageRow],
     );
   }
+
+  /// A live chat line as Twitch draws it, "name: message" in one paragraph and
+  /// no time. A badge has no text form, so none is shown until it has an image.
+  Widget _buildLiveLine(
+    ColorScheme cs,
+    LiveChatEntry m,
+    RichLiveChatEntry? rich,
+    TextStyle style,
+    Color secondary,
+    GlobalKey textKey,
+  ) {
+    final String name = widget.showAuthor ? m.author : '';
+    final String? amount = m.paidAmount;
+    final int? argb = rich?.authorArgb;
+    final TextSpan? sender = name.isEmpty && amount == null
+        ? null
+        : TextSpan(
+            style: const TextStyle(fontWeight: FontWeight.w700),
+            children: <InlineSpan>[
+              if (name.isNotEmpty)
+                TextSpan(
+                  text: name,
+                  style: argb == null ? null : TextStyle(color: Color(argb)),
+                ),
+              if (name.isNotEmpty && amount != null) const TextSpan(text: ' '),
+              if (amount != null)
+                TextSpan(
+                  text: amount,
+                  style: TextStyle(color: cs.tertiary),
+                ),
+              TextSpan(
+                text: name.isEmpty ? ' ' : ': ',
+                style: const TextStyle(fontWeight: FontWeight.w400),
+              ),
+            ],
+          );
+    final Widget line = m.text.isEmpty
+        ? Text.rich(sender ?? const TextSpan(), style: style)
+        : _buildMessageText(cs, m, rich, style, textKey, leading: sender);
+    if (rich == null || rich.reply.isEmpty) return line;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Text(
+          rich.reply,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: secondary, fontSize: widget.fontSize - 2),
+        ),
+        line,
+      ],
+    );
+  }
+
+  /// The text column of a replay row: author and amount, reply, message.
+  Widget _buildReplayText(
+    ColorScheme cs,
+    LiveChatEntry m,
+    RichLiveChatEntry? rich,
+    TextStyle style,
+    Color secondary,
+    GlobalKey textKey,
+  ) {
+    final String? amount = m.paidAmount;
+    final bool showMeta =
+        (widget.showAuthor && m.author.isNotEmpty) || amount != null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (showMeta)
+          Text.rich(
+            TextSpan(
+              children: <InlineSpan>[
+                if (widget.showAuthor && m.author.isNotEmpty)
+                  TextSpan(
+                    text: m.author,
+                    style: rich?.authorArgb == null
+                        ? null
+                        : TextStyle(color: Color(rich!.authorArgb!)),
+                  ),
+                if (widget.showAuthor && m.author.isNotEmpty && amount != null)
+                  const TextSpan(text: '  '),
+                if (amount != null)
+                  TextSpan(
+                    text: amount,
+                    style: TextStyle(
+                      color: cs.tertiary,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+              ],
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: secondary,
+              fontSize: widget.fontSize - 2,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        if (rich != null && rich.reply.isNotEmpty)
+          Text(rich.reply, maxLines: 1, overflow: TextOverflow.ellipsis),
+        if (m.text.isNotEmpty) _buildMessageText(cs, m, rich, style, textKey),
+      ],
+    );
+  }
+
+  /// The message itself, with its lookup and range selection.
+  Widget _buildMessageText(
+    ColorScheme cs,
+    LiveChatEntry m,
+    RichLiveChatEntry? rich,
+    TextStyle style,
+    GlobalKey textKey, {
+    InlineSpan? leading,
+  }) => SubtitleTranscriptText(
+    text: m.text,
+    leading: leading,
+    style: style,
+    textKey: textKey,
+    richSpan: rich == null
+        ? null
+        : TextSpan(
+            children: [
+              for (final run in rich.runs)
+                TextSpan(
+                  text: run.text,
+                  style: run.emphasized
+                      ? TextStyle(
+                          color: cs.primary,
+                          fontWeight: FontWeight.w600,
+                        )
+                      : null,
+                ),
+            ],
+          ),
+    lookupHighlight: _first?.message.id == m.id && _last != null
+        ? (
+            start: math.min(_first!.graphemeIndex, _last!.graphemeIndex),
+            count: (_first!.graphemeIndex - _last!.graphemeIndex).abs() + 1,
+          )
+        : widget.lookupHighlightOf?.call(m),
+    onLookup: (int index, Rect rect) => widget.onLookup(m, index, rect),
+  );
 
   /// One quiet line where messages may be missing, at their place in the chat.
   Widget _buildGapMarker(ColorScheme cs, String messageId) => Padding(
@@ -985,7 +1094,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     return Positioned(
       left: 0,
       right: 0,
-      bottom: 12 + widget.safeAreaInsets.bottom,
+      bottom: 12 + _listBottomInset,
       child: IgnorePointer(
         ignoring: !show,
         child: AnimatedSlide(

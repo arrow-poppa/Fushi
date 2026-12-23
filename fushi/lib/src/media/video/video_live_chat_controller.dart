@@ -66,7 +66,6 @@ abstract interface class VideoLiveChatSource {
 /// never rebuilt from emote names or rendered placeholders.
 abstract interface class RichLiveChatEntry implements LiveChatEntry {
   int? get authorArgb;
-  String get prefix;
   String get reply;
 
   /// Whether messages may be missing just before this one.

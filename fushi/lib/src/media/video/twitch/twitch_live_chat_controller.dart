@@ -16,8 +16,6 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
 
   final NormalizedChatMessage original;
   @override
-  String get prefix => original.badges.map((b) => '[${b.setId}] ').join();
-  @override
   bool followsGap;
   @override
   String get reply => original.reply?.parentUserLogin == null

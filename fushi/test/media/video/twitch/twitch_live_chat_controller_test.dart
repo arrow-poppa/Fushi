@@ -4,6 +4,8 @@ import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
+import 'package:fushi/src/media/video/video_subtitle_jump_panel.dart'
+    show formatCueTimestamp;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
@@ -416,6 +418,106 @@ void main() {
     ]);
     apply([message('e')]);
     expect(marks(), [false]);
+  });
+
+  testWidgets('a live line is "name: message" and looks up the message only', (
+    tester,
+  ) async {
+    final transport = _Transport();
+    final position = ValueNotifier<int?>(0);
+    final chat = TwitchLiveChatController(
+      transport: transport,
+      channel: 'language',
+      position: position,
+    );
+    addTearDown(() async {
+      chat.dispose();
+      position.dispose();
+      await transport.close();
+    });
+    final hits = VideoLiveChatHitTester();
+    LiveChatLookup? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => VideoLiveChatPanel(
+              chat: chat,
+              width: 480,
+              colorScheme: Theme.of(context).colorScheme,
+              hitTester: hits,
+              onLookup: (message, index, _) =>
+                  result = LiveChatLookup.at(message.text, index),
+              onSelection: (message, start, end, _) =>
+                  result = LiveChatLookup.at(message.text, start, end: end),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Surrogate pairs in the name and in the message.
+    const String name = '𝓜ika';
+    const String text = '👍🏽 give up привет';
+    const String line = '$name: $text';
+    transport.messages.add(
+      ChatBatchEvent.fromJson({
+        'sessionId': 's',
+        'generation': 1,
+        'items': [
+          {
+            'kind': 'message',
+            'id': 'm',
+            'text': text,
+            'displayName': name,
+            'color': '#1E90FF',
+            'badges': [
+              {'setId': 'subscriber', 'id': '12'},
+            ],
+            'reply': {'parentMessageId': 'p', 'parentUserLogin': 'someone'},
+          },
+        ],
+      }),
+    );
+    await tester.pumpAndSettle();
+    final RenderParagraph paragraph = tester.renderObject<RenderParagraph>(
+      find.byWidgetPredicate(
+        (widget) => widget is RichText && widget.text.toPlainText() == line,
+      ),
+    );
+    expect(find.text('↪ @someone'), findsOneWidget);
+    expect(find.textContaining('subscriber', findRichText: true), findsNothing);
+    expect(find.text(formatCueTimestamp(0)), findsNothing);
+
+    Offset center(int i) => paragraph.localToGlobal(
+      paragraph
+          .getBoxesForSelection(
+            TextSelection(baseOffset: i, extentOffset: i + 1),
+          )
+          .first
+          .toRect()
+          .center,
+    );
+
+    final Offset point = center(line.indexOf('в'));
+    expect(
+      hits.hitTest(point, exactOnly: true)?.graphemeIndex,
+      text.substring(0, text.indexOf('в')).characters.length,
+    );
+    await tester.tapAt(point);
+    await tester.pumpAndSettle();
+    expect(result?.term, 'привет');
+
+    final gesture = await tester.startGesture(center(line.indexOf('give')));
+    await tester.pump(const Duration(milliseconds: 650));
+    await gesture.moveTo(center(line.indexOf('up') + 1));
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(result?.term, 'give up');
+    expect(result?.sentence, text);
+    expect(result?.utf16Start, text.indexOf('give'));
   });
 
   testWidgets('a loss is one quiet line at its place in the chat', (

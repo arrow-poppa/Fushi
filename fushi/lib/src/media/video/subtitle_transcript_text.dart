@@ -33,6 +33,9 @@ const double kSubtitleRowScrollbarGutter = kFushiScrollbarGutter;
 /// 行垂直内缩（上 8 + 下 8）。
 const double kSubtitleRowPaddingVertical = 16;
 
+/// The vertical padding of a dense row, for a live chat.
+const double kSubtitleRowDensePaddingVertical = 6;
+
 /// 时间戳列与文本列之间的间隙。
 const double kSubtitleRowTimestampGap = 8;
 
@@ -193,6 +196,9 @@ SubtitleListCharHit? subtitleListCharHitFromParagraph(
   // BUG-910：为 true 时只在点落在字形选区盒内才命中，跳过半字格裙边容差（barrier 关闭
   // 判定用）——点列表行距 / 行尾空白想关闭浮层不被误判成切词。查词/悬停默认 false。
   bool exactOnly = false,
+  // Where [text] starts in the paragraph, in UTF-16 units; see
+  // [SubtitleTranscriptText.leading].
+  int textStart = 0,
 }) {
   final List<int> starts = subtitleGraphemeStartOffsets(text);
   if (starts.isEmpty) return null;
@@ -205,7 +211,10 @@ SubtitleListCharHit? subtitleListCharHitFromParagraph(
     for (int i = 0; i < starts.length; i++)
       _subtitleUnionBoxes(
         paragraph.getBoxesForSelection(
-          TextSelection(baseOffset: starts[i], extentOffset: ends[i]),
+          TextSelection(
+            baseOffset: textStart + starts[i],
+            extentOffset: textStart + ends[i],
+          ),
           boxHeightStyle: BoxHeightStyle.max,
         ),
       ),
@@ -275,6 +284,7 @@ class SubtitleTranscriptText extends StatefulWidget {
     required this.style,
     required this.onLookup,
     this.richSpan,
+    this.leading,
     this.textKey,
     this.onBackgroundTap,
     this.keyboardLookup = false,
@@ -290,6 +300,11 @@ class SubtitleTranscriptText extends StatefulWidget {
   /// 字号 / 字体。拍平文本必须等于 [text]（逐字命中按 [text] 的 UTF-16 偏移算）。
   /// null = 纯 [text]。键盘光标显示时退回纯文本（光标要逐字切分正文）。
   final InlineSpan? richSpan;
+
+  /// Text on the same line before [text], such as a sender's name: it wraps with
+  /// [text] but is neither looked up nor highlighted, and positions reported to
+  /// [onLookup] are still positions in [text]. Text spans only.
+  final InlineSpan? leading;
 
   final void Function(int graphemeIndex, Rect anchor) onLookup;
   final Key? textKey;
@@ -380,7 +395,7 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
         final int caret = graphemes.isEmpty
             ? 0
             : (widget.caret ?? _caret).clamp(0, graphemes.length - 1);
-        final TextSpan textSpan = showCaret && graphemes.isNotEmpty
+        final TextSpan body = showCaret && graphemes.isNotEmpty
             ? TextSpan(
                 style: widget.style,
                 children: <TextSpan>[
@@ -397,6 +412,15 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
                 ],
               )
             : _plainOrRichSpan();
+        final InlineSpan? leading = widget.leading;
+        final int textStart =
+            leading?.toPlainText(includeSemanticsLabels: false).length ?? 0;
+        final TextSpan textSpan = leading == null
+            ? body
+            : TextSpan(
+                style: widget.style,
+                children: <InlineSpan>[leading, body],
+              );
         final TextDirection textDirection = Directionality.of(context);
         final TextScaler textScaler = MediaQuery.textScalerOf(context);
         final double maxWidth = constraints.maxWidth;
@@ -427,7 +451,10 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
               for (int i = 0; i < starts.length; i++)
                 _subtitleUnionBoxes(
                   painter.getBoxesForSelection(
-                    TextSelection(baseOffset: starts[i], extentOffset: ends[i]),
+                    TextSelection(
+                      baseOffset: textStart + starts[i],
+                      extentOffset: textStart + ends[i],
+                    ),
                     boxHeightStyle: BoxHeightStyle.max,
                   ),
                 ),
@@ -485,6 +512,7 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
           child: _withLookupHighlight(
             context,
             textSpan: textSpan,
+            textStart: textStart,
             textDirection: textDirection,
             textScaler: textScaler,
             maxWidth: maxWidth,
@@ -521,6 +549,7 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
   Widget _withLookupHighlight(
     BuildContext context, {
     required InlineSpan textSpan,
+    required int textStart,
     required TextDirection textDirection,
     required TextScaler textScaler,
     required double maxWidth,
@@ -539,8 +568,8 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
         textDirection: textDirection,
         textScaler: textScaler,
         maxWidth: maxWidth,
-        start: range.start,
-        end: range.start + range.count,
+        start: textStart + range.start,
+        end: textStart + range.start + range.count,
         color: Theme.of(context).colorScheme.primary.withValues(
           alpha: kSubtitleTranscriptHighlightAlpha,
         ),
@@ -656,6 +685,7 @@ class SubtitleTranscriptRow extends StatelessWidget {
     this.selected = false,
     this.hovered = false,
     this.favorited = false,
+    this.dense = false,
     super.key,
   });
 
@@ -666,6 +696,7 @@ class SubtitleTranscriptRow extends StatelessWidget {
   final bool selected;
   final bool hovered;
   final bool favorited;
+  final bool dense;
 
   /// 行正文前景色，与 [build] 的当前行底色成对：MD3 当前行 = primaryContainer
   /// 上的 onPrimaryContainer；Apple 当前行是中性灰填充，正文用 label。调用方
@@ -710,8 +741,16 @@ class SubtitleTranscriptRow extends StatelessWidget {
             ? kSubtitleRowPaddingLeft - kSubtitleRowFavoriteBarWidth
             : kSubtitleRowPaddingLeft,
         right: kSubtitleRowPaddingRight + kSubtitleRowScrollbarGutter,
-        top: kSubtitleRowPaddingVertical / 2,
-        bottom: kSubtitleRowPaddingVertical / 2,
+        top:
+            (dense
+                ? kSubtitleRowDensePaddingVertical
+                : kSubtitleRowPaddingVertical) /
+            2,
+        bottom:
+            (dense
+                ? kSubtitleRowDensePaddingVertical
+                : kSubtitleRowPaddingVertical) /
+            2,
       ),
       decoration: BoxDecoration(
         color: background,

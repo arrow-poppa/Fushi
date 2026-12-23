@@ -90,6 +90,84 @@ void main() {
     );
   });
 
+  testWidgets('leading text shares the line without shifting positions', (
+    WidgetTester tester,
+  ) async {
+    const Key paragraph = ValueKey<String>('paragraph');
+    const Key highlight = ValueKey<String>(
+      'subtitle-transcript-lookup-highlight',
+    );
+    // Both hold surrogate pairs, so code units and graphemes differ.
+    const String name = '𝓜ika 🎮: ';
+    const String body = '🇫🇷 give up';
+    final List<int> lookups = <int>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SubtitleTranscriptText(
+            text: body,
+            leading: const TextSpan(text: name),
+            textKey: paragraph,
+            style: subtitleTranscriptTextStyle(fontSize: 20, selected: false),
+            lookupHighlight: (start: 2, count: 4),
+            onLookup: (int index, Rect _) => lookups.add(index),
+          ),
+        ),
+      ),
+    );
+    final RenderParagraph render = tester.renderObject<RenderParagraph>(
+      find.byKey(paragraph),
+    );
+    expect(render.text.toPlainText(), '$name$body');
+
+    Rect box(int start, int end) => render
+        .getBoxesForSelection(
+          TextSelection(baseOffset: start, extentOffset: end),
+        )
+        .map((TextBox b) => b.toRect())
+        .reduce((Rect a, Rect b) => a.expandToInclude(b));
+    Offset center(int utf16) =>
+        render.localToGlobal(box(utf16, utf16 + 1).center);
+
+    // The "u" of "give up": grapheme 7 of the body.
+    final Offset point = center(name.length + body.indexOf('u'));
+    await tester.tapAt(point);
+    await tester.pump();
+    expect(lookups, <int>[7]);
+    expect(
+      subtitleListCharHitFromParagraph(
+        render,
+        body,
+        textStart: name.length,
+        localPosition: render.globalToLocal(point),
+        globalPosition: point,
+      )?.graphemeIndex,
+      7,
+    );
+
+    // The name is not looked up.
+    await tester.tapAt(center(name.indexOf('k')));
+    await tester.pump();
+    expect(lookups, <int>[7]);
+
+    // The band is under "give", not shifted into the name.
+    RRect? band;
+    expect(
+      find.byKey(highlight),
+      paints..something((Symbol method, List<dynamic> arguments) {
+        if (method != #drawRRect) return false;
+        band = arguments.first as RRect;
+        return true;
+      }),
+    );
+    final Rect word = box(
+      name.length + body.indexOf('give'),
+      name.length + body.indexOf('give') + 4,
+    );
+    expect(band!.left, moreOrLessEquals(word.left, epsilon: 0.5));
+    expect(band!.right, moreOrLessEquals(word.right, epsilon: 0.5));
+  });
+
   testWidgets('lookup highlight paints under the text without moving it', (
     WidgetTester tester,
   ) async {

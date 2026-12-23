@@ -26,6 +26,8 @@ const List<String> kFeedbackSecretQueryParams = <String>[
   'passwd',
   'sig',
   'signature',
+  'nauth',
+  'nauthsig',
   'key',
 ];
 
@@ -65,9 +67,11 @@ final RegExp _posixHome = RegExp(
 // URL 里的 `user:pass@host` 凭据。
 final RegExp _urlUserInfo = RegExp(r'''(://)[^/\s:@"'<>]+:[^/\s@"'<>]+@''');
 
+// A value that opens a `{` is a signed JSON document printed undecoded (Twitch's
+// `token`), whose quotes are part of it.
 final RegExp _secretQuery = RegExp(
   '([?&;](?:${kFeedbackSecretQueryParams.map(RegExp.escape).join('|')})=)'
-  r'''[^&#\s"'<>]+''',
+  r'''(?:\{[^&#\s]*|[^&#\s"'<>]+)''',
   caseSensitive: false,
 );
 

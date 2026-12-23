@@ -230,6 +230,52 @@ void main() {
       );
     });
 
+    test("Twitch's signed stream addresses lose their signed parts", () {
+      // Synthetic values in the shapes the app and libmpv handle.
+      final String pathToken = 'SyntheticPathToken_${'a' * 60}';
+      final String text =
+          '[cplayer] Playing: https://usher.ttvnw.net/api/v2/channel/hls/'
+          'sample_channel.m3u8?p=1&sig=0123456789abcdef&'
+          'token=%7B%22user_ip%22%3A%22203.0.113.7%22%7D&fast_bread=true\n'
+          '[ffmpeg] https://usher.ttvnw.net/vod/v2/1.m3u8?nauthsig=feedface&'
+          'nauth=%7B%22x%22%3A1%7D&signature=cafed00d\n'
+          '[ffmpeg] https://proxy.example/a.m3u8?token={"user_ip":'
+          '"203.0.113.8","channel":"sample_channel"}&allow_source=true\n'
+          '[ffmpeg] Opening https://video-weaver.syn01.hls.ttvnw.net/v1/'
+          'playlist/$pathToken.m3u8\n'
+          '[ffmpeg] Opening https://video-edge.syn.abs.hls.ttvnw.net/v1/'
+          'segment/$pathToken.ts\n'
+          "[ffmpeg] hls: Skip ('#EXT-X-SESSION-DATA:DATA-ID=\"USER-IP\","
+          "VALUE=\"203.0.113.9\"')\n"
+          "[ffmpeg] hls: Skip ('#EXT-X-DATERANGE:ID=\"ad\","
+          "X-TV-TWITCH-AD-URL=\"https://ads.example/c?u=synthetic-viewer\"')";
+      final String out = redactVideoDiagSecrets(text);
+      for (final String secret in <String>[
+        '0123456789abcdef',
+        '203.0.113.',
+        'feedface',
+        'cafed00d',
+        'SyntheticPathToken',
+        'synthetic-viewer',
+        'user_ip',
+      ]) {
+        expect(out, isNot(contains(secret)), reason: secret);
+      }
+      // What says which stream and what happened stays.
+      expect(out, contains('sample_channel.m3u8?p=1&sig=[redacted]&'));
+      expect(out, contains('token=[redacted]&fast_bread=true'));
+      expect(out, contains('token=[redacted]&allow_source=true'));
+      expect(out, contains('/v1/playlist/[redacted].m3u8'));
+      expect(out, contains('/v1/segment/[redacted].ts'));
+      expect(out, contains('#EXT-X-SESSION-DATA:[redacted]'));
+      expect(out, contains('#EXT-X-DATERANGE:[redacted]'));
+    });
+
+    test('a short id under /v1/playlist/ is left alone', () {
+      const String line = 'GET https://api.example/v1/playlist/12345/items';
+      expect(redactVideoDiagSecrets(line), line);
+    });
+
     test('没有敏感字段的行逐字节不变', () {
       const String line = '[vo/gpu] using d3d11 1920x1080 hwdec=d3d11va';
       expect(redactVideoDiagSecrets(line), line);

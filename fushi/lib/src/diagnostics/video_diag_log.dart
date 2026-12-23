@@ -472,13 +472,39 @@ String redactVideoDiagSecrets(String text) {
     _kPresignedPathSecret,
     (Match m) => '${m.group(1)}[redacted]',
   );
+  out = out.replaceAllMapped(
+    _kPlaylistPathToken,
+    (Match m) => '${m.group(1)}[redacted]',
+  );
+  out = out.replaceAllMapped(
+    _kPlaylistPrivateTag,
+    (Match m) => '${m.group(1)}[redacted]',
+  );
   return out;
 }
 
+/// A value that opens a `{` is a signed JSON document printed undecoded (Twitch's
+/// `token`), whose quotes are part of it.
 final RegExp _kSecretQueryParam = RegExp(
   r'([?&](?:api_key|apikey|token|access_token|auth|authorization|password|'
   r'passwd|pwd|x-emby-token|x-mediabrowser-token|x-plex-token|'
-  r'tempauth)=)[^&\s"<>]+',
+  r'tempauth|sig|signature|nauth|nauthsig)=)(?:\{[^&\s]*|[^&\s"<>]+)',
+  caseSensitive: false,
+);
+
+/// Twitch's playlist and segment addresses carry their signed token in the path,
+/// which names the viewer's address. Not tied to a host: a proxy that keeps the
+/// shape passes the same token on.
+final RegExp _kPlaylistPathToken = RegExp(
+  r'(/v1/(?:playlist|segment)/)[A-Za-z0-9_\-=]{40,}',
+  caseSensitive: false,
+);
+
+/// Playlist header lines that libmpv's `all=v` log repeats in full: the session
+/// data holds the viewer's address and the date ranges hold advertising tracking
+/// addresses. The tag stays and its attributes go.
+final RegExp _kPlaylistPrivateTag = RegExp(
+  r'(#EXT-X-(?:SESSION-DATA|DATERANGE):)[^\r\n]+',
   caseSensitive: false,
 );
 

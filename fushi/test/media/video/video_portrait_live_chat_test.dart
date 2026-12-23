@@ -187,7 +187,9 @@ void main() {
     expect(field().enabled, isFalse);
 
     chat.pending!.complete(true);
-    await tester.pump();
+    // The send finishes in a microtask: an elapsing pump runs it before it
+    // draws, where a bare one could draw nothing.
+    await tester.pump(Duration.zero);
     expect(field().controller!.text, isEmpty);
     expect(field().enabled, isTrue);
     expect(chat.draft, isEmpty);

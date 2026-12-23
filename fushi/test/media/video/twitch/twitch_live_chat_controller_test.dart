@@ -376,15 +376,16 @@ void main() {
 
   test('the mark of a loss outlives the message that carries it', () {
     final window = TwitchChatWindow();
-    void apply(List<Map<String, Object?>> items) => window.apply(
-      ChatBatchEvent.fromJson({
-        'sessionId': 's',
-        'generation': 1,
-        'items': items,
-      }).items,
-      frozen: false,
-      positionMs: 0,
-    );
+    void apply(List<Map<String, Object?>> items, {bool frozen = false}) =>
+        window.apply(
+          ChatBatchEvent.fromJson({
+            'sessionId': 's',
+            'generation': 1,
+            'items': items,
+          }).items,
+          frozen: frozen,
+          positionMs: 0,
+        );
     Map<String, Object?> message(String id) => {
       'kind': 'message',
       'id': id,
@@ -418,6 +419,15 @@ void main() {
     ]);
     apply([message('e')]);
     expect(marks(), [false]);
+
+    // The mark also moves onto a message still waiting behind a held list.
+    window.markGap();
+    apply([message('f')]);
+    apply([message('g')], frozen: true);
+    apply([delete('f')]);
+    window.resume();
+    expect(window.messages.map((e) => e.id), ['e', 'g']);
+    expect(marks(), [false, true]);
   });
 
   testWidgets('a live line is "name: message" and looks up the message only', (

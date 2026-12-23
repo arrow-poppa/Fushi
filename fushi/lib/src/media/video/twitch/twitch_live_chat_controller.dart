@@ -17,7 +17,12 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
 
   final NormalizedChatMessage original;
   @override
-  bool followsGap;
+  final bool followsGap;
+
+  /// This message, marked as the first one after messages were lost. Entries
+  /// are immutable, so a mark that moves replaces the entry that takes it.
+  TwitchChatEntry afterGap() =>
+      followsGap ? this : TwitchChatEntry(original, offsetMs, followsGap: true);
   @override
   String get reply => original.reply?.parentUserLogin == null
       ? ''
@@ -57,7 +62,7 @@ final class TwitchChatWindow {
     : assert(capacity > 0 && maxUnits > 0);
   final int capacity, maxUnits;
   final List<TwitchChatEntry> _visible = [];
-  final ListQueue<TwitchChatEntry> _pending = ListQueue();
+  final List<TwitchChatEntry> _pending = [];
   late final List<TwitchChatEntry> messages = UnmodifiableListView(_visible);
   int _units = 0, _pendingUnits = 0;
 
@@ -82,27 +87,31 @@ final class TwitchChatWindow {
   }
 
   void resume() {
-    while (_pending.isNotEmpty) {
-      _append(_pending.removeFirst());
+    for (final TwitchChatEntry entry in _pending) {
+      _append(entry);
     }
+    _pending.clear();
     _pendingUnits = 0;
   }
 
   void _remove(bool Function(TwitchChatEntry) remove) {
     // A removed message may be the one that marks where messages were lost: the
-    // mark moves to the message that takes its place.
+    // mark moves to the message that takes its place, on screen or waiting.
     bool lost = false;
-    for (final TwitchChatEntry entry in _visible.followedBy(_pending)) {
-      if (remove(entry)) {
-        lost = lost || entry.followsGap;
-      } else if (lost) {
-        entry.followsGap = true;
-        lost = false;
+    for (final List<TwitchChatEntry> entries in [_visible, _pending]) {
+      int kept = 0;
+      for (int i = 0; i < entries.length; i++) {
+        final TwitchChatEntry entry = entries[i];
+        if (remove(entry)) {
+          lost = lost || entry.followsGap;
+        } else {
+          entries[kept++] = lost ? entry.afterGap() : entry;
+          lost = false;
+        }
       }
+      entries.length = kept;
     }
     if (lost) _gapBeforeNext = true;
-    _visible.removeWhere(remove);
-    _pending.removeWhere(remove);
     _units = _visible.fold(0, (int sum, e) => sum + e.text.length);
     _pendingUnits = _pending.fold(0, (int sum, e) => sum + e.text.length);
   }
@@ -126,15 +135,15 @@ final class TwitchChatWindow {
             changed = true;
           } else if (frozen) {
             _gapBeforeNext = false;
-            _pending.addLast(entry);
+            _pending.add(entry);
             _pendingUnits += entry.text.length;
             while (_pending.length > capacity || _pendingUnits > maxUnits) {
-              _pendingUnits -= _pending.removeFirst().text.length;
+              _pendingUnits -= _pending.removeAt(0).text.length;
               gap = changed = true;
               if (_pending.isEmpty) {
                 _gapBeforeNext = true;
               } else {
-                _pending.first.followsGap = true;
+                _pending.first = _pending.first.afterGap();
               }
             }
           } else {

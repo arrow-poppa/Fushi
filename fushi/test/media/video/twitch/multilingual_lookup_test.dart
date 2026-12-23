@@ -147,6 +147,8 @@ void main() {
     expect(window.messages, isEmpty);
     window.resume();
     expect(window.messages.single.id, '3');
+    // The waiting queue dropped '2', so its follower carries the mark.
+    expect(window.messages.single.followsGap, isTrue);
     push([message('5', 'a'), const ChatClearItem()]);
     window.resume();
     expect(window.messages, isEmpty);

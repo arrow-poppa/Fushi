@@ -6,6 +6,9 @@ import 'package:fushi/src/focus/focus_geometry.dart';
 import 'package:fushi/src/focus/fushi_focus_pane.dart';
 import 'package:fushi/src/focus/page_scroll_registry.dart';
 
+/// The curve every focus-driven scroll animates with.
+const Curve _kFocusScrollCurve = Curves.easeOutCubic;
+
 class FushiFocusScroll {
   const FushiFocusScroll._();
 
@@ -23,7 +26,7 @@ class FushiFocusScroll {
     BuildContext context, {
     Duration duration = const Duration(milliseconds: 120),
     double alignment = 0.5,
-    Curve curve = Curves.easeOutCubic,
+    Curve curve = _kFocusScrollCurve,
     ScrollPositionAlignmentPolicy alignmentPolicy =
         ScrollPositionAlignmentPolicy.explicit,
   }) => _reveal(
@@ -44,7 +47,7 @@ class FushiFocusScroll {
   static void scrollVerticalToStartIfScrolled(
     BuildContext context, {
     Duration duration = const Duration(milliseconds: 160),
-    Curve curve = Curves.easeOutCubic,
+    Curve curve = _kFocusScrollCurve,
   }) {
     if (!context.mounted) return;
     final ScrollableState? vertical = Scrollable.maybeOf(
@@ -84,7 +87,7 @@ class FushiFocusScroll {
     required bool onlyIfHidden,
     Duration duration = const Duration(milliseconds: 120),
     double alignment = 0.5,
-    Curve curve = Curves.easeOutCubic,
+    Curve curve = _kFocusScrollCurve,
     ScrollPositionAlignmentPolicy alignmentPolicy =
         ScrollPositionAlignmentPolicy.explicit,
   }) async {
@@ -289,7 +292,7 @@ class FushiFocusScroll {
     position.animateTo(
       target,
       duration: const Duration(milliseconds: 120),
-      curve: Curves.easeOutCubic,
+      curve: _kFocusScrollCurve,
     );
     return true;
   }
@@ -310,7 +313,7 @@ class FushiFocusScroll {
     position.animateTo(
       target,
       duration: const Duration(milliseconds: 200),
-      curve: Curves.easeOutCubic,
+      curve: _kFocusScrollCurve,
     );
     return true;
   }

@@ -26,7 +26,7 @@ import 'package:fushi/src/pages/implementations/interconnect_download_tasks_sect
 import 'package:fushi/src/pages/implementations/remote_download_tasks_section.dart';
 import 'package:fushi_engine/media/video/download/video_download_pipeline_service.dart';
 import 'package:fushi/src/models/app_model.dart';
-import 'package:fushi/src/models/default_subtab_preferences.dart';
+import 'package:fushi/src/pages/shared/default_subtab_preferences.dart';
 import 'package:fushi/src/models/module_id.dart';
 import 'package:fushi/src/models/store_compliance.dart';
 import 'package:fushi/src/ai/ai_media_acquisition_assistant.dart'

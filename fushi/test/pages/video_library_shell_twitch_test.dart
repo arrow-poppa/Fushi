@@ -9,7 +9,7 @@ import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/video_library_section.dart';
 import 'package:fushi/src/models/app_model.dart';
-import 'package:fushi/src/models/default_subtab_preferences.dart';
+import 'package:fushi/src/pages/shared/default_subtab_preferences.dart';
 import 'package:fushi/src/models/subtab_navigation_request.dart';
 import 'package:fushi/src/pages/implementations/video_library_shell.dart';
 import 'package:fushi_core/fushi_core.dart';

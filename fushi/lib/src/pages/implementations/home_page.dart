@@ -86,7 +86,7 @@ import 'package:fushi/src/media/video/stremio/stremio_gate.dart'
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart'
     show isTwitchSourcesAvailable;
 import 'package:fushi/src/media/video/video_library_section.dart';
-import 'package:fushi/src/models/default_subtab_preferences.dart';
+import 'package:fushi/src/pages/shared/default_subtab_preferences.dart';
 import 'package:fushi/src/models/store_compliance.dart';
 import 'package:fushi/src/pages/implementations/ai_video_acquisition_page.dart';
 import 'package:fushi/src/pages/implementations/game_stream_client_page.dart';

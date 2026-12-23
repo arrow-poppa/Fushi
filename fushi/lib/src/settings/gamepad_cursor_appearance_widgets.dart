@@ -9,6 +9,9 @@ import 'package:fushi/src/shortcuts/gamepad_cursor_settings.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_platform.dart'
     show isCupertinoPlatform;
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
+import 'package:fushi/src/utils/components/fushi_typography.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_feedback.dart'
+    show FushiTooltip;
 import 'package:fushi/src/utils/components/glass/fushi_glass_scope.dart'
     show fushiGlassFill;
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
@@ -172,7 +175,9 @@ class _GamepadCursorLivePreviewCardState
                         const SizedBox(width: 4),
                         Text(
                           widget.testClickLabel,
-                          style: const TextStyle(fontSize: 13),
+                          style: TextStyle(
+                            fontSize: context.fushiType.bodySmall.fontSize,
+                          ),
                         ),
                       ],
                     ),
@@ -306,7 +311,7 @@ class _PreviewHalfSurface extends StatelessWidget {
             child: Text(
               label,
               style: TextStyle(
-                fontSize: 11,
+                fontSize: context.fushiType.labelSmall.fontSize,
                 fontWeight: FontWeight.w500,
                 color: labelColor,
               ),
@@ -397,7 +402,7 @@ class _ColorPresetSwatchButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
     final String label = gamepadCursorColorLabel(preset);
-    return Tooltip(
+    return FushiTooltip(
       message: label,
       child: Semantics(
         button: true,

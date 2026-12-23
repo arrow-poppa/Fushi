@@ -2,7 +2,7 @@ import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/video_library_section.dart';
-import 'package:fushi/src/models/default_subtab_preferences.dart';
+import 'package:fushi/src/pages/shared/default_subtab_preferences.dart';
 import 'package:fushi/src/models/preference_keys.dart';
 import 'package:fushi/src/models/preferences_repository.dart';
 import 'package:fushi/src/pages/implementations/browse_page.dart'

@@ -48,7 +48,7 @@ import 'package:fushi/src/media/source_library/add_local_folder_source.dart';
 import 'package:fushi/src/media/source_library/source_library_scanner.dart';
 import 'package:fushi/src/media/import/real_path_directory_picker.dart';
 import 'package:fushi/src/models/app_model.dart';
-import 'package:fushi/src/models/default_subtab_preferences.dart';
+import 'package:fushi/src/pages/shared/default_subtab_preferences.dart';
 import 'package:fushi/src/models/subtab_navigation_request.dart';
 import 'package:fushi/src/pages/implementations/music/music_album_page.dart';
 import 'package:fushi/src/pages/implementations/music/music_cd_detail.dart';

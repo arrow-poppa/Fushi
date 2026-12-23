@@ -278,7 +278,7 @@ jobs:
           lib/src/pages/implementations/game_shared.dart lib/src/pages/implementations/library_layout/apple/apple_library_layout.dart
           lib/src/pages/implementations/music/music_library_page.dart lib/src/media/video/video_library_section.dart
           lib/src/settings/settings_schema_services.dart lib/main.dart test/media/video/twitch test/design_preview/twitch_feed_preview.dart
-          lib/src/models/default_subtab_preferences.dart lib/src/settings/settings_schema_navigation.dart
+          lib/src/pages/shared/default_subtab_preferences.dart lib/src/settings/settings_schema_navigation.dart
           lib/src/pages/implementations/home_page.dart test/pages/video_library_shell_twitch_test.dart
       - name: Test multilingual lookup, moderation, replay and shell
         working-directory: fushi

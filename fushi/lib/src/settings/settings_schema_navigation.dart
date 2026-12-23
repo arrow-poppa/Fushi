@@ -12,7 +12,7 @@ import 'package:fushi/src/media/discovery/user_server_discovery_view.dart';
 import 'package:fushi/src/media/video/stremio/stremio_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/models/app_model.dart';
-import 'package:fushi/src/models/default_subtab_preferences.dart';
+import 'package:fushi/src/pages/shared/default_subtab_preferences.dart';
 import 'package:fushi/src/models/home_tab.dart';
 import 'package:fushi/src/models/module_id.dart';
 import 'package:fushi/src/models/store_compliance.dart';

@@ -492,6 +492,8 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
       subtitle: widget.title.isNotEmpty && widget.title != widget.channel
           ? widget.channel
           : null,
+      // Stacked below the header: a fixed player that must not be covered, and a
+      // chat that scrolls on its own, leave nothing to scroll under it.
       extendBodyBehindHeader: false,
       actions: <Widget>[
         if (chat != null)

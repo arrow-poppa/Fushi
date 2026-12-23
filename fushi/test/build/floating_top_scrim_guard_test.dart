@@ -283,6 +283,10 @@ void main() {
           'lib/src/pages/implementations/texthooker_page.dart': 1,
           // 标签选择：与弹层共用的面板，固定标题行 + 底部动作行。
           'lib/src/pages/implementations/tag_picker_page.dart': 1,
+          // Twitch's official player: a full-page WebView like the two above,
+          // with a chat that scrolls on its own. Nothing can scroll under the
+          // header, and the player must not be covered.
+          'lib/src/media/video/twitch/twitch_embed_player_page.dart': 1,
           // 配对扫码：相机取景定高画布。
           'lib/src/sync/sync_settings_schema/interconnect_link.part.dart': 1,
           // FushiToolScaffold 的现行页头形态：工具页正文是定高面板 / 自带滚动的

@@ -2,7 +2,7 @@
 
 ## 1. Repository Baseline and Toolchain Constraints
 
-* **Repository & Branch**: `arrow-poppa/Fushi`, branch `feat/twitch-native-client` branched from `feat/stremio-core-integration` at `ee785e72d5` (`ee785e72d5a873efc84e92d71164edc5de3950a0`). Sibling worktree path: `/home/kaio/Imagens/talking/fushii/fushi-wt/twitch`.
+* **Repository & Branch**: `arrow-poppa/Fushi`, branch `feat/twitch-personal-main` from `personal/main` at `9141da3680` (`9141da3680b42b1ffad52c977921c46aaf0372b8`). The client was first built on `feat/twitch-native-client` (from `feat/stremio-core-integration` at `ee785e72d5`) and merged into the new base in `f98341d9fe`; the base's own analyzer and test failures are listed in [twitch-test-baseline.md](twitch-test-baseline.md). Sibling worktree path: `/home/kaio/Imagens/talking/fushii/fushi-wt/twitch`.
 * **License**: `GPL-3.0-only` ([LICENSE](../LICENSE)) with Section 7 Additional Terms ([ADDITIONAL_TERMS.md](../ADDITIONAL_TERMS.md)). Third-party dependencies with their own compatible licenses remain under their respective licenses, and native crate third-party attributions are indexed under `fushi/assets/licenses/native/` via [native_licenses.dart](../fushi/tool/native_licenses.dart).
 * **Toolchains**:
   * CI pins **Flutter `3.50.0`** (`.github/workflows/main.yml`, `.github/workflows/native-stremio.yml`, `.github/workflows/android-arm64-artifact.yml`), root workspace Dart SDK `>=3.8.0 <4.0.0`, and pure-Dart FFI package constraint `>=3.10.0 <4.0.0`.

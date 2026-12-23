@@ -112,13 +112,18 @@ node scripts/decisions.mjs show <id>
   - 迁移：已存 `automatic` / `proxyPreset` 且选过服务器 → 代理（该服务器）；没选过 → `twitch`；`customEndpoint`、`officialPlayer` 不变；缺失或未知值 → `twitch`。
   - 不变：匿名请求（不发送 OAuth token / cookie / 用户标识）、诚实 User-Agent、不跟随重定向、`integrity_required` 直接回退不做绕过、GraphQL 只在 `gql.rs`、预设主机只在 `twitch_proxy_presets.dart`、iOS 合规门。
   - 已知残留：播放中改视频源时，正在播的流保持到下一次解析；若自定义端点还中转媒体，这期间仍会向它取数据（内置代理只提供 master playlist）。
-- **Twitch 直连「用我的 Twitch 账号观看」（订阅 / Turbo 频道无广告，可选）** — 来源：用户请求 2026-12-22 Round 5（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，经架构评审转述）；拍板结果：**做（`do`），已批准、尚未开工**（当前任务与 APK 之后、经架构评审放行才开始；此前不为它预留任何钩子或参数）。
+- **Twitch 直连「用我的 Twitch 账号观看」（订阅 / Turbo 频道无广告，可选）** — 来源：用户请求 2026-12-22 Round 5（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，经架构评审转述）；拍板结果：**做（`do`）**，已批准，**现已暂停**。
+  - 进度（2026-12-22）：只做完原生核心，提交在旧分支 `feat/twitch-native-client`（设计 `43617c18c6`、核心 `a224d7c67b`、进度记录 `82f4e065a9`），**没有合入 `feat/twitch-personal-main`**；包、应用、设置与界面、日志脱敏、Dart 守卫和功能说明都未做。换基线后暂停，其余部分等架构评审给出移植约定。
   - 功能：Twitch 直连视频源下的可选项，让订阅的频道（或 Turbo 账号）播放不带广告。
   - 现有登录做不到的原因：`gql.twitch.tv` 对本应用自己的 Client ID 返回 HTTP 400 `The "Client-ID" header is invalid`（与随便编的 id 一样；架构评审 2026-12-22 匿名实测），只接受 Twitch 自家 id，所以需要 twitch.tv 网页会话。「认证请求对订阅者无广告」出自第三方项目 StreamNook 的源码（PolyForm Noncommercial，与 GPL-3.0 不兼容，不得复制其代码、文字或常量），**未经我们验证**，只有用户手机能确认。
   - 规则：默认关闭，附明确警告（该会话等同于在浏览器里登录 twitch.tv，Twitch 不向其他应用提供此能力）。用户在 WebView 里的 Twitch 真实登录页登录，不注入脚本、不读取表单、不改 User-Agent；登录完成后只读取 twitch.tv 的会话 cookie，随后把 twitch.tv 的 cookie 从共享 WebView 容器删除，官方嵌入保持登出。单独一条安全存储，绝不进偏好、备份、同步、导出、日志、诊断或错误文本。只发给 `gql.twitch.tv` 换播放 token（以及 Twitch 自家 validate 接口核对账号归属），绝不发给代理、自定义端点、usher、Helix、CDN 或嵌入。关闭功能、登出或收到 401 即删除。失败或 `integrity_required` 回退匿名请求并给一句简短提示，不做任何完整性 token 生成。
-  - 不启用关注（follow）功能；关注维持现状，等它自己的拍板。
-- **Twitch 频道页「关注 / 取关」要不要在应用内完成** — 来源：架构评审转述的第三方信息（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，2026-12-22）；拍板结果：**待拍**（架构评审正在问用户；在此之前按现状）。
+  - 不启用关注（follow）功能；关注维持现状（见下一条，用户已拍）。
+- **Twitch 频道页「关注 / 取关」要不要在应用内完成** — 来源：架构评审转述的第三方信息（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，2026-12-22）；拍板结果：**选 A，暂时保持现状**（`choice:A`；用户 2026-12-22，经架构评审转述；用户以后提出时可重开）。
   - 现状：Helix 没有关注 / 取关接口。频道页按钮写明「Follow on Twitch」/「Following on Twitch」，点了打开 `https://www.twitch.tv/<频道>`；两种文案取哪个仍经 Helix（`user:read:follows`）读取。应用内不发任何关注请求。
   - 已实测（架构评审 2026-12-22 匿名）：`gql.twitch.tv` 对本应用自己的 Client ID 返回 HTTP 400（`The "Client-ID" header is invalid`），现有登录在该接口上用不了。
   - 第三方项目 StreamNook 源码的说法（**未经我们验证**）：它用 Twitch 官方 Android 应用的 Client ID 另做一次设备码登录来关注（据称该客户端不被要求完整性 token），另在隐藏的 twitch.tv 页面里为网页端生成完整性 token。两种做法都是把应用冒充成 Twitch 自家客户端。StreamNook 是 PolyForm Noncommercial，与本仓库 GPL-3.0 不兼容，不得复制其代码、文字或常量。
-  - 要拍：A. 保持现状，关注在 Twitch 上做（建议）；B. 做应用内关注，接受以 Twitch 自家应用身份另登录一次（需另立凭据规则；账号与服务条款风险，Twitch 随时可改）。
+  - 已拍：A. 保持现状，关注在 Twitch 上做：频道页按钮文案和打开频道页的行为都不变，不做应用内关注，不做第二次登录。未选的 B：做应用内关注，接受以 Twitch 自家应用身份另登录一次（需另立凭据规则；账号与服务条款风险，Twitch 随时可改）。
+- **Twitch 客户端换到新基线 `personal/main`** — 来源：用户请求 2026-12-22（经架构评审转述）；拍板结果：**做（`do`）**。
+  - 新分支 `feat/twitch-personal-main` 从 `personal/main`（`9141da3680`）分出，`git merge --no-ff` 合入旧分支的 `58c5866a2e`（合并提交 `f98341d9fe`），之后的改动只提交到新分支；旧分支保留不动。
+  - 基线本身编不出 Android（缺三个快捷方式图标，已在新分支补上），且自带分析与测试失败，清单见 [twitch-test-baseline.md](../twitch-test-baseline.md)。
+  - Stremio 的三棵目录树（`native/fushi_stremio`、`packages/fushi_stremio`、`fushi/lib/src/media/video/stremio`）与基线保持一致。

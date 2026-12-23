@@ -24,7 +24,7 @@ place the CI results are recorded. The safety contract of the boundary itself is
 | `native/fushi_twitch/src/chat.rs` | **rlib-only** typed poll: `HubEvent`, `TypedPollOutput`, `EventHub::poll_typed`, `EventHub::new_unclamped`, and the shared `HubState::drain` both `poll` and `poll_typed` now run through. No new dependency, no new export. |
 | `native/fushi_twitch/bench_compare/` | A standalone Cargo workspace (own `[workspace]`, own CI-generated `Cargo.lock`): `ftw_bench` (criterion + `rust_microbench`), `transport_common`, `transport_a`, `transport_b`, `transport_b2`, `transport_c_frb`; and `dart/`, a standalone Dart package (not a member of the repository pub workspace) with the comparison harness. |
 | `packages/fushi_twitch/tool/bench_bridge.dart` | The production-path baseline (only `package:ffi`, already a dependency). |
-| `.github/workflows/twitch-benchmarks.yml` | `workflow_dispatch` (Layer 1 + Layer 2 Stage 2 matrix) and path-scoped `push` on `feat/twitch-native-client` (Stage 1 compilation, `verify`, and `stress` gates with `require_c=true`); pins `cargo-expand 1.0.130`. |
+| `.github/workflows/twitch-benchmarks.yml` | `workflow_dispatch` (Layer 1 + Layer 2 Stage 2 matrix) and path-scoped `push` on `feat/twitch-native-client` and `feat/twitch-personal-main` (Stage 1 compilation, `verify`, and `stress` gates with `require_c=true`); pins `cargo-expand 1.0.130`. |
 
 **Zero production contamination.** Not modified: `native/fushi_twitch/Cargo.toml`, `Cargo.lock`,
 `packages/fushi_twitch/pubspec.yaml`, the root `pubspec.yaml` and `pubspec.lock`,

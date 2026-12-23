@@ -5,6 +5,7 @@ import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/diagnostics/video_chat_load.dart';
 import 'package:fushi/src/diagnostics/video_diag_log.dart';
 import 'package:fushi/src/focus/fushi_focus_scroll.dart';
+import 'package:fushi/src/media/video/live_chat_name_color.dart';
 import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_sidebar_gamepad_host.dart';
@@ -250,6 +251,10 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   VideoSidebarGamepadController? get _effectiveGamepadController =>
       widget.gamepadController ?? VideoSidebarGamepadHost.maybeOf(context);
   VideoSidebarGamepadController? _attachedGamepadController;
+
+  /// The panel's background at the last build, for the sender colours.
+  late Color _surface;
+  Color _nameColor(int argb) => LiveChatNameColor.on(_surface, argb);
 
   /// 上次 build 用的「显示条数 / 高亮起点」：位置每 tick 都推，只在它们变了才重建。
   int _lastShownCount = -1;
@@ -502,6 +507,10 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     final ({int shown, int currentStart}) key = _layoutKey();
     _lastShownCount = key.shown;
     _lastCurrentStart = key.currentStart;
+    _surface = VideoSubtitleJumpPanel.columnSurfaceColor(
+      context,
+      colorScheme: cs,
+    );
     return Material(
       type: MaterialType.transparency,
       child: Container(
@@ -510,10 +519,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
           top: widget.safeAreaInsets.top,
           right: widget.safeAreaInsets.right,
         ),
-        color: VideoSubtitleJumpPanel.columnSurfaceColor(
-          context,
-          colorScheme: cs,
-        ),
+        color: _surface,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
@@ -953,7 +959,9 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
               if (name.isNotEmpty)
                 TextSpan(
                   text: name,
-                  style: argb == null ? null : TextStyle(color: Color(argb)),
+                  style: argb == null
+                      ? null
+                      : TextStyle(color: _nameColor(argb)),
                 ),
               if (name.isNotEmpty && amount != null) const TextSpan(text: ' '),
               if (amount != null)
@@ -1011,7 +1019,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                     text: m.author,
                     style: rich?.authorArgb == null
                         ? null
-                        : TextStyle(color: Color(rich!.authorArgb!)),
+                        : TextStyle(color: _nameColor(rich!.authorArgb!)),
                   ),
                 if (widget.showAuthor && m.author.isNotEmpty && amount != null)
                   const TextSpan(text: '  '),

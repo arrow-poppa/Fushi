@@ -294,7 +294,8 @@ final class TwitchWebSignIn {
     }
     _signingIn = true;
     try {
-      return lastResult = await _alone(() => _run(host));
+      final TwitchWebSignInResult result = await _alone(() => _run(host));
+      return lastResult = result;
     } finally {
       _signingIn = false;
     }

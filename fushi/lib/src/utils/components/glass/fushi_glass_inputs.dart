@@ -272,6 +272,28 @@ class FushiOutlinedFieldBorder extends OutlineInputBorder {
   );
 }
 
+/// The border of a message composer: a filled capsule with no outline at rest.
+/// A field asks for it with `border: const FushiPillFieldBorder()` and gets the
+/// search field's shell in both design systems (MD3: full radius, no indicator
+/// line, primary when focused; Apple: the 36 / 28 high capsule), without the
+/// magnifier that makes a field a search field. E-ink keeps its outlined box.
+class FushiPillFieldBorder extends OutlineInputBorder {
+  const FushiPillFieldBorder({
+    super.borderSide,
+    super.borderRadius = const BorderRadius.all(Radius.circular(999)),
+  });
+
+  @override
+  FushiPillFieldBorder copyWith({
+    BorderSide? borderSide,
+    BorderRadius? borderRadius,
+    double? gapPadding,
+  }) => FushiPillFieldBorder(
+    borderSide: borderSide ?? this.borderSide,
+    borderRadius: borderRadius ?? this.borderRadius,
+  );
+}
+
 /// M3E 文本框状态层：悬停在填充色上叠 8% onSurface（M3 hover state layer）。
 const double kFushiFieldHoverStateOpacity = 0.08;
 
@@ -300,10 +322,12 @@ InputDecoration? fushiMd3FieldDecoration(
   }
   final ColorScheme cs = Theme.of(context).colorScheme;
   final bool search = _isSearchDecoration(decoration);
+  final bool capsule = search || border is FushiPillFieldBorder;
   // M3 filled text field：只有上两角圆（extra-small 4），下沿是活动指示线
   // （静止 1dp onSurfaceVariant、聚焦 2dp primary、错误 error）。搜索框是 M3
-  // search bar（另一种组件），保持全圆胶囊、无指示线。
-  final BorderRadius radius = search
+  // search bar（另一种组件），保持全圆胶囊、无指示线；[FushiPillFieldBorder]
+  // 与它同形。
+  final BorderRadius radius = capsule
       ? const BorderRadius.all(Radius.circular(999))
       : FushiM3eShape.textFieldRadius;
   // 彩色色块里的字段（[FushiFieldFillScope]）：静止指示线 / 标题 / 尾部图标取
@@ -326,7 +350,7 @@ InputDecoration? fushiMd3FieldDecoration(
     final BorderSide side = color == null
         ? BorderSide.none
         : BorderSide(color: color, width: width);
-    if (search) {
+    if (capsule) {
       return OutlineInputBorder(borderRadius: radius, borderSide: side);
     }
     // 带标题的走非 outline 布局（标题浮在填充块内顶端）；不带标题的保留
@@ -340,8 +364,14 @@ InputDecoration? fushiMd3FieldDecoration(
     );
   }
 
+  const EdgeInsets capsulePadding = EdgeInsets.symmetric(
+    horizontal: 16,
+    vertical: 10,
+  );
   final EdgeInsetsGeometry? padding = search
-      ? const EdgeInsets.symmetric(horizontal: 16, vertical: 10)
+      ? capsulePadding
+      : capsule
+      ? decoration.contentPadding ?? capsulePadding
       : (labelled
             ? fushiFilledLabelContentPadding(context, decoration)
             : decoration.contentPadding);
@@ -353,13 +383,13 @@ InputDecoration? fushiMd3FieldDecoration(
     hoverColor:
         decoration.hoverColor ??
         cs.onSurface.withValues(alpha: kFushiFieldHoverStateOpacity),
-    border: search ? outline() : outline(quiet, 1),
-    enabledBorder: search ? outline() : outline(quiet, 1),
-    disabledBorder: search
+    border: capsule ? outline() : outline(quiet, 1),
+    enabledBorder: capsule ? outline() : outline(quiet, 1),
+    disabledBorder: capsule
         ? outline()
         : outline(cs.onSurface.withValues(alpha: 0.38), 1),
     focusedBorder: outline(cs.primary, 2),
-    errorBorder: outline(cs.error, search ? 1.5 : 1),
+    errorBorder: outline(cs.error, capsule ? 1.5 : 1),
     focusedErrorBorder: outline(cs.error, 2),
     labelStyle:
         decoration.labelStyle ??
@@ -1424,6 +1454,7 @@ class _GlassTextFieldViewState extends State<_GlassTextFieldView> {
         rowScope != null &&
         decoration != null &&
         !_isSearchDecoration(decoration) &&
+        decoration.border is! FushiPillFieldBorder &&
         !_c.expands;
     // 数值字段（字号、像素、秒数这类）在表单行里是 SwiftUI `LabeledContent` /
     // macOS 27 设置的写法：左标题、右侧一枚右对齐的窄框，单位与重置钮排在框外。
@@ -1468,6 +1499,9 @@ class _GlassTextFieldViewState extends State<_GlassTextFieldView> {
 
     final bool dense = decoration.isDense ?? false;
     final bool search = _isSearchDecoration(decoration);
+    // A composer has the search field's shell, not its magnifier.
+    final bool capsuleShell =
+        search || decoration.border is FushiPillFieldBorder;
     // iOS 档页面顶部的独立搜索栏（44 高，见 [kFushiAppleSearchBarHeight]）。
     final bool largeSearch =
         search && !desktop && FushiAppleLargeSearchScope.of(context);
@@ -1518,7 +1552,7 @@ class _GlassTextFieldViewState extends State<_GlassTextFieldView> {
         ? 28 * macScale
         : (largeSearch ? kFushiAppleSearchBarHeight : 36);
     Widget? suffixIcon = iconSlot(decoration.suffixIcon);
-    if (search && suffixIcon != null && _c.maxLines == 1) {
+    if (capsuleShell && suffixIcon != null && _c.maxLines == 1) {
       suffixIcon = _CappedHeightBox(
         height: searchHeight - 8,
         child: suffixIcon,
@@ -1570,7 +1604,7 @@ class _GlassTextFieldViewState extends State<_GlassTextFieldView> {
     // 不随玻璃画质档变化。调用方显式 filled + fillColor 时尊重它。
     final EdgeInsetsGeometry padding =
         decoration.contentPadding ??
-        (search
+        (capsuleShell
             ? EdgeInsets.symmetric(
                 horizontal: desktop
                     ? 8 * macScale
@@ -1590,9 +1624,9 @@ class _GlassTextFieldViewState extends State<_GlassTextFieldView> {
     final Color? customFill = (decoration.filled ?? false)
         ? decoration.fillColor
         : null;
-    final bool capsule = search && !multiline;
+    final bool capsule = capsuleShell && !multiline;
     final bool dark = theme.colorScheme.brightness == Brightness.dark;
-    final bool macField = desktop && !search;
+    final bool macField = desktop && !capsuleShell;
     final Color fill = customFill != null && customFill.a > 0
         ? customFill
         : (macField

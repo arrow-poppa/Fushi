@@ -260,15 +260,21 @@ class _TwitchWebSignInPageState extends State<TwitchWebSignInPage>
   bool _notYet = false;
   bool _closing = false;
 
+  /// The window is on [address]: the header says its host, and the cookies of
+  /// that host count.
+  void _arrived(Uri? address) {
+    final String host = address?.host ?? '';
+    if (host.isEmpty) return;
+    widget.cookies.visited(host);
+    if (host != _host) setState(() => _host = host);
+  }
+
   @override
   void moved(Uri? address) {
     if (!mounted || _closing || address == null || address.host.isEmpty) return;
-    widget.cookies.visited(address.host);
-    setState(() {
-      _host = address.host;
-      // As text: the plugin's address type is only equal to its own kind.
-      if ('$address' != '$_failedAt') _failedAt = null;
-    });
+    _arrived(address);
+    // As text: the plugin's address type is only equal to its own kind.
+    if ('$address' != '$_failedAt') setState(() => _failedAt = null);
     // Twitch signs in without loading another page.
     unawaited(_look());
   }
@@ -276,6 +282,8 @@ class _TwitchWebSignInPageState extends State<TwitchWebSignInPage>
   @override
   void loaded(Uri? address) {
     if (!mounted || _closing) return;
+    // A redirect can end here without a move to its last host.
+    _arrived(address);
     if (_failedAt == null) setState(() => _everLoaded = true);
     unawaited(_look());
   }

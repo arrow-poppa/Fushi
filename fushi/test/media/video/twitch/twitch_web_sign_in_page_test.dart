@@ -19,12 +19,16 @@ final class _Jar implements TwitchWebCookieJar {
   bool signedIn = false;
   bool broken = false;
 
+  /// The hosts whose cookies were asked for.
+  final Set<String> asked = <String>{};
+
   @override
   bool get oneHostHasNoDomain => true;
 
   @override
   Future<List<TwitchWebCookie>> list(Uri address) async {
     if (broken) throw StateError('no store');
+    asked.add(address.host);
     return <TwitchWebCookie>[
       if (signedIn) (name: 'auth-token', domain: '.twitch.tv', path: '/'),
     ];
@@ -125,6 +129,12 @@ void main() {
     rig.events.moved(_passport);
     await tester.pumpAndSettle();
     expect(shown(), 'passport.twitch.tv');
+
+    // A redirect that only reports its end.
+    rig.events.loaded(Uri.parse('https://verify.twitch.tv/check'));
+    await tester.pumpAndSettle();
+    expect(shown(), 'verify.twitch.tv');
+    expect(rig.jar.asked, contains('verify.twitch.tv'));
 
     // The end of a host says whose it is, so a long one is not cut.
     final double line = tester.getSize(find.byKey(_host)).height;

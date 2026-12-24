@@ -294,6 +294,12 @@ class FushiPillFieldBorder extends OutlineInputBorder {
   );
 }
 
+/// Whether a field is drawn as a capsule with its text centred in it: a search
+/// field, or a composer that asks for it with [FushiPillFieldBorder].
+bool _isCapsuleDecoration(InputDecoration decoration) =>
+    _isSearchDecoration(decoration) ||
+    decoration.border is FushiPillFieldBorder;
+
 /// M3E 文本框状态层：悬停在填充色上叠 8% onSurface（M3 hover state layer）。
 const double kFushiFieldHoverStateOpacity = 0.08;
 
@@ -332,7 +338,7 @@ InputDecoration? fushiMd3FieldDecoration(
   }
   final ColorScheme cs = Theme.of(context).colorScheme;
   final bool search = _isSearchDecoration(decoration);
-  final bool capsule = search || border is FushiPillFieldBorder;
+  final bool capsule = _isCapsuleDecoration(decoration);
   // M3 filled text field：只有上两角圆（extra-small 4），下沿是活动指示线
   // （静止 1dp onSurfaceVariant、聚焦 2dp primary、错误 error）。搜索框是 M3
   // search bar（另一种组件），保持全圆胶囊、无指示线；[FushiPillFieldBorder]
@@ -1049,7 +1055,7 @@ class FushiTextFieldControl extends StatelessWidget
             textAlignVertical ??
             (maxLines == 1 &&
                     decoration != null &&
-                    _isSearchDecoration(decoration!)
+                    _isCapsuleDecoration(decoration!)
                 ? TextAlignVertical.center
                 : null),
         textDirection: textDirection,
@@ -1463,8 +1469,7 @@ class _GlassTextFieldViewState extends State<_GlassTextFieldView> {
     final bool formRow =
         rowScope != null &&
         decoration != null &&
-        !_isSearchDecoration(decoration) &&
-        decoration.border is! FushiPillFieldBorder &&
+        !_isCapsuleDecoration(decoration) &&
         !_c.expands;
     // 数值字段（字号、像素、秒数这类）在表单行里是 SwiftUI `LabeledContent` /
     // macOS 27 设置的写法：左标题、右侧一枚右对齐的窄框，单位与重置钮排在框外。
@@ -1510,8 +1515,7 @@ class _GlassTextFieldViewState extends State<_GlassTextFieldView> {
     final bool dense = decoration.isDense ?? false;
     final bool search = _isSearchDecoration(decoration);
     // A composer has the search field's shell, not its magnifier.
-    final bool capsuleShell =
-        search || decoration.border is FushiPillFieldBorder;
+    final bool capsuleShell = _isCapsuleDecoration(decoration);
     // iOS 档页面顶部的独立搜索栏（44 高，见 [kFushiAppleSearchBarHeight]）。
     final bool largeSearch =
         search && !desktop && FushiAppleLargeSearchScope.of(context);
@@ -2129,7 +2133,7 @@ class FushiTextFormFieldControl extends StatelessWidget
             textAlignVertical ??
             (maxLines == 1 &&
                     decoration != null &&
-                    _isSearchDecoration(decoration!)
+                    _isCapsuleDecoration(decoration!)
                 ? TextAlignVertical.center
                 : null),
         autofocus: autofocus,

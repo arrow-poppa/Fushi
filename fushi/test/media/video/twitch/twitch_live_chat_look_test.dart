@@ -501,9 +501,21 @@ void main() {
             // The capsule of a search field, without its magnifier.
             expect(find.byIcon(CupertinoIcons.search), findsNothing);
           } else {
-            final InputDecoration decoration = tester
-                .widget<InputDecorator>(find.byType(InputDecorator))
-                .decoration;
+            final Finder capsuleBox = find.byType(InputDecorator);
+            final InputDecorator decorator = tester.widget<InputDecorator>(
+              capsuleBox,
+            );
+            // Centred next to the 48 high send button, like a search field.
+            expect(decorator.textAlignVertical, TextAlignVertical.center);
+            final Rect box = tester.getRect(capsuleBox);
+            final Rect hint = tester.getRect(
+              find.text(t.video_live_chat_input_hint),
+            );
+            expect(
+              (hint.center.dy - box.center.dy).abs(),
+              lessThanOrEqualTo(1.5),
+            );
+            final InputDecoration decoration = decorator.decoration;
             expect(decoration.filled, isTrue);
             expect(
               decoration.fillColor,

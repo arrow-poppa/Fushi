@@ -1048,7 +1048,10 @@ class AnotherPopupPart {
           'rows, author names and the panel title are sized from the chat '
           'font size the video page hands in (14 x _videoUiScale), the same '
           'video-subsystem content class as the sibling subtitle jump panel; '
-          'controls use shared Fushi* buttons.',
+          'controls use shared Fushi* buttons. Realtime chat in a dark theme '
+          'sits on colorScheme.surfaceContainerLowest, the tone of the video '
+          'area next to it (#0E0E10 under TwitchThemeScope); the file handles '
+          'the Apple branch, so that role is not a hit and needs no token.',
       'lib/src/pages/implementations/video_fushi/live_chat.part.dart':
           'Live chat panel wiring: the only fontSize: is the chat content size '
           '(14 x _videoUiScale) handed to the allowlisted live chat panel -- '

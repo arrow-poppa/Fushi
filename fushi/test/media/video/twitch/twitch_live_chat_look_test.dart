@@ -88,18 +88,19 @@ TwitchChatEntry _entry({
   offsetMs,
 );
 
-ThemeData _theme(Brightness brightness, {bool glass = false}) =>
-    buildFushiThemeData(
-      scheme: ColorScheme.fromSeed(
-        seedColor: Colors.teal,
-        brightness: brightness,
-      ),
-      textTheme: brightness == Brightness.dark
-          ? Typography.material2021().white
-          : Typography.material2021().black,
-      glass: glass ? FushiGlassMaterial.premium : FushiGlassMaterial.off,
-      glassDesign: glass,
-    );
+ThemeData _theme(
+  Brightness brightness, {
+  bool glass = false,
+  bool eink = false,
+}) => buildFushiThemeData(
+  scheme: ColorScheme.fromSeed(seedColor: Colors.teal, brightness: brightness),
+  textTheme: brightness == Brightness.dark
+      ? Typography.material2021().white
+      : Typography.material2021().black,
+  glass: glass ? FushiGlassMaterial.premium : FushiGlassMaterial.off,
+  glassDesign: glass,
+  eink: eink,
+);
 
 Future<void> _pumpPanel(
   WidgetTester tester,
@@ -399,7 +400,8 @@ void main() {
     Future<_Chat> pump(
       WidgetTester tester, {
       required Brightness brightness,
-      required bool glass,
+      bool glass = false,
+      bool eink = false,
     }) async {
       tester.view.physicalSize = const Size(360, 800);
       tester.view.devicePixelRatio = 1;
@@ -410,7 +412,7 @@ void main() {
       addTearDown(chat.dispose);
       await tester.pumpWidget(
         MaterialApp(
-          theme: _theme(brightness, glass: glass),
+          theme: _theme(brightness, glass: glass, eink: eink),
           home: FushiGlassScope(
             child: Scaffold(
               body: Builder(
@@ -433,6 +435,43 @@ void main() {
       await tester.pumpAndSettle();
       return chat;
     }
+
+    testWidgets('keeps the outlined box of e-ink in every state', (
+      WidgetTester tester,
+    ) async {
+      final _Chat chat = await pump(
+        tester,
+        brightness: Brightness.light,
+        eink: true,
+      );
+      final InputBorder box = Theme.of(
+        tester.element(field),
+      ).inputDecorationTheme.enabledBorder!;
+      void expectBox() {
+        // A disabled or failed field has no border of its own here and takes
+        // the plain one.
+        final InputDecoration decoration = tester
+            .widget<InputDecorator>(find.byType(InputDecorator))
+            .decoration;
+        expect(decoration.enabledBorder, box);
+        expect(decoration.disabledBorder, isNull);
+        expect(decoration.errorBorder, isNull);
+        expect(decoration.border, box);
+      }
+
+      expectBox();
+      await tester.enterText(field, 'hello');
+      await tester.pump();
+      await tester.tap(send);
+      await tester.pump();
+      expect(tester.widget<FushiTextFieldControl>(field).enabled, isFalse);
+      expectBox();
+      chat.pending!.complete(false);
+      await tester.pumpAndSettle();
+      expect(find.text(t.video_live_chat_send_failed), findsOneWidget);
+      expectBox();
+      expect(tester.takeException(), isNull);
+    });
 
     for (final Brightness brightness in Brightness.values) {
       for (final bool glass in <bool>[false, true]) {

@@ -309,7 +309,17 @@ InputDecoration? fushiMd3FieldDecoration(
   BuildContext context,
   InputDecoration? decoration,
 ) {
-  if (decoration == null || isEinkTheme(context)) return decoration;
+  if (decoration == null) return null;
+  if (isEinkTheme(context)) {
+    // The e-ink theme has no border of its own for a disabled or failed field:
+    // those states take [InputDecoration.border], which must then be the
+    // theme's box like the others and not the capsule.
+    return decoration.border is FushiPillFieldBorder
+        ? decoration.copyWith(
+            border: Theme.of(context).inputDecorationTheme.border,
+          )
+        : decoration;
+  }
   final InputBorder? border = decoration.border;
   if (border == InputBorder.none) return decoration;
   if (border is FushiOutlinedFieldBorder) {

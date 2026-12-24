@@ -337,9 +337,10 @@ extension _VideoLiveChat on _VideoFushiPageState {
       open: visible && chat != null,
       width: panelWidth + panelSafeInsets.right,
       content: content,
-      gapColor: VideoSubtitleJumpPanel.columnSurfaceColor(
+      gapColor: VideoLiveChatPanel.surfaceColor(
         context,
         colorScheme: cs,
+        realtime: chat?.realtime ?? false,
       ),
       duration: fushiMotionDuration(context, FushiMotion.short),
       curve: FushiMotion.standard,

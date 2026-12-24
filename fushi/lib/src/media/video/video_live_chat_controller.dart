@@ -116,5 +116,8 @@ abstract interface class RichLiveChatEntry implements LiveChatEntry {
 
   /// Whether messages may be missing just before this one.
   bool get followsGap;
+
+  /// When the message was received, or null if the source does not say.
+  DateTime? get receivedAt;
   Iterable<({String text, bool emphasized})> get runs;
 }

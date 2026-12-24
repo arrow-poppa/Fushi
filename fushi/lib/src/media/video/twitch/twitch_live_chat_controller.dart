@@ -18,6 +18,8 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
 
   final NormalizedChatMessage original;
   @override
+  DateTime? get receivedAt => original.receivedAt;
+  @override
   final bool followsGap;
 
   /// This message, marked as the first one after messages were lost. Entries

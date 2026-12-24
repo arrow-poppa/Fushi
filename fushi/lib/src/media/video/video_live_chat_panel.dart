@@ -29,6 +29,14 @@ const int kVideoLiveChatCurrentWindowMs = 5000;
 /// 列表离底部（最新消息）超过这么远就算用户在往回翻：停止跟随、冻结列表。
 const double _kFollowBreakPx = 48;
 
+/// The clock time of a live message, `HH:MM` on a 24 hour clock in the device's
+/// time zone.
+String liveChatClockTime(DateTime at) {
+  final DateTime local = at.toLocal();
+  return '${local.hour.toString().padLeft(2, '0')}:'
+      '${local.minute.toString().padLeft(2, '0')}';
+}
+
 /// 命中聊天栏某条消息的某个字符（查词浮层 dismiss barrier 用，同字幕列表 BUG-874）。
 typedef LiveChatHit = ({
   LiveChatEntry message,
@@ -134,6 +142,21 @@ class VideoLiveChatPanel extends StatefulWidget {
 
   final double fontSize;
   final String? fontFamily;
+
+  /// The panel's background, for the panel and for what has to look like part of
+  /// it, such as the strip a side panel uncovers while it closes. A live chat in
+  /// a dark theme is as dark as the theme goes, close to the video beside it;
+  /// everything else keeps the colour of the subtitle list.
+  static Color surfaceColor(
+    BuildContext context, {
+    required ColorScheme colorScheme,
+    required bool realtime,
+  }) => realtime && colorScheme.brightness == Brightness.dark
+      ? colorScheme.surfaceContainerLowest
+      : VideoSubtitleJumpPanel.columnSurfaceColor(
+          context,
+          colorScheme: colorScheme,
+        );
 
   @override
   State<VideoLiveChatPanel> createState() => _VideoLiveChatPanelState();
@@ -481,7 +504,8 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       final SubtitleListCharHit? hit = subtitleListCharHitFromParagraph(
         ro,
         message.text,
-        // A live line starts with the sender's name; the message ends it.
+        // A live line starts with the time and the sender's name; the message
+        // ends it.
         textStart:
             ro.text.toPlainText(includeSemanticsLabels: false).length -
             message.text.length,
@@ -507,9 +531,10 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     final ({int shown, int currentStart}) key = _layoutKey();
     _lastShownCount = key.shown;
     _lastCurrentStart = key.currentStart;
-    _surface = VideoSubtitleJumpPanel.columnSurfaceColor(
+    _surface = VideoLiveChatPanel.surfaceColor(
       context,
       colorScheme: cs,
+      realtime: widget.chat.realtime,
     );
     return Material(
       type: MaterialType.transparency,
@@ -539,37 +564,46 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                 ],
               ),
             ),
-            if (widget.chat.canSend)
-              Padding(
-                padding: EdgeInsets.fromLTRB(
-                  8,
-                  4,
-                  8,
-                  4 + widget.safeAreaInsets.bottom,
-                ),
-                child: FushiTextFieldControl(
-                  controller: _draft,
-                  enabled: !widget.chat.sending,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => _send(),
-                  decoration: InputDecoration(
-                    hintText: t.video_live_chat_input_hint,
-                    errorText: widget.chat.sendFailed
-                        ? t.video_live_chat_send_failed
-                        : null,
-                    suffixIcon: FushiIconButtonControl(
-                      tooltip: t.send,
-                      icon: const FushiIcon(FushiIcons.arrowUp),
-                      onPressed: _send,
-                    ),
-                  ),
-                ),
-              ),
+            if (widget.chat.canSend) ...<Widget>[
+              const FushiDividerControl(height: 1),
+              _buildComposer(cs),
+            ],
           ],
         ),
       ),
     );
   }
+
+  /// The bar to write from: one filled capsule with the send button inside. The
+  /// button lights up once there is something to send.
+  Widget _buildComposer(ColorScheme cs) => Padding(
+    padding: EdgeInsets.fromLTRB(8, 4, 8, 4 + widget.safeAreaInsets.bottom),
+    child: FushiTextFieldControl(
+      controller: _draft,
+      enabled: !widget.chat.sending,
+      textInputAction: TextInputAction.send,
+      onSubmitted: (_) => _send(),
+      decoration: InputDecoration(
+        border: const FushiPillFieldBorder(),
+        hintText: t.video_live_chat_input_hint,
+        errorText: widget.chat.sendFailed
+            ? t.video_live_chat_send_failed
+            : null,
+        suffixIcon: ValueListenableBuilder<TextEditingValue>(
+          valueListenable: _draft,
+          builder: (BuildContext _, TextEditingValue draft, Widget? _) =>
+              FushiIconButtonControl(
+                tooltip: t.send,
+                icon: const FushiIcon(FushiIcons.arrowUp),
+                color: cs.primary,
+                onPressed: widget.chat.sending || draft.text.trim().isEmpty
+                    ? null
+                    : _send,
+              ),
+        ),
+      ),
+    ),
+  );
 
   /// What the list has to keep clear at the bottom: nothing when the composer
   /// is there, which takes the inset itself.
@@ -938,8 +972,9 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     );
   }
 
-  /// A live chat line as Twitch draws it, "name: message" in one paragraph and
-  /// no time. A badge has no text form, so none is shown until it has an image.
+  /// A live chat line as Twitch draws it, "20:25 name: message" in one paragraph.
+  /// The time is left out when the source does not say it. A badge has no text
+  /// form, so none is shown until it has an image.
   Widget _buildLiveLine(
     ColorScheme cs,
     LiveChatEntry m,
@@ -975,9 +1010,28 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
               ),
             ],
           );
+    final DateTime? receivedAt = rich?.receivedAt;
+    // Both are text before the message, never part of what is looked up.
+    final TextSpan? leading = receivedAt == null
+        ? sender
+        : TextSpan(
+            children: <InlineSpan>[
+              TextSpan(
+                text: '${liveChatClockTime(receivedAt)} ',
+                style: TextStyle(
+                  color: secondary,
+                  fontSize: widget.fontSize - 2,
+                  fontFeatures: const <FontFeature>[
+                    FontFeature.tabularFigures(),
+                  ],
+                ),
+              ),
+              ?sender,
+            ],
+          );
     final Widget line = m.text.isEmpty
-        ? Text.rich(sender ?? const TextSpan(), style: style)
-        : _buildMessageText(cs, m, rich, style, textKey, leading: sender);
+        ? Text.rich(leading ?? const TextSpan(), style: style)
+        : _buildMessageText(cs, m, rich, style, textKey, leading: leading);
     if (rich == null || rich.reply.isEmpty) return line;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

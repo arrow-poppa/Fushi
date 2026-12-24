@@ -1,0 +1,536 @@
+/// What a live chat looks like: the clock time before each message, the dark
+/// background, and the composer. A replay keeps its own look.
+library;
+
+import 'dart:async';
+
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
+import 'package:flutter/rendering.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/i18n/strings.g.dart';
+import 'package:fushi/src/media/video/live_chat_lookup.dart';
+import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
+import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
+import 'package:fushi/src/media/video/video_live_chat_panel.dart';
+import 'package:fushi/src/media/video/video_orientation_policy.dart';
+import 'package:fushi/src/media/video/video_portrait_layout.dart';
+import 'package:fushi/src/media/video/video_subtitle_jump_panel.dart'
+    show VideoSubtitleJumpPanel, formatCueTimestamp;
+import 'package:fushi/src/models/theme_notifier.dart';
+import 'package:fushi/src/utils/adaptive/adaptive_platform.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_inputs.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_scope.dart';
+import 'package:fushi_twitch/fushi_twitch.dart';
+import 'package:material_ui/material_ui.dart';
+
+/// A chat that shows the given messages, live or replayed.
+final class _Chat extends VideoLiveChatController {
+  _Chat(this.messages, {this.realtime = true, this.canSend = false});
+
+  @override
+  final List<LiveChatEntry> messages;
+  @override
+  final bool realtime;
+  @override
+  final bool canSend;
+  @override
+  final ValueNotifier<int?> position = ValueNotifier<int?>(100000);
+
+  @override
+  String get videoId => 'twitch:live:look';
+  @override
+  LiveChatStatus get status => LiveChatStatus.ready;
+  @override
+  bool get probeFailed => false;
+  @override
+  int get positionMs => 100000;
+
+  final List<String> sent = <String>[];
+
+  /// The last send, answered by the test.
+  Completer<bool>? pending;
+  @override
+  Future<bool> send(String text) {
+    sent.add(text);
+    return (pending = Completer<bool>()).future;
+  }
+
+  @override
+  void attachViewer() {}
+  @override
+  void detachViewer() {}
+  @override
+  void retry() {}
+
+  @override
+  void dispose() {
+    position.dispose();
+    super.dispose();
+  }
+}
+
+TwitchChatEntry _entry({
+  String text = 'hello',
+  String name = 'mika',
+  String? color,
+  DateTime? receivedAt,
+  int offsetMs = 0,
+}) => TwitchChatEntry(
+  NormalizedChatMessage.fromJson(<String, dynamic>{
+    'id': 'm',
+    'text': text,
+    'displayName': name,
+    'color': ?color,
+    'receivedAtMs': ?receivedAt?.millisecondsSinceEpoch,
+  }),
+  offsetMs,
+);
+
+ThemeData _theme(Brightness brightness, {bool glass = false}) =>
+    buildFushiThemeData(
+      scheme: ColorScheme.fromSeed(
+        seedColor: Colors.teal,
+        brightness: brightness,
+      ),
+      textTheme: brightness == Brightness.dark
+          ? Typography.material2021().white
+          : Typography.material2021().black,
+      glass: glass ? FushiGlassMaterial.premium : FushiGlassMaterial.off,
+      glassDesign: glass,
+    );
+
+Future<void> _pumpPanel(
+  WidgetTester tester,
+  _Chat chat, {
+  ThemeData? theme,
+  double width = 360,
+  bool showAuthor = true,
+  VideoLiveChatHitTester? hitTester,
+  void Function(LiveChatLookup?)? onResult,
+}) async {
+  addTearDown(chat.dispose);
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: theme ?? _theme(Brightness.dark),
+      home: Scaffold(
+        body: Builder(
+          builder: (BuildContext context) => VideoLiveChatPanel(
+            chat: chat,
+            width: width,
+            colorScheme: Theme.of(context).colorScheme,
+            showAuthor: showAuthor,
+            hitTester: hitTester,
+            onLookup: (LiveChatEntry message, int index, Rect _) =>
+                onResult?.call(LiveChatLookup.at(message.text, index)),
+            onSelection: (LiveChatEntry message, int start, int end, Rect _) =>
+                onResult?.call(
+                  LiveChatLookup.at(message.text, start, end: end),
+                ),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+RenderParagraph _paragraph(WidgetTester tester, String line) =>
+    tester.renderObject<RenderParagraph>(
+      find.byWidgetPredicate(
+        (Widget w) => w is RichText && w.text.toPlainText() == line,
+      ),
+    );
+
+/// The style given to the span of [root] that is exactly [text].
+TextStyle? _styleOf(InlineSpan root, String text) {
+  TextStyle? style;
+  root.visitChildren((InlineSpan span) {
+    if (span is! TextSpan || span.text != text) return true;
+    style = span.style;
+    return false;
+  });
+  return style;
+}
+
+/// The colours the panel was given.
+ColorScheme _schemeOf(WidgetTester tester) => tester
+    .widget<VideoLiveChatPanel>(find.byType(VideoLiveChatPanel))
+    .colorScheme;
+
+/// The colour the panel paints behind its messages.
+Color _painted(WidgetTester tester) => tester
+    .widget<Container>(
+      find
+          .descendant(
+            of: find.byType(VideoLiveChatPanel),
+            matching: find.byWidgetPredicate(
+              (Widget w) => w is Container && w.color != null,
+            ),
+          )
+          .first,
+    )
+    .color!;
+
+double _contrast(Color a, Color b) {
+  final double la = a.computeLuminance() + 0.05;
+  final double lb = b.computeLuminance() + 0.05;
+  return la > lb ? la / lb : lb / la;
+}
+
+void main() {
+  group('the time of a live message', () {
+    test('is the hour and minute of the device, on a 24 hour clock', () {
+      expect(liveChatClockTime(DateTime(2026, 1, 2, 9, 5)), '09:05');
+      expect(liveChatClockTime(DateTime(2026, 1, 2, 20, 25)), '20:25');
+      expect(liveChatClockTime(DateTime(2026, 1, 2)), '00:00');
+      // The core reports UTC.
+      expect(liveChatClockTime(DateTime(2026, 1, 2, 9, 5).toUtc()), '09:05');
+    });
+
+    testWidgets('comes before the name, small and quiet', (
+      WidgetTester tester,
+    ) async {
+      await _pumpPanel(
+        tester,
+        _Chat(<LiveChatEntry>[
+          _entry(receivedAt: DateTime(2026, 1, 2, 20, 25)),
+        ]),
+      );
+      final InlineSpan line = _paragraph(tester, '20:25 mika: hello').text;
+      final TextStyle time = _styleOf(line, '20:25 ')!;
+      expect(time.color, _schemeOf(tester).onSurfaceVariant);
+      expect(time.fontSize, 12);
+      expect(time.fontWeight, isNull);
+      expect(time.fontFeatures, contains(const FontFeature.tabularFigures()));
+    });
+
+    testWidgets('stays when names are hidden or there is no text', (
+      WidgetTester tester,
+    ) async {
+      final DateTime at = DateTime(2026, 1, 2, 20, 25);
+      await _pumpPanel(
+        tester,
+        _Chat(<LiveChatEntry>[_entry(receivedAt: at)]),
+        showAuthor: false,
+      );
+      expect(_paragraph(tester, '20:25 hello').attached, isTrue);
+      await _pumpPanel(
+        tester,
+        _Chat(<LiveChatEntry>[_entry(text: '', receivedAt: at)]),
+      );
+      expect(_paragraph(tester, '20:25 mika: ').attached, isTrue);
+    });
+
+    testWidgets('is left out when the source does not say it', (
+      WidgetTester tester,
+    ) async {
+      await _pumpPanel(tester, _Chat(<LiveChatEntry>[_entry()]));
+      expect(_paragraph(tester, 'mika: hello').attached, isTrue);
+    });
+
+    testWidgets('does not replace the video time of a replay', (
+      WidgetTester tester,
+    ) async {
+      await _pumpPanel(
+        tester,
+        _Chat(<LiveChatEntry>[
+          _entry(receivedAt: DateTime(2026, 1, 2, 20, 25), offsetMs: 61000),
+        ], realtime: false),
+      );
+      expect(find.text(formatCueTimestamp(61000)), findsOneWidget);
+      expect(find.textContaining('20:25', findRichText: true), findsNothing);
+      expect(_paragraph(tester, 'hello').attached, isTrue);
+    });
+
+    testWidgets('is not part of what is looked up, on any line of a message', (
+      WidgetTester tester,
+    ) async {
+      // Surrogate pairs in the name and in the message, which wraps.
+      const String name = '𝓜ika';
+      const String text = '👍🏽 give up привет';
+      const String line = '09:05 $name: $text';
+      final VideoLiveChatHitTester hits = VideoLiveChatHitTester();
+      LiveChatLookup? result;
+      await _pumpPanel(
+        tester,
+        _Chat(<LiveChatEntry>[
+          _entry(
+            text: text,
+            name: name,
+            receivedAt: DateTime(2026, 1, 2, 9, 5),
+          ),
+        ]),
+        width: 320,
+        hitTester: hits,
+        onResult: (LiveChatLookup? value) => result = value,
+      );
+      final RenderParagraph paragraph = _paragraph(tester, line);
+      Offset center(int i) => paragraph.localToGlobal(
+        paragraph
+            .getBoxesForSelection(
+              TextSelection(baseOffset: i, extentOffset: i + 1),
+            )
+            .first
+            .toRect()
+            .center,
+      );
+
+      // Its upper half, out of reach of the line below.
+      final Offset time = center(1).translate(0, -4);
+      expect(hits.hitTest(time, exactOnly: true), isNull);
+      await tester.tapAt(time);
+      await tester.pumpAndSettle();
+      expect(result, isNull);
+
+      final Offset wrapped = center(line.indexOf('в'));
+      expect(wrapped.dy, greaterThan(time.dy + 10));
+      expect(
+        hits.hitTest(wrapped, exactOnly: true)?.graphemeIndex,
+        text.substring(0, text.indexOf('в')).characters.length,
+      );
+      await tester.tapAt(wrapped);
+      await tester.pumpAndSettle();
+      expect(result?.term, 'привет');
+
+      final TestGesture drag = await tester.startGesture(
+        center(line.indexOf('give')),
+      );
+      await tester.pump(const Duration(milliseconds: 650));
+      await drag.moveTo(center(line.indexOf('up') + 1));
+      await tester.pump();
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(result?.term, 'give up');
+      expect(result?.sentence, text);
+      expect(result?.utf16Start, text.indexOf('give'));
+    });
+  });
+
+  group('the background of a live chat', () {
+    testWidgets('is the darkest of a dark theme, and names read on it', (
+      WidgetTester tester,
+    ) async {
+      const Color blue = Color(0xFF0000FF);
+      await _pumpPanel(
+        tester,
+        _Chat(<LiveChatEntry>[_entry(color: '#0000FF')]),
+      );
+      final ColorScheme scheme = _schemeOf(tester);
+      final Color painted = _painted(tester);
+      expect(painted, scheme.surfaceContainerLowest);
+      expect(
+        painted.computeLuminance(),
+        lessThan(scheme.surfaceContainer.computeLuminance()),
+      );
+
+      final Color name = _styleOf(
+        _paragraph(tester, 'mika: hello').text,
+        'mika',
+      )!.color!;
+      expect(_contrast(blue, painted), lessThan(4.5));
+      expect(_contrast(name, painted), greaterThanOrEqualTo(4.5));
+    });
+
+    testWidgets('is Twitch\'s own dark under the Twitch theme', (
+      WidgetTester tester,
+    ) async {
+      final _Chat chat = _Chat(<LiveChatEntry>[_entry()]);
+      addTearDown(chat.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _theme(Brightness.dark),
+          home: Scaffold(
+            body: TwitchThemeScope(
+              child: Builder(
+                builder: (BuildContext context) => VideoLiveChatPanel(
+                  chat: chat,
+                  width: 360,
+                  colorScheme: Theme.of(context).colorScheme,
+                  onLookup: (_, _, _) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(_painted(tester), TwitchPalette.dark.background);
+    });
+
+    for (final (String what, Brightness brightness, bool realtime)
+        in <(String, Brightness, bool)>[
+          ('a light theme', Brightness.light, true),
+          ('a replay', Brightness.dark, false),
+        ]) {
+      testWidgets('is the subtitle list\'s in $what', (
+        WidgetTester tester,
+      ) async {
+        await _pumpPanel(
+          tester,
+          _Chat(<LiveChatEntry>[_entry()], realtime: realtime),
+          theme: _theme(brightness),
+        );
+        final BuildContext context = tester.element(
+          find.byType(VideoLiveChatPanel),
+        );
+        expect(
+          _painted(tester),
+          VideoSubtitleJumpPanel.columnSurfaceColor(
+            context,
+            colorScheme: Theme.of(context).colorScheme,
+          ),
+        );
+      });
+    }
+  });
+
+  group('the composer', () {
+    final Finder field = find.byType(FushiTextFieldControl);
+    final Finder send = find.descendant(
+      of: field,
+      matching: find.byType(FushiIconButtonControl),
+    );
+    bool canPress(WidgetTester tester) =>
+        tester.widget<FushiIconButtonControl>(send).onPressed != null;
+
+    /// The portrait live layout on a narrow phone.
+    Future<_Chat> pump(
+      WidgetTester tester, {
+      required Brightness brightness,
+      required bool glass,
+    }) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final _Chat chat = _Chat(<LiveChatEntry>[
+        _entry(receivedAt: DateTime(2026, 1, 2, 20, 25)),
+      ], canSend: true);
+      addTearDown(chat.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _theme(brightness, glass: glass),
+          home: FushiGlassScope(
+            child: Scaffold(
+              body: Builder(
+                builder: (BuildContext context) => VideoPortraitLayout(
+                  kind: VideoPortraitLayoutKind.stacked,
+                  video: const ColoredBox(color: Colors.black),
+                  pane: (EdgeInsets insets) => VideoLiveChatPanel(
+                    chat: chat,
+                    width: 360,
+                    colorScheme: Theme.of(context).colorScheme,
+                    safeAreaInsets: EdgeInsets.only(bottom: insets.bottom),
+                    onLookup: (_, _, _) {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      return chat;
+    }
+
+    for (final Brightness brightness in Brightness.values) {
+      for (final bool glass in <bool>[false, true]) {
+        final String look = '${brightness.name} ${glass ? 'Apple' : 'MD3'}';
+
+        testWidgets('is a filled capsule on a narrow phone, $look', (
+          WidgetTester tester,
+        ) async {
+          await pump(tester, brightness: brightness, glass: glass);
+          if (glass) {
+            final Finder shell = find.descendant(
+              of: field,
+              matching: find.byType(AnimatedContainer),
+            );
+            final BoxDecoration box =
+                tester
+                        .widgetList<AnimatedContainer>(shell)
+                        .firstWhere(
+                          (AnimatedContainer c) =>
+                              c.foregroundDecoration != null,
+                        )
+                        .decoration!
+                    as BoxDecoration;
+            expect(box.borderRadius, BorderRadius.circular(18));
+            expect(box.border, isNull);
+            expect(box.color!.a, greaterThan(0));
+            // The capsule of a search field, without its magnifier.
+            expect(find.byIcon(CupertinoIcons.search), findsNothing);
+          } else {
+            final InputDecoration decoration = tester
+                .widget<InputDecorator>(find.byType(InputDecorator))
+                .decoration;
+            expect(decoration.filled, isTrue);
+            expect(
+              decoration.fillColor,
+              _schemeOf(tester).surfaceContainerHigh,
+            );
+            for (final InputBorder? border in <InputBorder?>[
+              decoration.enabledBorder,
+              decoration.disabledBorder,
+            ]) {
+              final OutlineInputBorder capsule = border! as OutlineInputBorder;
+              expect(capsule.borderRadius, BorderRadius.circular(999));
+              expect(capsule.borderSide, BorderSide.none);
+            }
+          }
+          final Rect bar = tester.getRect(field);
+          expect(bar.left, greaterThanOrEqualTo(0));
+          expect(bar.right, lessThanOrEqualTo(360));
+          expect(bar.height, lessThanOrEqualTo(56));
+          expect(find.text(t.video_live_chat_input_hint), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        });
+
+        testWidgets('sends, waits and says when it failed, $look', (
+          WidgetTester tester,
+        ) async {
+          final _Chat chat = await pump(
+            tester,
+            brightness: brightness,
+            glass: glass,
+          );
+          expect(canPress(tester), isFalse);
+          await tester.enterText(field, '   ');
+          await tester.pump();
+          expect(canPress(tester), isFalse);
+          await tester.enterText(field, 'hello');
+          await tester.pump();
+          expect(canPress(tester), isTrue);
+
+          await tester.tap(send);
+          await tester.pump();
+          expect(chat.sent, <String>['hello']);
+          expect(tester.widget<FushiTextFieldControl>(field).enabled, isFalse);
+          expect(canPress(tester), isFalse);
+
+          chat.pending!.complete(false);
+          await tester.pumpAndSettle();
+          expect(find.text(t.video_live_chat_send_failed), findsOneWidget);
+          expect(chat.draft, 'hello');
+          expect(canPress(tester), isTrue);
+          expect(
+            tester.getRect(find.text(t.video_live_chat_send_failed)).bottom,
+            lessThanOrEqualTo(800),
+          );
+          expect(tester.takeException(), isNull);
+
+          await tester.tap(send);
+          await tester.pump();
+          chat.pending!.complete(true);
+          await tester.pumpAndSettle();
+          expect(chat.sent, <String>['hello', 'hello']);
+          expect(chat.draft, isEmpty);
+          expect(canPress(tester), isFalse);
+          expect(find.text(t.video_live_chat_send_failed), findsNothing);
+          expect(tester.takeException(), isNull);
+        });
+      }
+    }
+  });
+}

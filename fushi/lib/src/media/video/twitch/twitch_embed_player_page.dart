@@ -547,7 +547,11 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
                     width: chatWidth + padding.right,
                     duration: fushiMotionDuration(context, FushiMotion.short),
                     curve: FushiMotion.standard,
-                    gapColor: theme.colorScheme.surfaceContainerLow,
+                    gapColor: VideoLiveChatPanel.surfaceColor(
+                      context,
+                      colorScheme: theme.colorScheme,
+                      realtime: chat.realtime,
+                    ),
                     content: playerColumn,
                     builder: (BuildContext _) => _buildChatPanel(
                       context,

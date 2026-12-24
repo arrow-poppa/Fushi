@@ -192,11 +192,18 @@ void main() {
         'cdn-perfprod.com',
       ];
       const String presetRegistryFile = 'twitch_proxy_presets.dart';
+      // The web sign-in names Twitch's sign-in host only to delete the
+      // browser's cookies of it. It makes no request.
+      const String cookieCleanUpFile = 'twitch_web_sign_in.dart';
+      const String cookieCleanUpHost = 'id.twitch';
       final List<String> offenders = <String>[];
       for (final File file in allTwitchFiles()) {
         final String name = file.uri.pathSegments.last;
         final String code = maskComments(file.readAsStringSync()).toLowerCase();
         for (final String needle in globallyForbidden) {
+          if (name == cookieCleanUpFile && needle == cookieCleanUpHost) {
+            continue;
+          }
           if (code.contains(needle)) offenders.add('${file.path}: $needle');
         }
         if (name != presetRegistryFile) {

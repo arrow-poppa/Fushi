@@ -687,6 +687,11 @@ interface class TwitchClient {
       );
       _auth = restored;
       await _restoreWebSession();
+      // That waits for a vault and never throws, so a worker that died
+      // meanwhile has not stopped the start yet.
+      if (_bridge.state == BridgeLifecycleState.crashed) {
+        throw const TwitchException('worker_crashed');
+      }
       // Settles the event lane. Everything from here to `_ready` runs in one
       // synchronous step, so no ring of the doorbell can be handled before the
       // client is ready for it.
@@ -694,6 +699,7 @@ interface class TwitchClient {
       _ready = true;
       _restored = true;
     } catch (_) {
+      _webSession = null;
       await _bridge.close();
       _replaceBridge();
       rethrow;
@@ -894,10 +900,11 @@ interface class TwitchClient {
       final session = TwitchWebSession.fromJson(
         _asJson(await _call('web_session_link', {'token': token})),
       );
-      final sameAccount =
+      bool stillTheirs() =>
+          drops == _webDrops &&
           _auth.authenticated &&
           (_auth.userId.isEmpty || _auth.userId == session.userId);
-      if (drops != _webDrops || !sameAccount) {
+      if (!stillTheirs()) {
         await _clearCoreWebSession();
         throw const TwitchException('account_mismatch');
       }
@@ -909,10 +916,18 @@ interface class TwitchClient {
           'login': session.login,
         });
       } on TwitchException {
-        // Not stored, so not kept: the retry must delete, not write the token.
-        unawaited(web.store(null).catchError((_) {}));
-        await _clearCoreWebSession();
+        await _undoWebLink(web);
         rethrow;
+      }
+      // The vault takes its time, and neither the account nor the worker waits
+      // for it: a background poll can sign out, and the worker can die.
+      if (!stillTheirs()) {
+        await _undoWebLink(web);
+        throw const TwitchException('account_mismatch');
+      }
+      if (!_ready) {
+        await _undoWebLink(web);
+        throw const TwitchException('worker_crashed');
       }
       _webSession = session;
       return session;
@@ -929,6 +944,13 @@ interface class TwitchClient {
       await _web?.store(null);
     }
   });
+
+  /// Takes back a link that failed at or after the write to the vault. The
+  /// delete replaces a write still pending, so a retry never writes the token.
+  Future<void> _undoWebLink(_VaultSlot web) async {
+    unawaited(web.store(null).catchError((_) {}));
+    await _clearCoreWebSession();
+  }
 
   Future<void> _clearCoreWebSession() async {
     try {

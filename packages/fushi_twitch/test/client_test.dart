@@ -1516,6 +1516,81 @@ void main() {
       );
     });
 
+    test('signing out while a link is being stored keeps nothing', () async {
+      final rig = await _WebRig.start();
+      final mock = rig.twitch.mock;
+      mock.onSocket = (mock, conn) =>
+          conn.send(_welcome('sess-${mock.sockets.length}'));
+      final sessions = <ChatSessionEvent>[];
+      rig.client.chatSessions.listen(sessions.add);
+      await rig.client.joinChat('somechannel');
+      await _until(
+        () => sessions.any((e) => e.state == 'connected'),
+        reason: 'the chat to connect',
+      );
+
+      final gate = rig.web.writeGate = Completer<void>();
+      final link = _fails(rig.client.linkWebSession(_webToken));
+      await _until(() => rig.web.waiting, reason: 'the write to start');
+      // No command can run meanwhile. The chat reconnects by itself, and Twitch
+      // refuses the account and its refresh token.
+      rig.twitch.validAccess.clear();
+      rig.twitch.refreshFails = true;
+      unawaited(mock.sockets.single.socket.close());
+      await _until(
+        () => !rig.client.authenticated,
+        reason: 'the background sign-out',
+      );
+      gate.complete();
+
+      expect((await link).code, 'account_mismatch');
+      expect(rig.client.webSession, isNull);
+      await _until(() => rig.web.value == null, reason: 'the delete');
+      expect((await rig.resolve()).$2, [null]);
+    });
+
+    test('a worker that dies while a link is being stored keeps nothing, and '
+        'the next start is clean', () async {
+      final rig = await _WebRig.start();
+      final gate = rig.web.writeGate = Completer<void>();
+      final link = _fails(rig.client.linkWebSession(_webToken));
+      await _until(() => rig.web.waiting, reason: 'the write to start');
+      await rig.client.debugTerminateWorkerForTest();
+      gate.complete();
+
+      expect((await link).code, 'worker_crashed');
+      expect(rig.client.webSession, isNull);
+      await rig.client.initialize();
+      expect(rig.web.value, isNull);
+      expect(rig.client.authenticated, isTrue);
+      expect(rig.client.webSession, isNull);
+      expect((await rig.resolve()).$2, [null]);
+    });
+
+    test('a worker that dies while the session is read fails the start, and '
+        'the next one works', () async {
+      final rig = await _WebRig.start();
+      await rig.client.linkWebSession(_webToken);
+      await rig.client.debugTerminateWorkerForTest();
+
+      final gate = rig.web.readGate = Completer<void>();
+      final start = _fails(rig.client.initialize());
+      await _until(() => rig.web.waiting, reason: 'the read to start');
+      await rig.client.debugTerminateWorkerForTest();
+      gate.complete();
+
+      expect((await start).code, 'worker_crashed');
+      expect(rig.client.webSession, isNull);
+      expect(
+        rig.web.value,
+        isNotNull,
+        reason: 'a crash is no reason to drop it',
+      );
+      await rig.client.initialize();
+      expect(rig.client.webSession?.userId, '42');
+      expect((await rig.resolve()).$2, ['OAuth $_webToken']);
+    });
+
     test(
       'a stored session that is not the signed-in account\'s is deleted at start',
       () async {
@@ -2160,15 +2235,28 @@ final class _Vault implements TwitchVault {
   bool failWrites = false;
   final writes = <String?>[];
 
+  /// While set, a read or a write waits for it, and [waiting] says one does.
+  Completer<void>? readGate, writeGate;
+  bool waiting = false;
+
+  Future<void> _wait(Completer<void>? gate) async {
+    if (gate == null) return;
+    waiting = true;
+    await gate.future;
+    waiting = false;
+  }
+
   @override
   Future<String?> read() async {
     reads++;
+    await _wait(readGate);
     return value;
   }
 
   @override
   Future<void> write(String? next) async {
     if (failWrites) throw StateError('vault unavailable');
+    await _wait(writeGate);
     writes.add(next);
     value = next;
   }

@@ -29,6 +29,7 @@ const List<String> _hubFiles = <String>[
   'twitch_device_login.dart',
   'twitch_strings.dart',
   'twitch_theme.dart',
+  'twitch_web_sign_in.dart',
   'twitch_session_hub.dart',
 ];
 
@@ -52,6 +53,8 @@ const List<String> _hubImportPrefixes = <String>[
   'src/media/video/twitch/',
   'src/utils/',
   'src/models/store_compliance.dart',
+  // Names only; it imports nothing.
+  'src/models/preference_keys.dart',
 ];
 
 /// The Twitch front end (feed, player, chat) and the places that import the
@@ -89,6 +92,12 @@ const List<String> _bannedLiterals = <String>[
   'twitch_api',
   'twitch-irc',
 ];
+
+/// The web sign-in removes the browser's cookies of Twitch's sign-in host, so it
+/// names that host. It sends nothing there.
+const Map<String, String> _namedForItsCookies = <String, String>{
+  'twitch_web_sign_in.dart': 'id.twitch.tv',
+};
 
 /// Built-in opt-in third-party proxy preset domains are allowed strictly inside
 /// [_presetRegistryFile] per user decision 2026-12-22
@@ -278,6 +287,7 @@ void main() {
         final String name = _name(file);
         final String code = _code(file).toLowerCase();
         for (final String banned in _bannedLiterals) {
+          if (_namedForItsCookies[name] == banned) continue;
           expect(
             code.contains(banned),
             isFalse,

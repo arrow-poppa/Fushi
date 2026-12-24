@@ -113,7 +113,7 @@ node scripts/decisions.mjs show <id>
   - 不变：匿名请求（不发送 OAuth token / cookie / 用户标识）、诚实 User-Agent、不跟随重定向、`integrity_required` 直接回退不做绕过、GraphQL 只在 `gql.rs`、预设主机只在 `twitch_proxy_presets.dart`、iOS 合规门。
   - 已知残留：播放中改视频源时，正在播的流保持到下一次解析；若自定义端点还中转媒体，这期间仍会向它取数据（内置代理只提供 master playlist）。
 - **Twitch 直连「用我的 Twitch 账号观看」（订阅 / Turbo 频道无广告，可选）** — 来源：用户请求 2026-12-22 Round 5（fork `arrow-poppa/Fushi` 分支 `feat/twitch-native-client`，经架构评审转述）；拍板结果：**做（`do`）**，2026-12-22 放行开工，按下面的设计实施；APK 等架构评审看过 diff 后再出。
-  - 进度（2026-12-23）：原生核心（`a224d7c67b`：下面的 `auth.rs` / `web_session.rs` / `gql.rs` 部分，含 Rust 测试）已随 `82f4e065a9` 合入 `feat/twitch-personal-main`；包、应用、设置与界面、Dart 守卫和 `docs/twitch.md` 的功能说明正在按下面的设计实施，做完之前用户开不了这个功能。
+  - 进度（2026-12-23）：原生核心（`a224d7c67b`：下面的 `auth.rs` / `web_session.rs` / `gql.rs` 部分，含 Rust 测试）已随 `82f4e065a9` 合入 `feat/twitch-personal-main`；包 `fushi_twitch` 与 `TwitchSessionHub`（`f8c329e5a6`、`8cc3c15931`）、登录页与 cookie 清理已写好。设置项、播放提示、Dart 泄漏守卫和 `docs/twitch.md` 的功能说明还没做，做完之前用户开不了这个功能；日志脱敏已在这之前完成（`c974e41e74`）。
   - 功能：Twitch 直连视频源下的可选项，让订阅的频道（或 Turbo 账号）播放不带广告。
   - 现有登录做不到的原因：`gql.twitch.tv` 对本应用自己的 Client ID 返回 HTTP 400 `The "Client-ID" header is invalid`（与随便编的 id 一样；架构评审 2026-12-22 匿名实测），只接受 Twitch 自家 id，所以需要 twitch.tv 网页会话。「认证请求对订阅者无广告」出自第三方项目 StreamNook 的源码（PolyForm Noncommercial，与 GPL-3.0 不兼容，不得复制其代码、文字或常量），**未经我们验证**，只有用户手机能确认。
   - 规则：默认关闭，附明确警告（该会话等同于在浏览器里登录 twitch.tv，Twitch 不向其他应用提供此能力）。用户在 WebView 里的 Twitch 真实登录页登录，不注入脚本、不读取表单、不改 User-Agent；登录完成后只读取 twitch.tv 的会话 cookie，随后把 twitch.tv 的 cookie 从共享 WebView 容器删除，官方嵌入保持登出。单独一条安全存储，绝不进偏好、备份、同步、导出、日志、诊断或错误文本。只发给 `gql.twitch.tv` 换播放 token（以及 Twitch 自家 validate 接口核对账号归属），绝不发给代理、自定义端点、usher、Helix、CDN 或嵌入。关闭功能、登出或收到 401 即删除。失败或 `integrity_required` 回退匿名请求并给一句简短提示，不做任何完整性 token 生成。
@@ -122,9 +122,12 @@ node scripts/decisions.mjs show <id>
     - 核心 `auth.rs`：会话（`Secret` token、validate 得到的 `user_id` 与 login）和账号会话放在同一把锁里，登出、刷新失败清会话、换账号登录时一起丢弃；只在已登录且 `user_id` 相同时交出 token。新登录先整体重置账号会话，旧 `user_id` 不会与新 token 配对。
     - 核心 `web_session.rs`：记录格式与命令 `web_session_link`（经 `{oauth}/validate` 核对 `user_id`，不跟随重定向）、`web_session_restore`、`web_session_clear`；不进 `configure`，不可取消。token 只从 Dart 进核心，核心不回传；直连播放关闭时 `web_session_link` 返回 `authorization_required`（零请求），账号不符返回 `account_mismatch`；核心丢掉会话时，命令回复的信封带 `webSessionDropped`（`rejected` / `account` / `removed`）。
     - `gql.rs`：唯一发送处。`Authorization: OAuth`（标记 sensitive）只挂在换播放 token 的 GraphQL 请求上；带会话的整次尝试最多占 10 秒的一半，之后匿名尝试一次，不循环；匿名结果的 `recovery_metadata.warnings` 带 `web_session_rejected` 或 `web_session_failed:<错误码>`。
-    - 包 `fushi_twitch`（未实现）：第二个 vault，与账号记录共用同一套写入 / 重试实现。删除时机：核心回传清除、关闭功能、登出（即使核心调用失败）、账号记录清除或换人、启动时未登录或换人（离线启动不删）。
-    - 应用（未实现）：vault 键 `fushi.twitch.web_session.v1`（条目存在即开启，不另设偏好）；登录页 `twitch_web_sign_in_page.dart`；设置项在「播放」区，需先在 Fushi 登录 Twitch 账号；官方播放器下不能开始、仍可移除。
-  - 登录与 cookie（未实现）：现有 `InAppWebView` 打开 `https://www.twitch.tv/login`，主框架限 https 的 twitch.tv 主机，页头显示主机名，不设 UA、不注入脚本、不挂 handler；WebView 与 `CookieManager` 绑同一环境。打开前先清 twitch.tv cookie（不静默沿用已有登录）；页面加载事件与「完成」按钮读 `auth-token`（30 位字母数字，见 Streamlink 的 Twitch 文档），不用定时器；成功 / 取消 / 失败都在调用方 `finally` 里先停页面再清。逐个 cookie 带自身 domain / path 删除（Android 拿不到 domain 时补 `.twitch.tv`，苹果端绝不传空 domain），回读确认已删才链接。打开前置非机密标记 `twitch.web_sign_in_pending.v1`，进程中途被杀则下次启动清理。Linux 需系统装有 WPE WebKit。
+    - 包 `fushi_twitch`：第二个 vault，与账号记录共用同一套写入 / 重试实现。删除时机：核心回传清除、关闭功能、登出（即使核心调用失败）、账号记录清除或换人、启动时未登录或换人（离线启动不删）。
+    - 应用：vault 键 `fushi.twitch.web_session.v1`（条目存在即开启，不另设偏好）；登录步骤与 cookie 规则 `twitch_web_sign_in.dart`（不依赖插件，`TwitchSessionHub.webSignIn` 持有，一次只跑一个），登录页 `twitch_web_sign_in_page.dart`；设置项（未实现）在「播放」区，需先在 Fushi 登录 Twitch 账号；官方播放器下不能开始、仍可移除。
+  - 登录与 cookie：现有 `InAppWebView` 打开 `https://www.twitch.tv/login`，主框架限 https 的 twitch.tv 主机，页头显示主机名，不设 UA、不注入脚本、不挂 handler；WebView 与 `CookieManager` 绑同一环境。顺序：确认可用 → 清 twitch.tv cookie（不静默沿用已有登录）→ 置非机密标记 `twitch.web_sign_in_pending.v1`（设备本地，不进 Profile / 备份 / 同步）→ 开页 → 页面路由彻底消失后读 `auth-token` → 再清 → 撤标记 → 链接。页面加载 / 换址事件与「完成」按钮查 cookie，不用定时器。进程中途被杀时标记还在，下次启动清理。
+    - 删除：各端都只删「名字 + path + domain 完全对得上」的那一条，对不上也不报错。所以依次试：容器报的 domain、不带 domain（只有 Android 能这么指「仅本主机」的 cookie；苹果端不带 domain 会从容器里随便取一个站点的，绝不传）、主机名、`.twitch.tv`，每轮只删还列得出来的，最后以回读为准。
+    - 回读还有 `auth-token` → 报 `cookies_not_cleared`、不链接、标记保留；其余删不掉的只计数。苹果端按主机名后缀列 cookie（`itch.tv` 会混进 `twitch.tv`），列出后按 twitch.tv 主机再过滤，读会话也只认过滤后的那条。
+    - 每步各有错误码（`TwitchWebSignInStep` + code）。只清 cookie，不清 twitch.tv 的 localStorage。Linux 需系统装有 WPE WebKit。
   - 失败表：
 
     | 场景 | 结果 | 已存会话 |

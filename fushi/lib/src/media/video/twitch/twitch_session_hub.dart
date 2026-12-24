@@ -43,6 +43,7 @@ import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_proxy_presets.dart';
 import 'package:fushi/src/media/video/twitch/twitch_secure_vault.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_web_sign_in.dart';
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart';
 
@@ -312,7 +313,8 @@ class TwitchSessionHub extends ChangeNotifier {
            webSessionVaultFactory ??
            (() => FlutterSecureTwitchVault(key: kTwitchWebSessionVaultKey));
 
-  /// The app's single session. Created on first use, never at startup.
+  /// The app's single session. Created on first use; the start of the app only
+  /// uses [webSignIn], which needs none of the rest.
   static final TwitchSessionHub instance = TwitchSessionHub._();
 
   /// A separate hub with injected collaborators, for tests.
@@ -339,6 +341,10 @@ class TwitchSessionHub extends ChangeNotifier {
   final TwitchEndpointStore Function() _endpointsFactory;
   final TwitchVault Function() _credentialVaultFactory;
   final TwitchVault Function() _webSessionVaultFactory;
+
+  /// The sign-in on twitch.tv that [linkWebSession] gets its session from. One
+  /// for the app, because the browser's cookies are.
+  final TwitchWebSignIn webSignIn = TwitchWebSignIn();
 
   bool _webSessionRejected = false;
 

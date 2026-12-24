@@ -264,6 +264,8 @@ import 'package:fushi/src/media/video/external_video_ingest.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_web_sign_in_page.dart'
+    show finishInterruptedTwitchWebSignIn;
 import 'package:fushi/src/profile/extension_profile_adapter.dart';
 import 'package:fushi/src/profile/profile_view_model.dart';
 import 'package:fushi_core/fushi_core.dart'
@@ -1025,6 +1027,16 @@ void main([List<String> args = const <String>[]]) {
           }
         }),
       );
+
+      // Twitch 应用内登录中途被杀时，登录留在共享 WebView 里的 cookie 由这次启动清掉。
+      // 平时只读一条偏好；真要清时才碰 WebView，所以和下面的预热一样等首帧之后。
+      if (isTwitchSourcesAvailable) {
+        unawaited(
+          WidgetsBinding.instance.waitUntilFirstFrameRasterized.then(
+            (_) => finishInterruptedTwitchWebSignIn(appModel.database),
+          ),
+        );
+      }
 
       // ── 预热 WebView 引擎 ──────────────────────────────────────────────
       // 用户还在看主页/书架时就把冷启动成本吃掉：~500-1500ms。

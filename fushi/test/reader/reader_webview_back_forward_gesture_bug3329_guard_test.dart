@@ -50,6 +50,8 @@ void main() {
         '浏览器类页面（站点登录），历史对应真实网页跳转',
     'lib/src/pages/implementations/music/music_plugin_login.dart':
         '浏览器类页面（音乐插件网页登录），历史对应真实网页跳转',
+    'lib/src/media/video/twitch/twitch_web_sign_in_page.dart':
+        '浏览器类页面（twitch.tv 登录），历史对应真实网页跳转',
     'lib/src/media/novel/online/lnreader_runtime.dart': '无头运行时 WebView，不可见、无手势',
     // 这里只有共用的 appleMusicWebViewSettings()：MusicKit 桥是 HeadlessInAppWebView；
     // 登录页的桥页面只加载一次、无可见内容，Apple ID 弹窗是独立 windowId 的 WebView，

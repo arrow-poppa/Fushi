@@ -1685,3 +1685,9 @@ const Set<String> kCredentialPreferenceKeys = <String>{
 
 /// 偏好：牌组列表顶部是否提醒「还有旧 Lapis 笔记可迁到 Fushi 卡片」（缺省 = 提醒）。
 const String kSrsLapisMigrationReminderPrefKey = 'srs_lapis_migration_reminder';
+
+/// Twitch：应用内登录页开过、其 twitch.tv cookie 还没确认从共享 WebView 里清掉（JSON
+/// bool，缺失 = 否）。进程中途被杀时下次启动据此清理（`TwitchWebSignIn`）。描述的是**这台
+/// 设备**的 WebView：设备本地，不进 Profile 快照 / 备份 / 设置同步——切 Profile 时丢了它，
+/// 残留的登录就没人清了。
+const String kTwitchWebSignInPendingPrefKey = 'twitch.web_sign_in_pending.v1';

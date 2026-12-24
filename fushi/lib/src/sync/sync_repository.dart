@@ -8,6 +8,7 @@ import 'package:fushi/src/models/preference_keys.dart'
     show
         kAnkiSettingsPrefKey,
         kOnlineLibraryLedgerPrefKey,
+        kTwitchWebSignInPendingPrefKey,
         kWhatsNewCardDismissedVersionPrefKey,
         kWhatsNewSeenSeqPrefKey,
         kWhatsNewSeenVersionPrefKey,
@@ -2370,6 +2371,8 @@ class SyncRepository {
     // 电脑端「缓存其他应用的声音」：开着就常驻录这台机器的系统混音，是这台设备的
     // 录音许可，不能随备份 / 同步在别的设备上被替用户打开。
     PreferencesRepository.crossAppAudioCaptureDesktopKey,
+    // Twitch 应用内登录的「cookie 还没清」标记：说的是这台设备的 WebView。
+    kTwitchWebSignInPendingPrefKey,
   ];
 
   // ── Helpers ───────────────────────────────────────────────────────

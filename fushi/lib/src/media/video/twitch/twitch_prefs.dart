@@ -22,6 +22,8 @@ import 'package:flutter/foundation.dart';
 import 'package:fushi/src/media/video/twitch/twitch_endpoint_config.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
 import 'package:fushi/src/media/video/twitch/twitch_proxy_presets.dart';
+import 'package:fushi/src/models/preference_keys.dart'
+    show kTwitchWebSignInPendingPrefKey;
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart' show TwitchEventTransport;
 
@@ -610,6 +612,17 @@ class TwitchPrefsStore extends ChangeNotifier {
     notifyListeners();
     return _persist(storageKey, encoded);
   }
+
+  /// Whether a twitch.tv sign-in page was opened and its cookies are not known
+  /// to be removed yet. It is the browser's state, not a setting, so it is no
+  /// part of [TwitchPrefsData], and a write that fails is reported.
+  Future<bool> isWebSignInPending() async => decodeTwitchBool(
+    await _read(kTwitchWebSignInPendingPrefKey),
+    fallback: false,
+  );
+
+  Future<void> setWebSignInPending({required bool pending}) =>
+      _write(kTwitchWebSignInPendingPrefKey, encodeTwitchBool(pending));
 
   /// Writes after every earlier write, so the stored value is the last one set.
   Future<void> _persist(String storageKey, String encoded) {

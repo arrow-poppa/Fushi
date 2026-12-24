@@ -287,6 +287,9 @@ void main() {
           // with a chat that scrolls on its own. Nothing can scroll under the
           // header, and the player must not be covered.
           'lib/src/media/video/twitch/twitch_embed_player_page.dart': 1,
+          // Twitch's sign-in page: a full-page WebView under a fixed row with
+          // its host, which must stay visible.
+          'lib/src/media/video/twitch/twitch_web_sign_in_page.dart': 1,
           // 配对扫码：相机取景定高画布。
           'lib/src/sync/sync_settings_schema/interconnect_link.part.dart': 1,
           // FushiToolScaffold 的现行页头形态：工具页正文是定高面板 / 自带滚动的

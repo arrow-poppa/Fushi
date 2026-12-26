@@ -6,19 +6,35 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show SynchronousFuture;
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart' show FontLoader;
+import 'package:flutter/services.dart' show FontLoader, rootBundle;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/focus/fushi_focus_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
+import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart'
+    show TwitchPlayerChannelHeader;
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_tab.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/media/video/video_apple_chrome.dart';
+import 'package:fushi/src/media/video/video_chrome_colors.dart';
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
+import 'package:fushi/src/media/video/video_live_chat_panel.dart';
+import 'package:fushi/src/media/video/video_orientation_policy.dart';
+import 'package:fushi/src/media/video/video_portrait_layout.dart';
+import 'package:fushi/src/media/video/video_portrait_live_overlay.dart';
 import 'package:fushi/src/models/theme_notifier.dart';
+import 'package:fushi/src/utils/adaptive/adaptive_platform.dart';
 import 'package:fushi/src/utils/components/fushi_design_tokens.dart';
+import 'package:fushi/src/utils/components/fushi_typography.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_chips.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_scope.dart';
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
@@ -233,9 +249,15 @@ TwitchClip _previewClip(int i) {
   });
 }
 
-/// The app shell of a tab capture: the Fushi theme in [brightness] around
-/// [body], inside the boundary [key] that is captured.
-Widget _previewApp(Brightness brightness, Key key, Widget body) {
+/// The app shell of a capture: the Fushi theme in [brightness] around [body],
+/// inside the boundary [key] that is captured. [glass] is the Apple design at
+/// the glass quality the app starts with.
+Widget _previewApp(
+  Brightness brightness,
+  Key key,
+  Widget body, {
+  bool glass = false,
+}) {
   final scheme = buildFushiColorScheme(
     seedColor: kFushiDefaultSeed,
     brightness: brightness,
@@ -245,13 +267,20 @@ Widget _previewApp(Brightness brightness, Key key, Widget body) {
     theme: buildFushiThemeData(
       scheme: scheme,
       textTheme: FushiTypeScale.buildTextTheme(
-        const TextStyle(fontFamily: 'FeedPreview'),
+        const TextStyle(
+          fontFamily: 'FeedPreview',
+          fontFamilyFallback: ['FeedPreviewSymbols'],
+        ),
       ),
+      glass: glass ? FushiGlassMaterial.defaultTier : FushiGlassMaterial.off,
+      glassDesign: glass,
     ).copyWith(platform: TargetPlatform.android),
     home: RepaintBoundary(
       key: key,
-      child: FushiFocusRoot(
-        child: Scaffold(backgroundColor: scheme.surface, body: body),
+      child: FushiGlassScope(
+        child: FushiFocusRoot(
+          child: Scaffold(backgroundColor: scheme.surface, body: body),
+        ),
       ),
     ),
   );
@@ -338,6 +367,249 @@ Widget _clipsScene(Brightness brightness, Key key) => _previewApp(
     ),
   ),
 );
+
+// ── Portrait live chat ───────────────────────────────────────────────────
+
+/// What the chat of the capture says: seconds after 20:24, sender, colour,
+/// message, and who it answers.
+const List<(int, String, String?, String, String?)> _chatLines = [
+  (3, 'wanderlena', '#FF69B4', 'good evening from Porto', null),
+  (
+    7,
+    'Kieselstein_42',
+    '#1E90FF',
+    'the lights on that bridge look unreal tonight, is it always this quiet '
+        'on a weekday?',
+    null,
+  ),
+  (11, 'tomasz_k', '#9ACD32', 'first time here, love the vibe', null),
+  (16, 'nightowl_jo', '#0000FF', 'which camera are you using?', null),
+  (22, 'MiraLive', '#FF4500', 'that reflection PogChamp', null),
+  (
+    29,
+    'paulacozinha',
+    '#DAA520',
+    'I was there last December and the roasted almonds next to the church '
+        'were the best thing I ate all week',
+    null,
+  ),
+  (34, 'bergziege', null, 'servus zusammen', null),
+  (
+    41,
+    'cafecomlu',
+    '#8A2BE2',
+    '@nightowl_jo it is a small mirrorless with a 35mm lens, the setup is in '
+        'the panels below',
+    'nightowl_jo',
+  ),
+  (47, 'nightowl_jo', '#0000FF', 'oh nice, thank you!', null),
+  (52, 'old_harbour', '#2E8B57', 'turn left at the fountain LUL', null),
+  (
+    63,
+    'louetcie',
+    '#5F9EA0',
+    'the choir starts at nine in front of the town hall, you should make it '
+        'if you walk along the river',
+    null,
+  ),
+  (68, 'marcostudio', '#D2691E', 'listen to that accordion', null),
+  (74, 'snowy_pines', '#00FF7F', 'is it going to snow later?', null),
+  (
+    81,
+    'Kieselstein_42',
+    '#1E90FF',
+    'forecast says after midnight, just a few centimetres',
+    null,
+  ),
+  (88, 'wanderlena', '#FF69B4', 'cozy stream, thanks for taking us', null),
+];
+
+/// [text] the way the chat service sends it: mentions and emotes are pieces of
+/// their own.
+List<Map<String, String>> _chatFragments(String text) {
+  final fragments = <Map<String, String>>[];
+  text.splitMapJoin(
+    RegExp(r'@\w+|\b(?:LUL|PogChamp)\b'),
+    onMatch: (match) {
+      final piece = match[0]!;
+      fragments.add(
+        piece.startsWith('@')
+            ? {'type': 'mention', 'text': piece}
+            : {'type': 'emote', 'id': piece, 'name': piece},
+      );
+      return piece;
+    },
+    onNonMatch: (piece) {
+      if (piece.isNotEmpty) fragments.add({'type': 'text', 'text': piece});
+      return piece;
+    },
+  );
+  return fragments;
+}
+
+List<TwitchChatEntry> _chatEntries() => [
+  for (final (i, (second, name, color, text, answers)) in _chatLines.indexed)
+    TwitchChatEntry(
+      NormalizedChatMessage.fromJson({
+        'id': 'm$i',
+        'displayName': name,
+        'color': ?color,
+        'text': text,
+        'fragments': _chatFragments(text),
+        if (answers != null)
+          'reply': {'parentMessageId': 'm3', 'parentUserLogin': answers},
+        // The core reports UTC; the chat shows the time of the device.
+        'receivedAtMs': DateTime(
+          2026,
+          12,
+          22,
+          20,
+          24,
+          second,
+        ).millisecondsSinceEpoch,
+      }),
+      0,
+    ),
+];
+
+/// A connected live chat that stands still.
+final class _PreviewChat extends VideoLiveChatController {
+  @override
+  final List<LiveChatEntry> messages = _chatEntries();
+  @override
+  final ValueNotifier<int?> position = ValueNotifier<int?>(0);
+  @override
+  String get videoId => 'twitch:live:preview';
+  @override
+  LiveChatStatus get status => LiveChatStatus.ready;
+  @override
+  bool get probeFailed => false;
+  @override
+  int get positionMs => 0;
+  @override
+  bool get realtime => true;
+  @override
+  bool get canSend => true;
+  @override
+  int? get viewerCount => 32000;
+  @override
+  void attachViewer() {}
+  @override
+  void detachViewer() {}
+  @override
+  void retry() {}
+
+  @override
+  void dispose() {
+    position.dispose();
+    super.dispose();
+  }
+}
+
+VideoPortraitLiveAction _stripButton(String name, IconData icon) =>
+    (key: ValueKey('strip-$name'), icon: icon, tooltip: name, onPressed: () {});
+
+/// The whole phone screen of a live channel, put together as the player page
+/// does it: the video strip with its controls showing, the channel bar, the
+/// chat and the composer.
+Widget _portraitLiveScene(
+  Brightness brightness,
+  Key key,
+  _PreviewChat chat, {
+  required bool glass,
+}) => _previewApp(
+  brightness,
+  key,
+  Builder(
+    builder: (context) => VideoPortraitLayout(
+      kind: VideoPortraitLayoutKind.stacked,
+      videoAspectRatio: 16 / 9,
+      video: Stack(
+        fit: StackFit.expand,
+        children: [
+          TwitchThumbnail(source: (_, _) => _url(0, false)),
+          VideoPortraitLiveOverlay(
+            apple: videoAppleChrome(context),
+            back: _stripButton('Back', Icons.arrow_back),
+            actions: [
+              _stripButton('Quality', FushiIcons.highQuality),
+              _stripButton('Player settings', Icons.tune),
+            ],
+            fullscreen: _stripButton('Fullscreen', FushiIcons.fullscreen),
+            status: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const TwitchLiveBadge(),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    TwitchText.viewers(
+                      twitchFormatCompactCount(context, chat.viewerCount!),
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                      color: videoChromeNeutralForeground,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      pane: (insets) => LayoutBuilder(
+        builder: (context, box) => VideoLiveChatPanel(
+          chat: chat,
+          width: box.maxWidth,
+          colorScheme: Theme.of(context).colorScheme,
+          safeAreaInsets: EdgeInsets.only(bottom: insets.bottom),
+          fontSize: context.fushiType.bodyMedium.fontSize ?? 14,
+          fontFamily: 'FeedPreview',
+          headerBanner: TwitchThemeScope(
+            child: TwitchPlayerChannelHeader(
+              info: TwitchPlayerChannelInfo(
+                login: _data[0].$1,
+                displayName: _data[0].$1,
+                title: _data[0].$2,
+                category: _data[0].$3,
+                viewerCount: chat.viewerCount,
+                avatarUrl: _url(0, true),
+                isPartner: true,
+              ),
+              onTap: () {},
+            ),
+          ),
+          onLookup: (_, _, _) {},
+        ),
+      ),
+    ),
+  ),
+  glass: glass,
+);
+
+/// The fonts only the portrait capture needs: the player's Material icons,
+/// their Apple counterparts, and the arrow of a reply, which Roboto may lack.
+Future<void> _portraitFonts() async {
+  final root = Platform.environment['FLUTTER_ROOT']!;
+  await _fonts('MaterialIcons', [
+    '$root/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+  ]);
+  final apple = FontLoader('packages/cupertino_icons/CupertinoIcons')
+    ..addFont(
+      rootBundle.load('packages/cupertino_icons/assets/CupertinoIcons.ttf'),
+    );
+  await apple.load();
+  // The emoji font draws the arrow as a filled tile, but it is always here.
+  const plain = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+  const emoji =
+      '../third_party/m_extension_server/upstream_src/AndroidCompat/src/main/'
+      'resources/font/NotoSans/NotoEmoji-VariableFont_wght.ttf';
+  await _fonts('FeedPreviewSymbols', [
+    File(plain).existsSync() ? plain : emoji,
+  ]);
+}
 
 /// The network pictures the pumped scene asks for, with the number of the
 /// fixture each one stands for.
@@ -752,6 +1024,41 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
       await _capture(tester, key, 'clips-${brightness.name}');
     });
   }
+
+  group('Twitch portrait live chat', () {
+    setUpAll(_portraitFonts);
+
+    for (final (name, brightness, glass) in [
+      ('dark', Brightness.dark, false),
+      ('apple-dark', Brightness.dark, true),
+      ('light', Brightness.light, false),
+    ]) {
+      testWidgets(name, (tester) async {
+        tester.view.devicePixelRatio = 2;
+        tester.view.physicalSize = const Size(720, 1600);
+        // The status bar and the gesture bar, 24 and 16 high.
+        tester.view.padding = const FakeViewPadding(top: 48, bottom: 32);
+        addTearDown(tester.view.reset);
+        final chat = _PreviewChat();
+        addTearDown(chat.dispose);
+        const key = ValueKey('portrait-live-chat-capture');
+        await _pumpSeeded(
+          tester,
+          () => _portraitLiveScene(brightness, key, chat, glass: glass),
+        );
+        expect(find.text('LIVE'), findsOneWidget);
+        expect(find.text('32K viewers'), findsOneWidget);
+        expect(find.text(t.video_live_chat_input_hint), findsOneWidget);
+        expect(find.textContaining('20:25', findRichText: true), findsWidgets);
+        // More messages than fit, so no gap is left above the oldest one.
+        final list = tester.widget<ListView>(
+          find.byKey(const ValueKey('video-live-chat-list')),
+        );
+        expect(list.controller!.position.maxScrollExtent, greaterThan(0));
+        await _capture(tester, key, 'portrait-live-chat-$name');
+      });
+    }
+  });
 }
 
 final class _PreviewChannelDataSource implements TwitchChannelDataSource {

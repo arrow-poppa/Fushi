@@ -17,6 +17,8 @@ import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_common.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_web_sign_in.dart'
+    show TwitchWebSignInResult;
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
 import 'package:fushi/src/utils/components/fushi_section_title.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
@@ -312,9 +314,25 @@ String twitchDiagnosticsText(TwitchDiagnostics d) {
         'stale events dropped ${d.staleEventsDropped}',
     if (d.lastPlaybackFailure != null)
       'last playback failure: ${d.lastPlaybackFailure}',
+    ..._webSessionLines(d.webSessionLinked, d.lastWebSignIn),
     ..._chatLines(d.chat),
   ].join('\n');
 }
+
+/// The user's web session: whether one is linked, and which step the last
+/// sign-in on twitch.tv reached and with which code. Neither the session nor
+/// whose it is.
+List<String> _webSessionLines(bool? linked, TwitchWebSignInResult? last) =>
+    <String>[
+      switch (linked) {
+        true => 'web session: linked',
+        false => 'web session: not linked',
+        null => 'web session: unknown',
+      },
+      if (last != null)
+        'web sign-in: ${last.step.name} ${last.code ?? 'ok'}, '
+            'cookies left ${last.cookiesLeft}',
+    ];
 
 /// The last chat a player asked for: enough to tell a chat that never joined
 /// from one that joined and received nothing.

@@ -216,12 +216,16 @@ final class TwitchDiagnostics {
     required this.crashReclaimed,
     required this.teardownConfirmed,
     this.lastPlaybackFailure,
+    this.webSessionLinked,
+    this.lastWebSignIn,
     this.chat,
   });
 
   factory TwitchDiagnostics.of(
     TwitchClient client, {
     String? lastPlaybackFailure,
+    bool? webSessionLinked,
+    TwitchWebSignInResult? lastWebSignIn,
     TwitchChatTrace? chat,
   }) => TwitchDiagnostics(
     bridgeState: client.bridgeState,
@@ -242,6 +246,8 @@ final class TwitchDiagnostics {
     crashReclaimed: client.crashReclaimed,
     teardownConfirmed: client.teardownConfirmed,
     lastPlaybackFailure: lastPlaybackFailure,
+    webSessionLinked: webSessionLinked,
+    lastWebSignIn: lastWebSignIn,
     chat: chat,
   );
 
@@ -267,6 +273,14 @@ final class TwitchDiagnostics {
   /// (`endpointId:reason[:status]`), or null when playback succeeded or was not
   /// attempted.
   final String? lastPlaybackFailure;
+
+  /// Whether the user's web session is linked, or null while the worker has not
+  /// said. Whose it is stays out of the diagnostics.
+  final bool? webSessionLinked;
+
+  /// How the last sign-in on twitch.tv went, or null when there was none since
+  /// the app started.
+  final TwitchWebSignInResult? lastWebSignIn;
 
   /// The last chat a player asked for, or null when none did since the app
   /// started.
@@ -554,6 +568,10 @@ class TwitchSessionHub extends ChangeNotifier {
         : TwitchDiagnostics.of(
             current,
             lastPlaybackFailure: _lastPlaybackFailure,
+            webSessionLinked: sessionState == TwitchSessionState.unknown
+                ? null
+                : webSession != null,
+            lastWebSignIn: webSignIn.lastResult,
             chat: _chatTrace,
           );
   }

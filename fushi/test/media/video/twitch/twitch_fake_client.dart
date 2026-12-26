@@ -196,6 +196,44 @@ final class FakeHubClient extends Fake implements TwitchClient {
     });
   }
 
+  // What the diagnostics read: a worker that is up and has nothing to report.
+
+  @override
+  BridgeLifecycleState get bridgeState => BridgeLifecycleState.open;
+  @override
+  TwitchEventTransport get activeEventTransport =>
+      TwitchEventTransport.dartPortBinary;
+  @override
+  bool get usingFallbackTransport => false;
+  @override
+  int get negotiatedAbi => 2;
+  @override
+  int get binaryDecodeFailures => 0;
+  @override
+  int get binaryPolls => 0;
+  @override
+  int get wakeupsHandled => 0;
+  @override
+  int get staleWakeupsIgnored => 0;
+  @override
+  int get staleEventsDropped => 0;
+  @override
+  bool get closeTimedOut => false;
+  @override
+  bool get workerCrashed => false;
+  @override
+  int get crashCount => 0;
+  @override
+  int get reclaimedCrashCount => 0;
+  @override
+  int get pendingRetiredBridges => 0;
+  @override
+  int get overflowedRetiredBridges => 0;
+  @override
+  bool get crashReclaimed => false;
+  @override
+  bool get teardownConfirmed => false;
+
   // What the catalog asks for as it opens: nothing is listed.
 
   @override

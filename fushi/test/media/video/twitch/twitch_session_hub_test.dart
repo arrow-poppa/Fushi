@@ -1138,6 +1138,33 @@ void main() {
       expect(rig.hub.takeWebSessionRejection(), isTrue);
       expect(rig.hub.takeWebSessionRejection(), isFalse);
     });
+
+    test('is in the diagnostics as linked or not, and unknown until the worker '
+        'has said', () async {
+      final Completer<void> held = Completer<void>();
+      final FakeHubClient client = FakeHubClient(
+        restored: const TwitchAuthState(
+          authenticated: true,
+          userId: '42',
+          login: 'viewer',
+        ),
+      )..initializeGate = held;
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      final Future<TwitchClient> started = rig.hub.ensureReady();
+      for (int i = 0; i < 200 && client.count('initialize') == 0; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(rig.hub.diagnostics!.webSessionLinked, isNull);
+
+      held.complete();
+      await started;
+      expect(rig.hub.diagnostics!.webSessionLinked, isFalse);
+      await rig.hub.linkWebSession('token');
+      expect(rig.hub.diagnostics!.webSessionLinked, isTrue);
+      await rig.hub.removeWebSession();
+      expect(rig.hub.diagnostics!.webSessionLinked, isFalse);
+    });
   });
 
   group('misc', () {

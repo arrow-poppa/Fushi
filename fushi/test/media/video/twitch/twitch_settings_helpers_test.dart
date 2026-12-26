@@ -10,13 +10,18 @@ import 'package:fushi/src/media/video/twitch/twitch_settings_endpoints.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_network.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
+import 'package:fushi/src/media/video/twitch/twitch_web_sign_in.dart';
 import 'package:fushi_twitch/fushi_twitch.dart'
     show BridgeLifecycleState, TwitchEventTransport;
 
 TwitchDiagnostics _diagnostics({
   bool fallback = false,
+  bool? webSessionLinked,
+  TwitchWebSignInResult? lastWebSignIn,
   TwitchChatTrace? chat,
 }) => TwitchDiagnostics(
+  webSessionLinked: webSessionLinked,
+  lastWebSignIn: lastWebSignIn,
   chat: chat,
   bridgeState: BridgeLifecycleState.open,
   activeTransport: TwitchEventTransport.dartPortBinary,
@@ -252,9 +257,41 @@ void main() {
       expect(text, contains('abi: 2'));
       expect(text, contains('binary lane: polls 40, decode failures 3'));
       expect(text, contains('teardown: confirmed true'));
-      expect(text.split('\n'), hasLength(9));
+      expect(text.split('\n'), hasLength(10));
       expect(text, contains('chat: none since the app started'));
       expect(text, isNot(contains('http')));
+    });
+
+    test('says whether a web session is linked and how the last sign-in on '
+        'twitch.tv went', () {
+      List<String> lines({bool? linked, TwitchWebSignInResult? last}) =>
+          twitchDiagnosticsText(
+            _diagnostics(webSessionLinked: linked, lastWebSignIn: last),
+          ).split('\n').where((String l) => l.startsWith('web ')).toList();
+
+      expect(lines(), <String>['web session: unknown']);
+      expect(lines(linked: false), <String>['web session: not linked']);
+      expect(
+        lines(
+          linked: true,
+          last: const TwitchWebSignInResult(
+            TwitchWebSignInStep.link,
+            null,
+            cookiesLeft: 2,
+          ),
+        ),
+        <String>['web session: linked', 'web sign-in: link ok, cookies left 2'],
+      );
+      // Every step says its own name and code, so one report is enough.
+      for (final TwitchWebSignInStep step in TwitchWebSignInStep.values) {
+        expect(
+          lines(linked: false, last: TwitchWebSignInResult(step, 'some_code')),
+          <String>[
+            'web session: not linked',
+            'web sign-in: ${step.name} some_code, cookies left 0',
+          ],
+        );
+      }
     });
 
     test('says why a chat was not joined', () {

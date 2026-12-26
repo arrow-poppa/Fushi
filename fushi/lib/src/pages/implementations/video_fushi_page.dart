@@ -1151,7 +1151,9 @@ Future<void> playTwitchLive(
     switch (plan) {
       case TwitchLibmpvPlaybackPlan(:final initialSource):
         hub.recordPlaybackFailure(null);
-        final TwitchTakeoverWatch takeover = TwitchTakeoverWatch();
+        final TwitchPlaybackNotices notices = TwitchPlaybackNotices(
+          takeRejection: hub.takeWebSessionRejection,
+        );
         final TwitchVideoClient video = TwitchVideoClient(
           channel: channel,
           title: title,
@@ -1159,16 +1161,12 @@ Future<void> playTwitchLive(
           latencyProfile: latencyProfile,
           initialSource: initialSource,
           resolve: () => hub.resolveLive(client, channel),
-          noticeFor: (ResolvedPlaybackSource resolved) =>
-              takeover.observe(
-                resolved,
-                asksProxiesFirst: hub.hasActiveResolverEndpoints,
-              )
-              ? TwitchText.takeoverNotice(
-                  customEndpoint:
-                      hub.playbackSource == TwitchPlaybackSource.customEndpoint,
-                )
-              : null,
+          noticeFor: (ResolvedPlaybackSource resolved) => notices.noticeFor(
+            resolved,
+            asksProxiesFirst: hub.hasActiveResolverEndpoints,
+            customEndpoint:
+                hub.playbackSource == TwitchPlaybackSource.customEndpoint,
+          ),
           probe: client.fetchPlaylist,
           chat: (ValueListenable<int?> position) =>
               buildLiveChat(position, TwitchChatPlayer.native),
@@ -1304,6 +1302,9 @@ Future<TwitchRecordingOutcome> playTwitchRecording(
         latencyProfile: hub.prefs?.latencyProfile ?? kTwitchLatencyStandard,
         initialSource: initialSource,
         resolve: resolve,
+        noticeFor: TwitchPlaybackNotices(
+          takeRejection: hub.takeWebSessionRejection,
+        ).noticeFor,
       );
       unawaited(
         navigator.push(

@@ -9,6 +9,7 @@ library;
 
 import 'package:flutter/foundation.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
@@ -352,6 +353,98 @@ final class TwitchTakeoverWatch {
     final bool announce = takenOver && !_takenOver;
     _takenOver = takenOver;
     return announce;
+  }
+}
+
+/// The warnings of a source that Twitch gave without the user's web session
+/// after one was tried (`WARNING_REJECTED` and `WARNING_FAILED` in
+/// `native/fushi_twitch/src/web_session.rs`). An error code follows the second.
+const String _kWebSessionRejected = 'web_session_rejected';
+const String _kWebSessionFailed = 'web_session_failed:';
+
+/// Why a stream plays without the user's web session.
+enum TwitchWebSessionFallback {
+  /// Twitch refused the session, which is gone now.
+  rejected,
+
+  /// Twitch asked for an integrity check. The session is kept.
+  integrityRequired,
+
+  /// The request with the session failed for another reason. It is kept.
+  failed,
+}
+
+/// Tells when a stream had to do without the user's web session.
+///
+/// A rejection is new every time: the core tries a refused session once, so
+/// another one means that the user has linked again. A session that is kept
+/// fails again for as long as the reason lasts, which one player says once.
+final class TwitchWebSessionWatch {
+  bool _failureTold = false;
+
+  /// What to announce about [resolved] now. [rejected] says that a session was
+  /// refused where nobody could be told, such as in a preview; it and the
+  /// source's own warning are one rejection.
+  TwitchWebSessionFallback? observe(
+    ResolvedPlaybackSource resolved, {
+    required bool rejected,
+  }) {
+    final List<String> warnings = resolved.recovery.warnings;
+    if (rejected || warnings.contains(_kWebSessionRejected)) {
+      return TwitchWebSessionFallback.rejected;
+    }
+    if (_failureTold) return null;
+    for (final String warning in warnings) {
+      if (!warning.startsWith(_kWebSessionFailed)) continue;
+      _failureTold = true;
+      return warning.substring(_kWebSessionFailed.length) ==
+              'integrity_required'
+          ? TwitchWebSessionFallback.integrityRequired
+          : TwitchWebSessionFallback.failed;
+    }
+    return null;
+  }
+}
+
+/// Everything one player says over the video about where its stream came from.
+/// It remembers what it has said, so a stream that resolves again is quiet.
+final class TwitchPlaybackNotices {
+  TwitchPlaybackNotices({required this.takeRejection});
+
+  /// The hub's `takeWebSessionRejection`.
+  final bool Function() takeRejection;
+
+  final TwitchTakeoverWatch _takeover = TwitchTakeoverWatch();
+  final TwitchWebSessionWatch _webSession = TwitchWebSessionWatch();
+
+  /// The notice for [resolved], or null. The player has room for one, so what
+  /// happened together is said together. A recording asks no proxy.
+  String? noticeFor(
+    ResolvedPlaybackSource resolved, {
+    bool asksProxiesFirst = false,
+    bool customEndpoint = false,
+  }) {
+    // Both look at every source: each keeps track of what it has seen.
+    final bool takenOver = _takeover.observe(
+      resolved,
+      asksProxiesFirst: asksProxiesFirst,
+    );
+    final TwitchWebSessionFallback? fallback = _webSession.observe(
+      resolved,
+      rejected: takeRejection(),
+    );
+    final String? withoutSession = switch (fallback) {
+      TwitchWebSessionFallback.rejected => TwitchText.webSessionRejectedNotice,
+      TwitchWebSessionFallback.integrityRequired =>
+        TwitchText.webSessionIntegrityNotice,
+      TwitchWebSessionFallback.failed => TwitchText.webSessionFailedNotice,
+      null => null,
+    };
+    final List<String> parts = <String>[
+      if (takenOver) TwitchText.takeoverNotice(customEndpoint: customEndpoint),
+      ?withoutSession,
+    ];
+    return parts.isEmpty ? null : parts.join(' ');
   }
 }
 

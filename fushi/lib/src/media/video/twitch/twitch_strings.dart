@@ -291,6 +291,19 @@ abstract final class TwitchText {
       ? 'Your endpoints did not answer — playing straight from Twitch.'
       : 'The proxy did not answer — playing straight from Twitch.';
 
+  /// Shown over the player when Twitch refused the user's web session.
+  static const String webSessionRejectedNotice =
+      'Twitch refused your web session, so it was removed. Playing without it; '
+      'sign in again in Twitch settings.';
+
+  /// Shown over the player when the request with the web session failed and the
+  /// one without it did not. The session is kept.
+  static const String webSessionIntegrityNotice =
+      'Twitch asked for an integrity check — playing without your web session '
+      'this time.';
+  static const String webSessionFailedNotice =
+      'Your web session did not work this time — playing without it.';
+
   /// The notice shown with the official player after a source failed.
   /// [fromTwitch] names Twitch's own stream as what failed, instead of the
   /// proxy or custom endpoint.

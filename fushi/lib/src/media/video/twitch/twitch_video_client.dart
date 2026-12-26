@@ -97,7 +97,7 @@ final class TwitchVideoClient
   /// A past broadcast ([TwitchVideoKind.vod], [mediaId] is the video id) or a
   /// clip ([TwitchVideoKind.clip], [mediaId] is the clip slug). Neither has a
   /// live chat or a live edge to probe, so [kind] is never
-  /// [TwitchVideoKind.live] here.
+  /// [TwitchVideoKind.live] here. [noticeFor] is as for a live channel.
   TwitchVideoClient.recording({
     required TwitchVideoKind kind,
     required String mediaId,
@@ -106,6 +106,7 @@ final class TwitchVideoClient
     required String latencyProfile,
     required Future<ResolvedPlaybackSource> Function() resolve,
     ResolvedPlaybackSource? initialSource,
+    String? Function(ResolvedPlaybackSource source)? noticeFor,
   }) : this._(
          kind: kind,
          id: 'twitch:${kind.name}:$mediaId',
@@ -116,6 +117,7 @@ final class TwitchVideoClient
          probe: null,
          chat: null,
          initialSource: initialSource,
+         noticeFor: noticeFor,
        );
 
   TwitchVideoClient._({

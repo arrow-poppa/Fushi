@@ -1139,6 +1139,43 @@ void main() {
       expect(rig.hub.takeWebSessionRejection(), isFalse);
     });
 
+    test('a refusal stays known until something is done about it', () async {
+      final FakeHubClient client = FakeHubClient(
+        restored: const TwitchAuthState(authenticated: true, userId: '42'),
+      );
+      final _Rig rig = _rig(prefs: _withClientId, clientFactory: lend(client));
+      await rig.hub.prepare(rig.database);
+      await rig.hub.ensureReady();
+      expect(rig.hub.webSessionRejected, isFalse);
+
+      final Map<String, Future<void> Function()> ends =
+          <String, Future<void> Function()>{
+            'a new sign-in': () => rig.hub.linkWebSession('token'),
+            'removing it': rig.hub.removeWebSession,
+            'reading it': () async => rig.hub.dismissWebSessionRejection(),
+          };
+      for (final MapEntry<String, Future<void> Function()> end
+          in ends.entries) {
+        client.dropWebSession('rejected');
+        expect(rig.hub.webSessionRejected, isTrue, reason: end.key);
+        await end.value();
+        expect(rig.hub.webSessionRejected, isFalse, reason: end.key);
+        expect(rig.hub.takeWebSessionRejection(), isFalse, reason: end.key);
+      }
+
+      client.dropWebSession('rejected');
+      expect(rig.hub.takeWebSessionRejection(), isTrue);
+      expect(
+        rig.hub.webSessionRejected,
+        isTrue,
+        reason: 'a player saying so does not take it from the settings',
+      );
+      // The worker lets go of a session for other reasons, which are not this.
+      rig.hub.dismissWebSessionRejection();
+      client.dropWebSession('account');
+      expect(rig.hub.webSessionRejected, isFalse);
+    });
+
     test('is in the diagnostics as linked or not, and unknown until the worker '
         'has said', () async {
       final Completer<void> held = Completer<void>();

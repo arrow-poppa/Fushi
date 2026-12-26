@@ -362,6 +362,9 @@ class TwitchSessionHub extends ChangeNotifier {
 
   bool _webSessionRejected = false;
 
+  /// [_webSessionRejected], until a player has said so.
+  bool _rejectionUntold = false;
+
   TwitchPrefsStore? _prefs;
   TwitchEndpointStore? _endpoints;
   TwitchClient? _client;
@@ -450,13 +453,29 @@ class TwitchSessionHub extends ChangeNotifier {
   /// first.
   TwitchWebSession? get webSession => client?.webSession;
 
-  /// True once when Twitch refused the web session and nobody has said so yet.
-  /// A preview resolves through the same worker as a player, so the refusal can
-  /// happen where there is no place to show it.
+  /// Twitch refused the last web session, which is gone since. The settings say
+  /// so for as long as this holds: until the user signs in again, removes it,
+  /// signs out or calls [dismissWebSessionRejection].
+  bool get webSessionRejected => _webSessionRejected;
+
+  /// True once when Twitch refused the web session and no player has said so
+  /// yet. A preview resolves through the same worker as a player, so the refusal
+  /// can happen where there is no place to show it.
   bool takeWebSessionRejection() {
-    final bool rejected = _webSessionRejected;
+    final bool untold = _rejectionUntold;
+    _rejectionUntold = false;
+    return untold;
+  }
+
+  /// The user has read that Twitch refused the web session.
+  void dismissWebSessionRejection() {
+    _forgetRejection();
+    _notify();
+  }
+
+  void _forgetRejection() {
     _webSessionRejected = false;
-    return rejected;
+    _rejectionUntold = false;
   }
 
   /// What is known about the session right now. [TwitchSessionState.signedIn]
@@ -927,6 +946,7 @@ class TwitchSessionHub extends ChangeNotifier {
     if (event.loading) return;
     if (event.operation == 'web_session' && event.error == 'rejected') {
       _webSessionRejected = true;
+      _rejectionUntold = true;
     }
     if (kTwitchNotifyingOperations.contains(event.operation)) _notify();
   }
@@ -1089,7 +1109,7 @@ class TwitchSessionHub extends ChangeNotifier {
         await _credentialVaultFactory().write(null);
       }
     }
-    _webSessionRejected = false;
+    _forgetRejection();
     _notify();
   }
 
@@ -1101,7 +1121,7 @@ class TwitchSessionHub extends ChangeNotifier {
   Future<TwitchWebSession> linkWebSession(String token) async {
     final TwitchClient current = await ensureReady();
     final TwitchWebSession session = await current.linkWebSession(token);
-    _webSessionRejected = false;
+    _forgetRejection();
     _notify();
     return session;
   }
@@ -1126,7 +1146,7 @@ class TwitchSessionHub extends ChangeNotifier {
       } else {
         await _webSessionVaultFactory().write(null);
       }
-      _webSessionRejected = false;
+      _forgetRejection();
     } finally {
       _notify();
     }
@@ -1158,7 +1178,7 @@ class TwitchSessionHub extends ChangeNotifier {
           // record, and a web session does not survive being signed out.
         }
       }
-      _webSessionRejected = false;
+      _forgetRejection();
     }
     return saved;
   }

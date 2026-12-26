@@ -242,6 +242,7 @@ void main() {
       expect(find.text(TwitchText.statusIdle), findsOneWidget);
       expect(rig.clientsCreated, 0);
       expect(rig.credentials.reads, 0);
+      expect(rig.webSession.reads, 0);
     });
 
     testWidgets('without a Client ID it asks for one and cannot start', (

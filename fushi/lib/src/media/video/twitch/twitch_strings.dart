@@ -277,6 +277,140 @@ abstract final class TwitchText {
   static String proxyAutoLastWorkingSummary(String label) =>
       'Automatic order · last working: $label';
 
+  // ── web session (direct playback as the user) ────────────────────────────
+
+  static const String webSessionTitle = 'Watch with my Twitch account';
+  static const String webSessionOn = 'On';
+  static const String webSessionOff = 'Off';
+  static String webSessionLinkedAs(String login) => login.isEmpty
+      ? 'Signed in on twitch.tv.'
+      : 'Signed in on twitch.tv as $login.';
+  static const String webSessionAbout =
+      'Optional, and off until you sign in here. Fushi then asks Twitch for '
+      'streams, videos and clips as your account, so that channels you '
+      'subscribe to, or all of them with Turbo, may play without ads. Twitch '
+      'decides that, and it is not confirmed to work yet.';
+  static const String webSessionRisk =
+      'This is the same access as signing in to twitch.tv in a browser. Twitch '
+      'does not offer it to other apps, so it can stop working at any time. '
+      'The session stays in this device’s secure storage and is sent only to '
+      'Twitch, never to a proxy or to your own endpoints.';
+  static const String webSessionBrowserNote =
+      'Signing in here ends any twitch.tv sign-in in Fushi’s built-in browser: '
+      'its twitch.tv cookies are deleted before and after.';
+  static const String webSessionProxyNote =
+      'While a proxy or your own endpoints are the video source, a live stream '
+      'uses it only when Twitch itself has to take over.';
+  static const String webSessionOfficialNote =
+      'The official Twitch player cannot use it. Choose another video source '
+      'to sign in here.';
+  static const String webSessionOfficialLinkedNote =
+      'The official Twitch player is the video source and does not use it.';
+  static const String webSessionNeedsAccount =
+      'Sign in to your Twitch account in Fushi first, under Account.';
+  static const String webSessionNeedsTwitch =
+      'Turn Twitch on and add its Client ID first, above.';
+  static const String webSessionChecking = 'Checking for a saved web session…';
+  static const String webSessionUnknown =
+      'Not known yet: Twitch has to start before Fushi can tell whether a web '
+      'session is saved.';
+  static const String webSessionCheck = 'Check web session';
+  static const String webSessionSignIn = 'Sign in on twitch.tv';
+  static const String webSessionRemove = 'Remove web session';
+  static const String webSessionRemoveSaved = 'Remove any saved session';
+  static const String webSessionRemoveNote =
+      'Removing it deletes it from this device. It does not sign you out on '
+      'Twitch’s side.';
+
+  /// Also after removing a session nobody could tell was there.
+  static const String webSessionRemoved =
+      'No web session is saved on this device any more.';
+  static const String webSessionRefused =
+      'Twitch refused your web session, so Fushi removed it. Streams play '
+      'without it. Sign in again to keep using it.';
+
+  static const String webSessionConfirmTitle = 'Sign in on twitch.tv?';
+  static const String webSessionConfirmBody =
+      'Twitch’s own sign-in page opens in Fushi’s built-in browser.\n\n'
+      'Any twitch.tv sign-in already in that browser ends: its twitch.tv '
+      'cookies are deleted now, and again after you sign in.\n\n'
+      'Fushi sends the new session only to Twitch: to check that it is your '
+      'account, and to ask for streams, videos and clips. You can remove it at '
+      'any time.';
+  static const String webSessionConfirm = 'Continue';
+  static const String webSessionConfirmCancel = 'Not now';
+
+  static const String webSignInLinked =
+      'Signed in. Fushi now asks Twitch for streams as your account.';
+
+  /// The sign-in may still be in the browser. The next start of the app tries
+  /// again, which is only so for the clean-up after the page.
+  static const String webSignInNotCleared =
+      'Fushi could not confirm that the twitch.tv sign-in was deleted from its '
+      'built-in browser, so the session was not used. The next time Fushi '
+      'starts, it tries to delete it again.';
+
+  /// The clean-up before the page failed, so there was no page.
+  static const String webSignInNotOpened =
+      'Fushi could not delete the twitch.tv cookies that were already in its '
+      'built-in browser, so the sign-in page was not opened.';
+
+  static String webSignInCookiesLeft(int count) => count == 1
+      ? 'One twitch.tv cookie that is not the sign-in could not be deleted '
+            'from the browser.'
+      : '$count twitch.tv cookies that are not the sign-in could not be '
+            'deleted from the browser.';
+
+  /// Which step stopped and why, for a report.
+  static String webSignInWhere(String step, String code) => '($step: $code)';
+
+  /// Why signing in on twitch.tv added nothing. Some codes mean something else
+  /// here than in [errorFor], which explains the rest.
+  static String webSignInFailure(String code) => switch (code) {
+    'official_player' =>
+      'The official Twitch player is the video source, which cannot use a web '
+          'session. Choose another one first.',
+    'signed_out' => 'Sign in to your Twitch account in Fushi first.',
+    // Another sign-in, or a worker that is still closing.
+    'busy' =>
+      'Another twitch.tv sign-in is open, or Twitch is still restarting in '
+          'Fushi. Try again in a moment.',
+    'browser_unavailable' =>
+      'Fushi’s built-in browser is not available on this device.',
+    'cancelled' => 'Sign-in cancelled. Nothing was added.',
+    'cancelled_before_load' =>
+      'The page was closed before it had loaded. Nothing was added.',
+    'page_load_failed' =>
+      'Twitch’s sign-in page did not load. Nothing was added.',
+    'page_crashed' =>
+      'The built-in browser stopped while the page was open. Nothing was '
+          'added.',
+    'page_failed' =>
+      'The sign-in page could not be used in the built-in browser. Nothing was '
+          'added.',
+    'token_missing' =>
+      'The page closed, but it left no twitch.tv sign-in to use.',
+    'token_unusable' =>
+      'The twitch.tv sign-in has a form Fushi does not know, so it was not '
+          'used.',
+    'account_mismatch' =>
+      'You signed in on twitch.tv with another account than the one in Fushi. '
+          'Nothing was added.',
+    'authorization_required' =>
+      'Your Twitch sign-in in Fushi or the video source changed meanwhile. '
+          'Nothing was added.',
+    'unauthorized' =>
+      'Twitch did not accept the new web session. Nothing was added.',
+    'worker_crashed' =>
+      'Twitch stopped in Fushi before the session was saved. Nothing was '
+          'added.',
+    'storage' =>
+      'This device’s secure storage did not take the session, so it was not '
+          'kept.',
+    'internal' => 'The sign-in could not be finished. Nothing was added.',
+    _ => errorFor(code),
+  };
+
   // ── official embedded player & fallback ──────────────────────────────────
 
   static const String embedToggleChat = 'Toggle live chat';

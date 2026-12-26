@@ -6,6 +6,7 @@ import 'package:fushi/src/diagnostics/video_chat_load.dart';
 import 'package:fushi/src/diagnostics/video_diag_log.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
+import 'package:fushi/src/utils/components/glass/fushi_glass_lists.dart';
 import 'package:fushi_engine/media/video/youtube_live_chat_replay.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -57,8 +58,9 @@ Future<void> _pump(
   void Function(YoutubeChatMessage, int, Rect)? onLookup,
   VideoLiveChatHitTester? hitTester,
   VoidCallback? onClose,
+  Size size = const Size(400, 700),
 }) async {
-  tester.view.physicalSize = const Size(400, 700);
+  tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
@@ -317,6 +319,43 @@ void main() {
     position.value = 9000;
     await tester.pump();
     expect(reprobes, 1);
+  });
+
+  testWidgets('the failed and loading states are centred while they fit and '
+      'scroll when the panel is too short', (WidgetTester tester) async {
+    final VideoLiveChatReplay failed = VideoLiveChatReplay.probeFailed(
+      videoId: 'vid',
+      position: ValueNotifier<int?>(0),
+      reprobe: () => Completer<void>().future,
+    );
+    addTearDown(failed.dispose);
+    final _Harness h = _Harness(<YoutubeChatReplayPage>[], chat: failed);
+    final Finder message = find.text(t.video_live_chat_failed);
+    final Finder retry = find.byKey(
+      const ValueKey<String>('video-live-chat-retry'),
+    );
+
+    await _pump(tester, h);
+    final double bodyTop = tester
+        .getRect(find.byType(FushiDividerControl))
+        .bottom;
+    expect(
+      tester.getRect(message).top - bodyTop,
+      moreOrLessEquals(700 - tester.getRect(retry).bottom, epsilon: 1),
+    );
+
+    // Shorter than the message, the button and their margins together.
+    await _pump(tester, h, size: const Size(400, 120));
+    expect(tester.takeException(), isNull);
+    expect(tester.getRect(retry).bottom, greaterThan(120));
+    await tester.drag(message, const Offset(0, -100));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(retry).bottom, lessThanOrEqualTo(120));
+
+    await tester.tap(retry);
+    await tester.pump();
+    expect(find.text(t.video_live_chat_loading), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   for (final bool on in <bool>[false, true]) {

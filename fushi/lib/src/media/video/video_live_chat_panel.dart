@@ -1186,30 +1186,32 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     );
   }
 
-  Widget _buildHint(ColorScheme cs, String text, {required bool loading}) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            if (loading) ...<Widget>[
-              const FushiCircularProgressIndicator(),
-              const SizedBox(height: 16),
-            ],
-            Text(
-              text,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: cs.onSurfaceVariant,
-                fontSize: widget.fontSize,
-              ),
-            ),
-          ],
+  /// What fills the panel in place of messages: centred while it fits, scrolled
+  /// when the panel is too short for it, as beside the player in a small
+  /// landscape window or with large text.
+  Widget _buildPlaceholder(List<Widget> children) => Center(
+    child: SingleChildScrollView(
+      primary: false,
+      padding: const EdgeInsets.all(24),
+      child: Column(mainAxisSize: MainAxisSize.min, children: children),
+    ),
+  );
+
+  Widget _buildHint(ColorScheme cs, String text, {required bool loading}) =>
+      _buildPlaceholder(<Widget>[
+        if (loading) ...<Widget>[
+          const FushiCircularProgressIndicator(),
+          const SizedBox(height: 16),
+        ],
+        Text(
+          text,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: cs.onSurfaceVariant,
+            fontSize: widget.fontSize,
+          ),
         ),
-      ),
-    );
-  }
+      ]);
 
   /// The wording of a [LiveChatNotice]. The switch is exhaustive: a notice added without its
   /// text does not compile.
@@ -1235,48 +1237,37 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     final VoidCallback? onReSignIn = widget.chat.needsReSignIn
         ? widget.chat.onReSignIn
         : null;
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Text(
-              message,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: cs.onSurfaceVariant,
-                fontSize: widget.fontSize,
+    return _buildPlaceholder(<Widget>[
+      Text(
+        message,
+        textAlign: TextAlign.center,
+        style: TextStyle(color: cs.onSurfaceVariant, fontSize: widget.fontSize),
+      ),
+      const SizedBox(height: 12),
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        alignment: WrapAlignment.center,
+        children: <Widget>[
+          if (onReSignIn != null)
+            FushiPressScale(
+              child: FushiFilledButton(
+                key: const ValueKey<String>('video-live-chat-resign-in'),
+                onPressed: onReSignIn,
+                child: Text(_signInLabel),
               ),
             ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              alignment: WrapAlignment.center,
-              children: <Widget>[
-                if (onReSignIn != null)
-                  FushiPressScale(
-                    child: FushiFilledButton(
-                      key: const ValueKey<String>('video-live-chat-resign-in'),
-                      onPressed: onReSignIn,
-                      child: Text(_signInLabel),
-                    ),
-                  ),
-                if (!widget.chat.needsReSignIn)
-                  FushiPressScale(
-                    child: FushiFilledButton.tonal(
-                      key: const ValueKey<String>('video-live-chat-retry'),
-                      onPressed: widget.chat.retry,
-                      child: Text(t.retry),
-                    ),
-                  ),
-              ],
+          if (!widget.chat.needsReSignIn)
+            FushiPressScale(
+              child: FushiFilledButton.tonal(
+                key: const ValueKey<String>('video-live-chat-retry'),
+                onPressed: widget.chat.retry,
+                child: Text(t.retry),
+              ),
             ),
-          ],
-        ),
+        ],
       ),
-    );
+    ]);
   }
 
   Widget _buildFailedBanner(ColorScheme cs) {

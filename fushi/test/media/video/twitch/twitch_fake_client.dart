@@ -49,6 +49,9 @@ final class FakeHubClient extends Fake implements TwitchClient {
   /// `initialize` fails with this error code while set (after the gate).
   String? failInitialize;
 
+  /// `initialize` fails with exactly this while set, whatever it is.
+  Object? failStart;
+
   /// While set, `setProviderActive` (the last configuration step) waits for it.
   Completer<void>? providerGate;
 
@@ -102,6 +105,8 @@ final class FakeHubClient extends Fake implements TwitchClient {
     if (gate != null) await gate.future;
     final String? code = failInitialize;
     if (code != null) throw TwitchException(code);
+    final Object? failure = failStart;
+    if (failure != null) throw failure;
     _auth = _restored;
   }
 
@@ -151,12 +156,22 @@ final class FakeHubClient extends Fake implements TwitchClient {
   /// The linked web session, as the worker would report it.
   TwitchWebSession? linkedWebSession;
 
+  /// What the last link was given: the session itself, which nothing but the
+  /// native core is to see.
+  String? receivedWebToken;
+
+  /// `linkWebSession` fails with this while set.
+  Object? failWebLink;
+
   @override
   TwitchWebSession? get webSession => linkedWebSession;
 
   @override
   Future<TwitchWebSession> linkWebSession(String token) async {
     _record('web_session_link');
+    receivedWebToken = token;
+    final Object? failure = failWebLink;
+    if (failure != null) throw failure;
     return linkedWebSession = TwitchWebSession(
       userId: _auth.userId,
       login: _auth.login,

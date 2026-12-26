@@ -44,7 +44,7 @@ final class HubRig {
     Map<String, String>? prefs,
     this.gate = true,
     TwitchClient Function(String, TwitchEventTransport)? make,
-  }) : _storage = <String, String>{
+  }) : storedPrefs = <String, String>{
          kTwitchClientIdKey: '"$kHubRigClientId"',
          ...?prefs,
        },
@@ -68,7 +68,8 @@ final class HubRig {
   /// Where the hub keeps the web session it handles without a worker.
   final TwitchVault webSessionVault = _MemoryVault();
 
-  final Map<String, String> _storage;
+  /// The preferences as the app database would hold them.
+  final Map<String, String> storedPrefs;
   final TwitchClient Function(String, TwitchEventTransport)? _make;
   final FushiDatabase database = _RigDatabase();
   Completer<void>? _startGate;
@@ -89,8 +90,8 @@ final class HubRig {
       prepareAttempts++;
       if (failPrepare) throw StateError('the preferences cannot be opened');
       return TwitchPrefsStore(
-        read: (String key) async => _storage[key],
-        write: (String key, String value) async => _storage[key] = value,
+        read: (String key) async => storedPrefs[key],
+        write: (String key, String value) async => storedPrefs[key] = value,
       );
     },
     endpointsFactory: () => TwitchEndpointStore(vault: _MemoryVault()),

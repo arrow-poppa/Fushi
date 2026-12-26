@@ -49,7 +49,7 @@ adds its own entries. All are open.
 | `test/build/pure_dart_test_import_guard_test.dart` | `twitch_endpoint_config_test.dart`, `twitch_private_api_confinement_guard_test.dart` import `flutter_test` |
 | `test/build/workflow_action_sha_pin_guard_test.dart` | `native-twitch.yml`: 11 pinned actions without a version comment |
 | `test/build/workflow_pipefail_grep_q_guard_test.dart` | `android-arm64-artifact.yml`: the `FUSHI_TWITCH_CLIENT_ID` check pipes `printf` into `grep -q` |
-| `test/settings/m3e_design_system_static_test.dart` | six Twitch files set surface colours or corner radii locally |
+| `test/settings/m3e_design_system_static_test.dart` | five Twitch files set surface colours or corner radii locally |
 | `test/stats/study_char_caliber_guard_test.dart` | `live_chat_lookup.dart`: one unregistered character count |
 | `test/tools/bugs_per_file_guard_test.dart` | `BUG-3522-hyphenated-compound-lookup.md` reuses a base bug number |
 | `test/utils/net/network_image_proxy_guard_test.dart` | `twitch_stream_card.dart` builds a network image without the proxy-aware provider |

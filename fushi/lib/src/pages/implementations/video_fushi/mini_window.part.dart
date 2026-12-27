@@ -105,7 +105,7 @@ extension _VideoMiniWindow on _VideoFushiPageState {
 
   /// 系统画中画进出的唯一写入点。
   void _handlePictureInPictureChanged(bool active) {
-    if (!mounted) return;
+    if (!mounted || _handedOffToMiniPlayer) return;
     final VideoMiniSurface next = active
         ? VideoMiniSurface.pictureInPicture
         : VideoMiniSurface.none;

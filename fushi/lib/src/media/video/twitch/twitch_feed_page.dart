@@ -310,8 +310,15 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
         channelInfo: info,
         onOpenChannel: _hub.holdsSession(client)
             ? () {
-                if (from.mounted) {
-                  unawaited(_openChannelPage(from, client, channel));
+                // The page that asked can be gone while its stream went on in
+                // the mini-player.
+                final BuildContext? source = from.mounted
+                    ? from
+                    : mounted
+                    ? context
+                    : null;
+                if (source != null) {
+                  unawaited(_openChannelPage(source, client, channel));
                 }
               }
             : null,

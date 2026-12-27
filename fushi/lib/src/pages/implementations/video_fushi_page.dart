@@ -377,6 +377,7 @@ import 'package:fushi_twitch/fushi_twitch.dart'
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
+import 'package:fushi/src/media/video/video_live_mini_player.dart';
 import 'package:fushi/src/media/video/video_live_stats.dart';
 import 'package:fushi/src/media/video/video_live_stats_overlay.dart';
 import 'package:fushi/src/media/video/video_resource_check.dart';
@@ -699,6 +700,7 @@ part 'video_fushi/study_stats.part.dart';
 part 'video_fushi/portrait.part.dart';
 part 'video_fushi/live_chat.part.dart';
 part 'video_fushi/live_stats.part.dart';
+part 'video_fushi/live_handoff.part.dart';
 
 /// 一次「当前主字幕是不是对齐产物」检查：起跑时的代次 + 结果（见
 /// `_startPrimarySubtitleAlignmentCheck`）。
@@ -1080,6 +1082,16 @@ Future<void> playTwitchLive(
     listen: false,
   ).read(appProvider);
   final TwitchSessionHub hub = TwitchSessionHub.instance;
+  // The channel in the mini-player opens as it plays, unless the viewer has
+  // chosen another video source since.
+  final VideoLiveMiniPlayerManager miniPlayer =
+      VideoLiveMiniPlayerManager.instance;
+  final RemoteVideoClient? minimized = miniPlayer.session?.client;
+  if (minimized is TwitchVideoClient &&
+      minimized.playbackSource == hub.playbackSource &&
+      miniPlayer.expand(navigator, onlyId: TwitchVideoClient.liveId(channel))) {
+    return;
+  }
   // A chat uses nothing of the resolver configuration: a proxy profile the core
   // rejected must not keep it from joining.
   Future<void> ensureChatSession() =>
@@ -1164,6 +1176,7 @@ Future<void> playTwitchLive(
           thumbnail: thumbnail,
           latencyProfile: latencyProfile,
           initialSource: initialSource,
+          playbackSource: activeSource,
           resolve: () => hub.resolveLive(client, channel),
           noticeFor: (ResolvedPlaybackSource resolved) => notices.noticeFor(
             resolved,
@@ -1353,6 +1366,7 @@ class VideoFushiPage extends ConsumerStatefulWidget {
   }) : remoteInfo = null,
        remoteClient = null,
        ownsRemoteClient = false,
+       adoptedLive = null,
        remoteCollectionMembers = null;
 
   VideoFushiPage.remote({
@@ -1367,6 +1381,7 @@ class VideoFushiPage extends ConsumerStatefulWidget {
     this.initialSubtitleListVisible = false,
     this.remoteCollectionMembers,
     this.ownsRemoteClient = false,
+    this.adoptedLive,
     this.initialFullscreen = false,
     super.key,
   }) : bookUid = info.id,
@@ -1394,6 +1409,10 @@ class VideoFushiPage extends ConsumerStatefulWidget {
   /// 自建的流客户端同一条收尾（[RemoteClientTeardown]，等断点落库 / 停止上报用完再关）；
   /// 假（缺省）= 归调用方（互联 host、浏览页的媒体服务器浏览器），本页不碰。
   final bool ownsRemoteClient;
+
+  /// 从悬浮播放器交回来的直播（见 `video_fushi/live_handoff.part.dart`）：播放器、聊天
+  /// 与 [remoteClient] 原样接着用，本页不重新取流、不重新打开。null = 照常自己载入。
+  final VideoLiveMiniPlayerSession? adoptedLive;
 
   /// 客户端互联视频合集播放：本远端视频所属合集的**有序成员**（含自己）。非空且 >1 = 作为
   /// 合集某一集打开，播放器据此建剧集列表 + 跨成员自动连播（成员各自独立 video id，换集换
@@ -1547,6 +1566,7 @@ class VideoFushiPage extends ConsumerStatefulWidget {
     bool initialSubtitleListVisible = false,
     List<RemoteVideoInfo>? remoteCollectionMembers,
     bool ownsRemoteClient = false,
+    VideoLiveMiniPlayerSession? adoptedLive,
     bool initialFullscreen = false,
   }) => FushiAppUiScaleNeutralizer(
     child: VideoFushiPage.remote(
@@ -1561,6 +1581,7 @@ class VideoFushiPage extends ConsumerStatefulWidget {
       initialSubtitleListVisible: initialSubtitleListVisible,
       remoteCollectionMembers: remoteCollectionMembers,
       ownsRemoteClient: ownsRemoteClient,
+      adoptedLive: adoptedLive,
       initialFullscreen: initialFullscreen,
     ),
   );
@@ -2962,6 +2983,14 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
 
   /// 聊天回放探测代号：换源时作废还没回来的旧探测。
   int _liveChatProbeSeq = 0;
+
+  /// The live stream this page got from the mini-player and has not finished
+  /// taking over ([VideoFushiPage.adoptedLive]); null before and after.
+  VideoLiveMiniPlayerSession? _adoptedLive;
+
+  /// The player, the chat and the source went to the mini-player: this page is
+  /// on its way out and must not touch them.
+  bool _handedOffToMiniPlayer = false;
 
   /// 聊天栏字符命中句柄（查词浮层 barrier 用，同 [_subtitleListHitTester]）。
   final VideoLiveChatHitTester _liveChatHitTester = VideoLiveChatHitTester();
@@ -4853,6 +4882,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     // 上次没写完的「看完再制卡」列表：进页就把角标亮出来（best-effort）。
     unawaited(_refreshStagedMineCount());
     _subtitleListVisible.value = widget.initialSubtitleListVisible;
+    // 悬浮播放器交回来的直播：首帧就有画面与聊天，不经过加载态。
+    _takeLiveSession();
     // cehHSgF04K：换集 / 连播交接沉浸锁定态。必须在下面订阅 [_immersiveLocked] 之前
     // 赋值——控制条可见性由订阅派生，首帧就按锁定态算（不弹控制条、不先闪一下）。
     _immersiveLocked.value = widget.initialImmersiveLocked;
@@ -4931,6 +4962,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// `_syncAndFlushPosition`）。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 播放器已归悬浮播放器：前后台由它的宿主处理，本页只剩退场动画。
+    if (_handedOffToMiniPlayer) return;
     switch (state) {
       case AppLifecycleState.inactive:
         // inactive = 失焦（桌面切到别的窗口 / 通知栏下拉 / 多任务切换）：落库即可，
@@ -5947,6 +5980,12 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
       return;
     }
 
+    // 直播已经在播（悬浮播放器交回来的）：只接上本页的监听，不取流、不重开。
+    if (_adoptedLive case final VideoLiveMiniPlayerSession adopted) {
+      await _adoptLiveSession(adopted);
+      return;
+    }
+
     // TODO-885: 远端播放列表（旧单行多集 playlistJson 模型）——把 host 下发的 episodes 映射成
     // _episodes（path 留空，切集靠 episodeIndex 向 host 重新建流），复用既有 _isPlaylist / 剧集
     // 面板 / 上下集。
@@ -6391,14 +6430,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
       );
       if (seq == _episodeLoadSeq && mounted && !_failed) {
         _startRemotePlaybackSession(client, info, initialPositionMs);
-        // A source that had to fall back to get this stream says so over it.
-        if (client case final RemoteVideoStreamNotice noticing) {
-          final String? notice = noticing.takeStreamNotice();
-          if (notice != null) {
-            _streamNoticeGeneration = _remotePlaybackGeneration;
-            _showOsd(notice, severity: ToastSeverity.warning);
-          }
-        }
+        _showStreamNotice(client);
         // 互联「自动」画质档：新的一条流，重新开始观察网况（换集与换档都经这里）。
         _restartAdaptiveQuality();
         if (backendDefaultPlan == RemoteBackendDefaultSubtitlePlan.listOnly) {
@@ -6932,6 +6964,16 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
         return false;
       }),
     );
+  }
+
+  /// A source that had to fall back to get its stream says so over it.
+  void _showStreamNotice(RemoteVideoClient client) {
+    if (client case final RemoteVideoStreamNotice noticing) {
+      final String? notice = noticing.takeStreamNotice();
+      if (notice == null) return;
+      _streamNoticeGeneration = _remotePlaybackGeneration;
+      _showOsd(notice, severity: ToastSeverity.warning);
+    }
   }
 
   /// controller 监听：播放态翻转即时上报暂停 / 继续（成熟客户端都这么做；此前心跳
@@ -7681,6 +7723,9 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     RemoteDiscMenuSource? remoteDisc,
     // 开盘前检查刚验证过的 BD-J Java 目录（见 [VideoPlayerController.load] 的同名参数）。
     String? verifiedBlurayJavaHome,
+    // [mediaUri] 已经在当前控制器里播着（悬浮播放器交回来的直播）：只接上本页的监听与
+    // 状态，不重新打开。
+    bool alreadyPlaying = false,
   }) async {
     _debugLastLoadSubtitle = (
       source: externalSubtitlePath,
@@ -7828,38 +7873,40 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     // 页级 spinner 期间显阶段文案而非裸转圈。纯 UI 状态，不改 load 时序。
     _setLoadingPhase(_VideoLoadPhase.buffering);
     try {
-      await controller.load(
-        openBlurayMenu: widget.openBlurayMenu,
-        bookUid: _activeBookUid,
-        videoFile: videoPath == null ? null : File(videoPath),
-        mediaUri: mediaUri,
-        cues: cues,
-        initialPositionMs: initialPositionMs,
-        startIntent: startIntent,
-        resumeMode: appModel.videoResumeMode,
-        initialSpeed: _playbackSpeed,
-        initialVolume: _playbackVolume,
-        externalSubtitlePath: externalSubtitlePath,
-        // TODO-818：externalSubtitlePath 为「显式关闭」哨兵时，禁止 controller 后台
-        // 自动抽取内嵌文本轨成 cue（否则关了字幕重启又被内嵌轨自动选上）。
-        subtitleExplicitlyOff: SubtitleSource.isOff(externalSubtitlePath),
-        renderGraphicStreamIndex: renderGraphicStreamIndex,
-        shaderPaths: shaderPaths,
-        luaScriptPaths: luaScriptPaths,
-        mpvConfig: mpvConfig,
-        httpHeaderFields: _streamHttpHeaderFields,
-        autoPlay: !_sourceReviewActive,
-        externalAudioTrackUrl: externalAudioTrackUrl,
-        externalAudioTracks: externalAudioTracks,
-        remoteDiscTitle: remoteDiscTitle,
-        remoteDisc: remoteDisc,
-        verifiedBlurayJavaHome: verifiedBlurayJavaHome,
-        onEmbeddedSubtitleAutoLoad: _handleEmbeddedSubtitleAutoLoad,
-        preferredSubtitleLanguages: parseSubtitleLanguagePreferences(
-          appModel.videoSubtitlePreferredLanguages,
-        ),
-        subtitleLanguageTag: _subtitleLanguageTag,
-      );
+      if (!alreadyPlaying) {
+        await controller.load(
+          openBlurayMenu: widget.openBlurayMenu,
+          bookUid: _activeBookUid,
+          videoFile: videoPath == null ? null : File(videoPath),
+          mediaUri: mediaUri,
+          cues: cues,
+          initialPositionMs: initialPositionMs,
+          startIntent: startIntent,
+          resumeMode: appModel.videoResumeMode,
+          initialSpeed: _playbackSpeed,
+          initialVolume: _playbackVolume,
+          externalSubtitlePath: externalSubtitlePath,
+          // TODO-818：externalSubtitlePath 为「显式关闭」哨兵时，禁止 controller 后台
+          // 自动抽取内嵌文本轨成 cue（否则关了字幕重启又被内嵌轨自动选上）。
+          subtitleExplicitlyOff: SubtitleSource.isOff(externalSubtitlePath),
+          renderGraphicStreamIndex: renderGraphicStreamIndex,
+          shaderPaths: shaderPaths,
+          luaScriptPaths: luaScriptPaths,
+          mpvConfig: mpvConfig,
+          httpHeaderFields: _streamHttpHeaderFields,
+          autoPlay: !_sourceReviewActive,
+          externalAudioTrackUrl: externalAudioTrackUrl,
+          externalAudioTracks: externalAudioTracks,
+          remoteDiscTitle: remoteDiscTitle,
+          remoteDisc: remoteDisc,
+          verifiedBlurayJavaHome: verifiedBlurayJavaHome,
+          onEmbeddedSubtitleAutoLoad: _handleEmbeddedSubtitleAutoLoad,
+          preferredSubtitleLanguages: parseSubtitleLanguagePreferences(
+            appModel.videoSubtitlePreferredLanguages,
+          ),
+          subtitleLanguageTag: _subtitleLanguageTag,
+        );
+      }
     } catch (e, stack) {
       debugPrint('[VideoFushiPage] video load failed: $e\n$stack');
       ErrorLogService.instance.log('VideoFushi.load', e, stack);
@@ -8864,6 +8911,12 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     // 先停帧探针：它会把残留的最后一窗打掉。退页前那一秒往往正是要看的那一窗（卡死
     // / 黑闪就发生在退出之前），丢掉它等于丢掉现场。必须排在任何拆页步骤之前。
     _frameProbe.stop();
+    // 播放器与聊天已交给悬浮播放器（监听在交出去那一刻就摘干净了）：先放手，下面的
+    // 拆除就都碰不到它们。
+    if (_handedOffToMiniPlayer) {
+      _controller = null;
+      _liveChat = null;
+    }
     _playlistStillExists.dispose();
     // 播放列表是进程内共享的（换页后的新页接着用），只摘本页的监听。
     _youtubePlaylist?.removeListener(_onYoutubePlaylistChanged);
@@ -9001,7 +9054,9 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     final RemoteVideoClient? ownedStreamClient = _resolvedStreamClient;
     if (ownedStreamClient != null) _releaseOwnedStreamClient(ownedStreamClient);
     final RemoteVideoClient? handedOverClient = widget.remoteClient;
-    if (widget.ownsRemoteClient && handedOverClient != null) {
+    if (widget.ownsRemoteClient &&
+        handedOverClient != null &&
+        !_handedOffToMiniPlayer) {
       _releaseOwnedStreamClient(handedOverClient);
     }
     _videoFocusNode.dispose();
@@ -10378,6 +10433,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     if (_discSessionReturnToMenuOnBack()) return;
     // The live overlay's rotation is its fullscreen: back leaves that first.
     if (_leaveLiveOverlayLandscape()) return;
+    // A live stream in play goes on in the small window.
+    if (_minimizeToMiniPlayer()) return;
     _exitVideoPage();
   }
 

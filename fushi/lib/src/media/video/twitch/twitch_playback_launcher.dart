@@ -484,6 +484,14 @@ final class TwitchLaunchGate extends ValueNotifier<String?> {
   int _latest = 0;
   bool Function()? _wanted;
 
+  /// Something that needed no asking has been opened: a launch still on its way
+  /// opens nothing over it.
+  void supersede() {
+    _latest++;
+    _wanted = null;
+    value = null;
+  }
+
   /// Whether [target] is being asked for someone who still waits for it.
   bool asking(String target) => value == target && (_wanted?.call() ?? true);
 

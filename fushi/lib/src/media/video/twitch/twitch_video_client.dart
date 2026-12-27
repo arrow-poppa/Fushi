@@ -2,6 +2,8 @@ import 'dart:async' show TimeoutException;
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart'
+    show TwitchPlaybackSource;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/sync/remote_video_client.dart';
 import 'package:fushi_engine/sync/fushi_library_host_service.dart'
@@ -104,6 +106,8 @@ final class TwitchVideoClient
   /// [chat] is required: a live channel always has a chat, which says itself
   /// when it cannot be joined, such as when nobody is signed in. A player
   /// without one would show the layout of a seekable video.
+  ///
+  /// [playbackSource] is the video source setting the stream is opened with.
   TwitchVideoClient({
     required String channel,
     required String title,
@@ -114,9 +118,10 @@ final class TwitchVideoClient
     required VideoLiveChatController Function(ValueListenable<int?>) chat,
     ResolvedPlaybackSource? initialSource,
     String? Function(ResolvedPlaybackSource source)? noticeFor,
+    TwitchPlaybackSource? playbackSource,
   }) : this._(
          kind: TwitchVideoKind.live,
-         id: 'twitch:live:${channel.toLowerCase()}',
+         id: liveId(channel),
          title: title,
          thumbnail: thumbnail,
          latencyProfile: latencyProfile,
@@ -125,6 +130,7 @@ final class TwitchVideoClient
          chat: chat,
          initialSource: initialSource,
          noticeFor: noticeFor,
+         playbackSource: playbackSource,
        );
 
   /// A past broadcast ([TwitchVideoKind.vod], [mediaId] is the video id) or a
@@ -164,6 +170,7 @@ final class TwitchVideoClient
     required this.chat,
     ResolvedPlaybackSource? initialSource,
     this.noticeFor,
+    this.playbackSource,
   }) : _pendingInitialSource = initialSource,
        info = RemoteVideoInfo(
          id: id,
@@ -176,12 +183,19 @@ final class TwitchVideoClient
   /// only adds a DVR window and the delay.
   static const Duration probeTimeout = Duration(milliseconds: 2500);
 
+  /// The id of the live stream of [channel], as [info] carries it.
+  static String liveId(String channel) =>
+      'twitch:live:${channel.trim().toLowerCase()}';
+
   final TwitchVideoKind kind;
   final RemoteVideoInfo info;
   final Future<ResolvedPlaybackSource> Function() resolve;
   final TwitchPlaylistProbe? probe;
   final VideoLiveChatController Function(ValueListenable<int?>)? chat;
   final String? Function(ResolvedPlaybackSource source)? noticeFor;
+
+  /// The video source setting a live stream was opened with.
+  final TwitchPlaybackSource? playbackSource;
   @override
   String? takeStreamNotice() {
     final ResolvedPlaybackSource? source = _source;

@@ -4,9 +4,25 @@ import 'package:fushi_twitch/fushi_twitch.dart';
 /// The third-party emotes of one chat. Every message of the chat holds this
 /// object, so the ones already on screen get their emotes when these arrive.
 final class TwitchChatEmotes {
-  /// By name. Replaced as a whole and never changed in place: that it is another
-  /// map is how a message knows that its runs are out of date.
-  Map<String, ThirdPartyEmote> byName = const <String, ThirdPartyEmote>{};
+  Map<String, ThirdPartyEmote> _byName = const <String, ThirdPartyEmote>{};
+
+  /// What the messages read so far are made of. Held here because a message is
+  /// immutable, and weakly, so that it goes with a message that leaves the chat.
+  Expando<List<LiveChatRun>> _runs = Expando<List<LiveChatRun>>();
+
+  /// By name. Replaced as a whole and never changed in place: another map is what
+  /// makes the runs of every message out of date.
+  Map<String, ThirdPartyEmote> get byName => _byName;
+  set byName(Map<String, ThirdPartyEmote> value) {
+    if (identical(_byName, value)) return;
+    _byName = value;
+    _runs = Expando<List<LiveChatRun>>();
+  }
+
+  /// The runs of the message [entry], from [build] the first time they are asked for
+  /// and the same list until [byName] is replaced.
+  List<LiveChatRun> runsFor(Object entry, List<LiveChatRun> Function() build) =>
+      _runs[entry] ??= build();
 }
 
 final RegExp _word = RegExp(r'\S+');

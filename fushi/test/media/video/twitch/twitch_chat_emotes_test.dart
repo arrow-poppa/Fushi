@@ -236,6 +236,51 @@ void main() {
     });
   });
 
+  group('the runs of a message are the same list', () {
+    TwitchChatEntry entry([TwitchChatEmotes? emotes]) => TwitchChatEntry(
+      NormalizedChatMessage.fromJson(<String, dynamic>{
+        'id': 'a',
+        'text': 'hi KEKW',
+        'fragments': <Map<String, String>>[
+          <String, String>{'type': 'text', 'text': 'hi KEKW'},
+        ],
+      }),
+      0,
+      emotes: emotes,
+    );
+    String shape(TwitchChatEntry entry) => entry.runs.map(_shapeOf).join('|');
+
+    test('until the chat has other emotes', () {
+      final TwitchChatEmotes emotes = TwitchChatEmotes();
+      final TwitchChatEntry message = entry(emotes);
+      final List<LiveChatRun> before = message.runs;
+      expect(shape(message), 'hi KEKW');
+      expect(message.runs, same(before));
+
+      emotes.byName = _emotes;
+      final List<LiveChatRun> after = message.runs;
+      expect(after, isNot(same(before)));
+      expect(shape(message), 'hi |<KEKW>');
+      expect(after.last.emote!.url, 'https://emotes.invalid/KEKW.webp');
+      // The same map again is no news.
+      emotes.byName = _emotes;
+      expect(message.runs, same(after));
+
+      emotes.byName = <String, ThirdPartyEmote>{
+        'KEKW': _emote('KEKW', url: 'https://emotes.invalid/new.webp'),
+      };
+      expect(message.runs.last.emote!.url, 'https://emotes.invalid/new.webp');
+      // The entry that takes a mark over is another one of the same chat.
+      expect(shape(message.afterGap()), 'hi |<KEKW>');
+    });
+
+    test('also outside of a chat', () {
+      final TwitchChatEntry message = entry();
+      expect(shape(message), 'hi KEKW');
+      expect(message.runs, same(message.runs));
+    });
+  });
+
   group('a zero-width emote', () {
     test('is drawn over the emote before it, spaces included', () {
       final List<LiveChatRun> runs = twitchChatRuns(<ChatFragment>[

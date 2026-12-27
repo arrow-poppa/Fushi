@@ -14,7 +14,7 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
     int at, {
     this.followsGap = false,
     TwitchChatEmotes? emotes,
-  }) : _emotes = emotes,
+  }) : _emotes = emotes ?? TwitchChatEmotes(),
        super(
          id: original.id,
          offsetMs: at,
@@ -24,8 +24,8 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
 
   final NormalizedChatMessage original;
 
-  /// The third-party emotes of the chat this is in, if it has any.
-  final TwitchChatEmotes? _emotes;
+  /// The third-party emotes of the chat this is in. It also keeps the [runs].
+  final TwitchChatEmotes _emotes;
   @override
   DateTime? get receivedAt => original.receivedAt;
   @override
@@ -47,25 +47,17 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
     return int.tryParse('ff${color.substring(1)}', radix: 16);
   }
 
-  List<LiveChatRun>? _runs;
-  Map<String, ThirdPartyEmote>? _runsEmotes;
-
   // Only visited rows request spans, and they do so on every rebuild: the runs
   // are kept until the chat has other emotes. Never let a partial fragment list
   // or a GIF with empty alt text change the transcript's UTF-16 positions.
   @override
-  List<LiveChatRun> get runs {
-    final Map<String, ThirdPartyEmote> emotes =
-        _emotes?.byName ?? const <String, ThirdPartyEmote>{};
-    final List<LiveChatRun>? kept = _runs;
-    if (kept != null && identical(_runsEmotes, emotes)) return kept;
-    _runsEmotes = emotes;
+  List<LiveChatRun> get runs => _emotes.runsFor(this, () {
     final bool complete =
         original.fragments.map((f) => f.plainText).join() == text;
-    return _runs = complete
-        ? twitchChatRuns(original.fragments, emotes)
+    return complete
+        ? twitchChatRuns(original.fragments, _emotes.byName)
         : <LiveChatRun>[LiveChatRun(text)];
-  }
+  });
 }
 
 /// Keep display and backlog separate. Moderation always affects both.

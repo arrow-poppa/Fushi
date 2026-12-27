@@ -459,7 +459,7 @@ class _TwitchFollowingViewState extends State<TwitchFollowingView> {
       if (cards.isNotEmpty) _liveCards(cards),
       if (_liveError != null)
         SliverToBoxAdapter(
-          child: _RetryRow(
+          child: TwitchRetryRow(
             message: _liveError!,
             buttonKey: const ValueKey<String>('twitch-following-live-retry'),
             onRetry: _retryLive,
@@ -555,7 +555,7 @@ class _TwitchFollowingViewState extends State<TwitchFollowingView> {
 
   Widget _channelsFooter(BuildContext context) {
     if (_channelsError != null) {
-      return _RetryRow(
+      return TwitchRetryRow(
         message: TwitchText.followedCarouselError,
         buttonKey: const ValueKey<String>('twitch-following-channels-retry'),
         onRetry: _moreChannels,
@@ -625,41 +625,6 @@ class _SectionTitle extends StatelessWidget {
         fontWeight: FontWeight.w800,
         color: TwitchPalette.of(context).textPrimary,
       ),
-    ),
-  );
-}
-
-/// One line for a section that could not load, next to the ones that did.
-class _RetryRow extends StatelessWidget {
-  const _RetryRow({
-    required this.message,
-    required this.buttonKey,
-    required this.onRetry,
-  });
-
-  final String message;
-  final Key buttonKey;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 15),
-    child: Row(
-      children: <Widget>[
-        Expanded(
-          child: Text(
-            message,
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-              color: TwitchPalette.of(context).textSecondary,
-            ),
-          ),
-        ),
-        FushiTextButton(
-          key: buttonKey,
-          onPressed: onRetry,
-          child: const Text(TwitchText.retry),
-        ),
-      ],
     ),
   );
 }

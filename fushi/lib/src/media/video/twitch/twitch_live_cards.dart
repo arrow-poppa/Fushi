@@ -26,6 +26,42 @@ String twitchStreamedAgo(DateTime? lastBroadcastAt, DateTime now) {
   return elapsed.isNegative ? '' : TwitchText.streamedAgo(elapsed);
 }
 
+/// One line for a section that could not load, next to the ones that did.
+class TwitchRetryRow extends StatelessWidget {
+  const TwitchRetryRow({
+    super.key,
+    required this.message,
+    required this.buttonKey,
+    required this.onRetry,
+  });
+
+  final String message;
+  final Key buttonKey;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 15),
+    child: Row(
+      children: <Widget>[
+        Expanded(
+          child: Text(
+            message,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              color: TwitchPalette.of(context).textSecondary,
+            ),
+          ),
+        ),
+        FushiTextButton(
+          key: buttonKey,
+          onPressed: onRetry,
+          child: const Text(TwitchText.retry),
+        ),
+      ],
+    ),
+  );
+}
+
 /// One pill under a stream card's title.
 final class TwitchStreamPill {
   const TwitchStreamPill(this.label, {this.info = false});

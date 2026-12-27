@@ -155,6 +155,24 @@ String? _nearestMiddle(WidgetTester tester) {
   return best;
 }
 
+/// Pulls the feed down and lets go. The indicator then runs until the refresh
+/// is over, so a refresh that is held open must not be settled.
+Future<void> _pull(WidgetTester tester) async {
+  await tester.fling(find.byType(CustomScrollView), const Offset(0, 400), 1000);
+  for (int i = 0; i < 4; i++) {
+    await tester.pump(const Duration(milliseconds: 400));
+  }
+}
+
+final Finder _spinner = find.byType(RefreshProgressIndicator);
+
+Finder _chip(String id) =>
+    find.byKey(ValueKey<String>('twitch-category-chip-$id'));
+
+final Finder _refreshRetry = find.byKey(
+  const ValueKey<String>('twitch-live-refresh-retry'),
+);
+
 void main() {
   group('helpers', () {
     test('"streamed ago" uses the largest whole unit and hides odd times', () {
@@ -864,6 +882,246 @@ void main() {
       await tester.tap(find.byKey(const ValueKey<String>('twitch-live-retry')));
       await tester.pumpAndSettle();
       expect(calls, 2);
+      expect(find.text('Title 0'), findsOneWidget);
+    });
+  });
+
+  group('pulling down', () {
+    testWidgets('loads everything again under what is on screen', (
+      WidgetTester tester,
+    ) async {
+      _phone(tester);
+      Completer<void>? held;
+      bool again = false;
+      final List<String> calls = <String>[];
+      Future<T> answer<T>(String call, T first, T second) async {
+        calls.add(call);
+        final T given = again ? second : first;
+        await held?.future;
+        return given;
+      }
+
+      final PreviewEnv env = PreviewEnv();
+      await tester.pumpWidget(
+        _app(
+          _view(
+            env: env,
+            fetchStreams: (String? cursor) => answer(
+              'streams:$cursor',
+              TwitchPage<TwitchStream>(<TwitchStream>[
+                _stream(0),
+                _stream(1),
+              ], 'c1'),
+              TwitchPage<TwitchStream>(<TwitchStream>[
+                _stream(2),
+                _stream(0),
+              ], 'c2'),
+            ),
+            fetchCategories: () => answer(
+              'categories',
+              TwitchPage<TwitchCategory>(<TwitchCategory>[
+                TwitchCategory.fromJson(<String, Object?>{
+                  'id': '1',
+                  'name': 'Travel',
+                }),
+              ], null),
+              TwitchPage<TwitchCategory>(<TwitchCategory>[
+                TwitchCategory.fromJson(<String, Object?>{
+                  'id': '3',
+                  'name': 'Chess',
+                }),
+              ], null),
+            ),
+            fetchFollowedCarousel: () => answer(
+              'followed',
+              <TwitchFollowedCarouselItem>[_followedLive()],
+              <TwitchFollowedCarouselItem>[_followedOffline()],
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+
+      calls.clear();
+      again = true;
+      held = Completer<void>();
+      await _pull(tester);
+      expect(
+        calls.where((String call) => call != 'streams:c1'),
+        unorderedEquals(<String>['categories', 'followed', 'streams:null']),
+      );
+      expect(_spinner, findsOneWidget);
+      expect(find.text('Title 0'), findsOneWidget);
+      expect(_chip('1'), findsOneWidget);
+      expect(find.text('LiveFriend'), findsOneWidget);
+
+      held.complete();
+      for (int i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 400));
+      }
+      expect(_spinner, findsNothing);
+      expect(find.text('Title 2'), findsOneWidget);
+      expect(_chip('1'), findsNothing);
+      expect(_chip('3'), findsOneWidget);
+      expect(find.text('LiveFriend'), findsNothing);
+      expect(find.text('Sleeper'), findsOneWidget);
+      expect(_refreshRetry, findsNothing);
+      expect(env.alive.length, lessThanOrEqualTo(1));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('the chosen category stays, also when it left the top list', (
+      WidgetTester tester,
+    ) async {
+      _phone(tester);
+      int categoryCalls = 0;
+      final TwitchCategory travel = TwitchCategory.fromJson(<String, Object?>{
+        'id': '1',
+        'name': 'Travel',
+      });
+      final TwitchCategory music = TwitchCategory.fromJson(<String, Object?>{
+        'id': '2',
+        'name': 'Music',
+      });
+      final List<TwitchCategory?> changes = <TwitchCategory?>[];
+      await tester.pumpWidget(
+        _app(
+          _view(
+            selectedCategory: travel,
+            onCategoryChanged: changes.add,
+            fetchStreams: (String? cursor) => _page(<TwitchStream>[_stream(0)]),
+            fetchCategories: () async => TwitchPage<TwitchCategory>(
+              categoryCalls++ == 0
+                  ? <TwitchCategory>[music, travel]
+                  : <TwitchCategory>[music],
+              null,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(_chip('1'), findsOneWidget);
+
+      await _pull(tester);
+      await tester.pumpAndSettle();
+      expect(categoryCalls, 2);
+      expect(changes, isEmpty);
+      expect(_chip('1'), findsOneWidget);
+      expect(_chip('2'), findsOneWidget);
+      expect(find.text('Title 0'), findsOneWidget);
+    });
+
+    testWidgets('choosing a category ends a refresh of the one before', (
+      WidgetTester tester,
+    ) async {
+      _phone(tester);
+      TwitchCategory? selected;
+      int unfiltered = 0;
+      final Completer<TwitchPage<TwitchStream>> slow =
+          Completer<TwitchPage<TwitchStream>>();
+      await tester.pumpWidget(
+        _app(
+          StatefulBuilder(
+            builder: (BuildContext context, StateSetter setState) => _view(
+              key: const ValueKey<String>('live'),
+              selectedCategory: selected,
+              onCategoryChanged: (TwitchCategory? next) =>
+                  setState(() => selected = next),
+              fetchStreams: (String? cursor) => selected != null
+                  ? _page(<TwitchStream>[_stream(5)])
+                  : unfiltered++ == 0
+                  ? _page(<TwitchStream>[_stream(0)])
+                  : slow.future,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _pull(tester);
+      expect(_spinner, findsOneWidget);
+
+      await tester.tap(_chip('2'));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Title 5'), findsOneWidget);
+
+      slow.complete(TwitchPage<TwitchStream>(<TwitchStream>[_stream(1)], null));
+      await tester.pumpAndSettle();
+      expect(_spinner, findsNothing);
+      expect(find.text('Title 5'), findsOneWidget);
+      expect(find.text('Title 1'), findsNothing);
+    });
+
+    testWidgets('a failure leaves the feed as it was and can be retried', (
+      WidgetTester tester,
+    ) async {
+      _phone(tester);
+      bool fail = false;
+      final List<String?> calls = <String?>[];
+      await tester.pumpWidget(
+        _app(
+          _view(
+            fetchFollowedCarousel: () async {
+              if (fail) throw const TwitchException('network');
+              return <TwitchFollowedCarouselItem>[_followedLive()];
+            },
+            fetchStreams: (String? cursor) async {
+              calls.add(cursor);
+              if (fail) throw const TwitchException('network');
+              return _page(<TwitchStream>[
+                for (int i = 0; i < 12; i++)
+                  _stream(cursor == null ? i : i + 9),
+              ], cursor == null ? 'c1' : null);
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      fail = true;
+      await _pull(tester);
+      await tester.pumpAndSettle();
+      expect(_spinner, findsNothing);
+      expect(_refreshRetry, findsOneWidget);
+      expect(find.text(TwitchText.errorFor('network')), findsOneWidget);
+      expect(find.text('LiveFriend'), findsOneWidget);
+      expect(find.text('Title 0'), findsOneWidget);
+
+      fail = false;
+      await tester.tap(_refreshRetry);
+      await tester.pumpAndSettle();
+      expect(_refreshRetry, findsNothing);
+      expect(calls, <String?>[null, null, null]);
+
+      // The feed goes on from the page it has.
+      await tester.dragUntilVisible(
+        find.byKey(const ValueKey<String>('twitch-large-live-card-chan14')),
+        find.byType(CustomScrollView),
+        const Offset(0, -300),
+      );
+      await tester.pumpAndSettle();
+      expect(calls, <String?>[null, null, null, 'c1']);
+    });
+
+    testWidgets('an empty feed can be pulled too', (WidgetTester tester) async {
+      _phone(tester);
+      int calls = 0;
+      await tester.pumpWidget(
+        _app(
+          _view(
+            fetchStreams: (String? cursor) =>
+                _page(<TwitchStream>[if (calls++ > 0) _stream(0)]),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(TwitchText.liveEmpty), findsOneWidget);
+
+      await _pull(tester);
+      await tester.pumpAndSettle();
+      expect(calls, 2);
+      expect(find.text(TwitchText.liveEmpty), findsNothing);
       expect(find.text('Title 0'), findsOneWidget);
     });
   });

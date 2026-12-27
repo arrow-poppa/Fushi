@@ -9,6 +9,9 @@
 ///
 /// Paging and the choice of the playing card follow the user's scrolling:
 /// they run from a coalesced post-frame callback, never from a builder.
+///
+/// Pulling down loads the categories, the carousel and the feed again in place:
+/// what is on screen stays until its replacement has arrived.
 library;
 
 import 'dart:async';
@@ -19,6 +22,7 @@ import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
 import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
+import 'package:fushi/src/utils/components/fushi_m3e_feedback.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
 import 'package:fushi/src/utils/components/fushi_staggered_entrance.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
@@ -120,6 +124,13 @@ class _TwitchLiveDiscoveryViewState extends State<TwitchLiveDiscoveryView> {
   bool _done = false;
   int _generation = 0;
 
+  /// The feed is being loaded again under the cards on screen, which are not
+  /// paged on meanwhile.
+  bool _refreshing = false;
+
+  /// Why the last refresh left something as it was, or null.
+  String? _refreshError;
+
   String? _activeLogin;
   bool _sheetOpen = false;
   bool _scrollWorkQueued = false;
@@ -163,11 +174,28 @@ class _TwitchLiveDiscoveryViewState extends State<TwitchLiveDiscoveryView> {
     _mediaKeys.clear();
     _cursor = null;
     _error = null;
+    _refreshing = false;
+    _refreshError = null;
     _done = false;
     _loading = true;
     _activeLogin = null;
     _host.show(null);
     unawaited(_fetchPages());
+  }
+
+  /// Loads everything again. The streams of a category stay those of that
+  /// category; a page still on its way is dropped.
+  Future<void> _refresh() {
+    setState(() {
+      _generation++;
+      _refreshing = true;
+      _refreshError = null;
+    });
+    return Future.wait<void>(<Future<void>>[
+      _loadCategories(),
+      _loadFollowed(),
+      _fetchPages(startOver: true),
+    ]);
   }
 
   Future<void> _loadCategories() async {
@@ -180,11 +208,13 @@ class _TwitchLiveDiscoveryViewState extends State<TwitchLiveDiscoveryView> {
     }
   }
 
+  /// Loads the carousel. One that is on screen stays there until the answer,
+  /// and when there is none.
   Future<void> _loadFollowed() async {
     final Future<List<TwitchFollowedCarouselItem>> Function()? fetch =
         widget.fetchFollowedCarousel;
     if (fetch == null) return;
-    if (_followedStatus != TwitchFollowedStatus.loading) {
+    if (_followedStatus == TwitchFollowedStatus.failed) {
       setState(() => _followedStatus = TwitchFollowedStatus.loading);
     }
     try {
@@ -194,14 +224,20 @@ class _TwitchLiveDiscoveryViewState extends State<TwitchLiveDiscoveryView> {
         _followed = items;
         _followedStatus = TwitchFollowedStatus.ready;
       });
-    } on Object {
+    } on Object catch (error) {
       if (!mounted) return;
-      setState(() => _followedStatus = TwitchFollowedStatus.failed);
+      setState(() {
+        if (_followedStatus == TwitchFollowedStatus.ready) {
+          _refreshError = describeTwitchError(error);
+        } else {
+          _followedStatus = TwitchFollowedStatus.failed;
+        }
+      });
     }
   }
 
   Future<void> _more() async {
-    if (_loading || _done) return;
+    if (_loading || _refreshing || _done) return;
     setState(() {
       _loading = true;
       _error = null;
@@ -210,48 +246,75 @@ class _TwitchLiveDiscoveryViewState extends State<TwitchLiveDiscoveryView> {
   }
 
   /// Loads the next page, and up to [kTwitchLiveMaxEmptyPages] more while the
-  /// language filter leaves a page empty. The caller has set [_loading].
-  Future<void> _fetchPages() async {
+  /// language filter leaves a page empty. The caller has set [_loading], or
+  /// [_refreshing] to [startOver]: that reads from the first page on and puts
+  /// it in the place of the cards on screen, which a failure leaves alone.
+  Future<void> _fetchPages({bool startOver = false}) async {
     final int generation = _generation;
+    final Set<String> known = <String>{
+      if (!startOver)
+        for (final TwitchStream stream in _streams) stream.userLogin,
+    };
+    final List<TwitchStream> added = <TwitchStream>[];
+    String? cursor = startOver ? null : _cursor;
+    bool done = false;
+    String? error;
     try {
       for (int attempt = 0; attempt < kTwitchLiveMaxEmptyPages; attempt++) {
-        final TwitchPage<TwitchStream> page = await widget.fetchStreams(
-          _cursor,
-        );
+        final TwitchPage<TwitchStream> page = await widget.fetchStreams(cursor);
         if (!mounted || generation != _generation) return;
-        final Set<String> known = <String>{
-          for (final TwitchStream stream in _streams) stream.userLogin,
-        };
-        final List<TwitchStream> added = <TwitchStream>[
-          for (final TwitchStream stream in page.items)
-            if (stream.userLogin.isNotEmpty && known.add(stream.userLogin))
-              stream,
-        ];
-        _streams.addAll(added);
+        for (final TwitchStream stream in page.items) {
+          if (stream.userLogin.isNotEmpty && known.add(stream.userLogin)) {
+            added.add(stream);
+          }
+        }
         final String? next = page.cursor;
-        _cursor = next == null || next.isEmpty || next == _cursor ? null : next;
-        _done = _cursor == null;
-        if (added.isNotEmpty) unawaited(_loadMetadata(added));
-        if (added.isNotEmpty || _done) break;
+        cursor = next == null || next.isEmpty || next == cursor ? null : next;
+        done = cursor == null;
+        if (added.isNotEmpty || done) break;
       }
-    } on Object catch (error) {
+    } on Object catch (e) {
       if (!mounted || generation != _generation) return;
-      _error = describeTwitchError(error);
+      error = describeTwitchError(e);
     }
-    if (!mounted || generation != _generation) return;
-    setState(() => _loading = false);
+    setState(() {
+      _loading = false;
+      _refreshing = false;
+      if (startOver && error != null && _streams.isNotEmpty) {
+        _refreshError = error;
+        return;
+      }
+      if (startOver) {
+        _streams.clear();
+        _mediaKeys.removeWhere((String login, GlobalKey _) {
+          return !known.contains(login);
+        });
+      }
+      _streams.addAll(added);
+      _cursor = cursor;
+      _done = done;
+      _error = error;
+    });
+    if (added.isNotEmpty) unawaited(_loadMetadata(added, again: startOver));
     _scheduleScrollWork();
   }
 
   /// Avatars and channel labels arrive after the cards; the cards are laid
-  /// out without them and fill in when they land.
-  Future<void> _loadMetadata(List<TwitchStream> page) async {
+  /// out without them and fill in when they land. The labels are asked for
+  /// [again] with a refresh: a channel can change them while it is live.
+  Future<void> _loadMetadata(
+    List<TwitchStream> page, {
+    required bool again,
+  }) async {
     final List<String> ids = <String>{
       for (final TwitchStream stream in page)
         if (stream.userId.isNotEmpty) stream.userId,
     }.take(100).toList();
     if (ids.isEmpty) return;
-    await Future.wait(<Future<void>>[_loadUsers(ids), _loadChannels(ids)]);
+    await Future.wait(<Future<void>>[
+      _loadUsers(ids),
+      _loadChannels(ids, again: again),
+    ]);
   }
 
   Future<void> _loadUsers(List<String> ids) async {
@@ -273,13 +336,13 @@ class _TwitchLiveDiscoveryViewState extends State<TwitchLiveDiscoveryView> {
     }
   }
 
-  Future<void> _loadChannels(List<String> ids) async {
+  Future<void> _loadChannels(List<String> ids, {required bool again}) async {
     final Future<List<TwitchChannel>> Function(List<String> ids)? fetch =
         widget.fetchChannels;
     if (fetch == null) return;
     final List<String> missing = <String>[
       for (final String id in ids)
-        if (!_channels.containsKey(id)) id,
+        if (again || !_channels.containsKey(id)) id,
     ];
     if (missing.isEmpty) return;
     try {
@@ -430,36 +493,64 @@ class _TwitchLiveDiscoveryViewState extends State<TwitchLiveDiscoveryView> {
 
   // ── build ───────────────────────────────────────────────────────────────
 
+  /// The categories on offer. The chosen one is among them even when it is no
+  /// longer one of the top categories, so that its chip never goes missing.
+  List<TwitchCategory> _chips() {
+    final TwitchCategory? selected = widget.selectedCategory;
+    return <TwitchCategory>[
+      if (selected != null &&
+          !_categories.any((TwitchCategory c) => c.id == selected.id))
+        selected,
+      ..._categories,
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     _topInset = FushiFloatingChromeInset.of(context);
     return FushiEntranceScope(
-      child: NotificationListener<ScrollNotification>(
-        onNotification: _onScroll,
-        child: CustomScrollView(
-          slivers: <Widget>[
-            ...widget.headerSlivers,
-            SliverToBoxAdapter(
-              child: TwitchCategoryChipStrip(
-                categories: _categories,
-                selectedCategoryId: widget.selectedCategory?.id,
-                onSelected: widget.onCategoryChanged,
-              ),
-            ),
-            if (widget.selectedCategory == null &&
-                widget.fetchFollowedCarousel != null)
+      child: FushiRefreshIndicator(
+        onRefresh: _refresh,
+        edgeOffset: _topInset,
+        child: NotificationListener<ScrollNotification>(
+          onNotification: _onScroll,
+          child: CustomScrollView(
+            // A short or empty feed can still be pulled.
+            physics: const AlwaysScrollableScrollPhysics(),
+            slivers: <Widget>[
+              ...widget.headerSlivers,
               SliverToBoxAdapter(
-                child: TwitchFollowedCarouselSection(
-                  status: _followedStatus,
-                  items: _followed,
-                  onPlay: widget.onPlay,
-                  onProfile: widget.onProfile,
-                  onRetry: () => unawaited(_loadFollowed()),
-                  now: widget.clock,
+                child: TwitchCategoryChipStrip(
+                  categories: _chips(),
+                  selectedCategoryId: widget.selectedCategory?.id,
+                  onSelected: widget.onCategoryChanged,
                 ),
               ),
-            ..._feedSlivers(context),
-          ],
+              if (_refreshError != null)
+                SliverToBoxAdapter(
+                  child: TwitchRetryRow(
+                    message: _refreshError!,
+                    buttonKey: const ValueKey<String>(
+                      'twitch-live-refresh-retry',
+                    ),
+                    onRetry: () => unawaited(_refresh()),
+                  ),
+                ),
+              if (widget.selectedCategory == null &&
+                  widget.fetchFollowedCarousel != null)
+                SliverToBoxAdapter(
+                  child: TwitchFollowedCarouselSection(
+                    status: _followedStatus,
+                    items: _followed,
+                    onPlay: widget.onPlay,
+                    onProfile: widget.onProfile,
+                    onRetry: () => unawaited(_loadFollowed()),
+                    now: widget.clock,
+                  ),
+                ),
+              ..._feedSlivers(context),
+            ],
+          ),
         ),
       ),
     );

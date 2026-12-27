@@ -316,4 +316,294 @@ void main() {
     });
     expect(parts, <String>['日', '本', '語'], reason: 'Caret stays at 1');
   });
+
+  group('pictures in the line', () {
+    const Key paragraph = ValueKey<String>('paragraph');
+    const Key highlight = ValueKey<String>(
+      'subtitle-transcript-lookup-highlight',
+    );
+    const String name = '𝓜ika: ';
+    // The second picture stands for two words, and one word is a surrogate pair.
+    const String text = '見て KEKW 日本語 Clap Rain 食べた 👍 Kappa end';
+    const String drawn = '見て \uFFFC 日本語 \uFFFC 食べた 👍 \uFFFC end';
+    const List<String> words = <String>['見て', '日本語', '食べた', '👍', 'end'];
+
+    SubtitleTranscriptPicture picture(String source, Size size) =>
+        SubtitleTranscriptPicture(
+          source: source,
+          size: size,
+          child: const ColoredBox(color: Colors.teal),
+        );
+    InlineSpan rich() => TextSpan(
+      children: <InlineSpan>[
+        const TextSpan(text: '見て '),
+        picture('KEKW', const Size(32, 32)),
+        const TextSpan(
+          text: ' 日本語 ',
+          style: TextStyle(fontWeight: FontWeight.w600),
+        ),
+        picture('Clap Rain', const Size(90, 32)),
+        const TextSpan(text: ' 食べた 👍 '),
+        picture('Kappa', const Size(16, 32)),
+        const TextSpan(text: ' end'),
+      ],
+    );
+
+    int graphemeOf(String word) =>
+        text.substring(0, text.indexOf(word)).characters.length;
+
+    Future<RenderParagraph> pump(
+      WidgetTester tester, {
+      required List<int> lookups,
+      double scale = 1,
+      double width = 700,
+      SubtitleTranscriptHighlightRange? range,
+      int? caret,
+    }) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (BuildContext context, Widget? child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(scale)),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: width,
+                child: SubtitleTranscriptText(
+                  text: text,
+                  leading: const TextSpan(
+                    text: name,
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  richSpan: rich(),
+                  textKey: paragraph,
+                  style: subtitleTranscriptTextStyle(
+                    fontSize: 20,
+                    selected: false,
+                  ),
+                  lookupHighlight: range,
+                  caret: caret,
+                  onLookup: (int index, Rect _) => lookups.add(index),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      return tester.renderObject<RenderParagraph>(find.byKey(paragraph));
+    }
+
+    List<Rect> boxes(RenderParagraph render, int start, int end) => render
+        .getBoxesForSelection(
+          TextSelection(baseOffset: start, extentOffset: end),
+        )
+        .map((TextBox box) => box.toRect())
+        .toList();
+
+    test('are one position in the paragraph and their text outside it', () {
+      final SubtitleTranscriptSpanMap map = SubtitleTranscriptSpanMap.of(
+        TextSpan(children: <InlineSpan>[rich()]),
+      );
+      expect(map.textLength, text.length);
+      for (final String word in words) {
+        expect(
+          map.spanRangeForTextRange(
+            text.indexOf(word),
+            text.indexOf(word) + word.length,
+          ),
+          (start: drawn.indexOf(word), end: drawn.indexOf(word) + word.length),
+          reason: word,
+        );
+      }
+      final int kekw = text.indexOf('KEKW');
+      expect(map.spanOffsetForTextOffset(kekw), kekw);
+      expect(map.spanOffsetForTextOffset(kekw + 1), isNull);
+      expect(map.spanOffsetForTextOffset(kekw + 4), kekw + 1);
+      expect(map.spanOffsetForTextOffset(text.length), drawn.length);
+      // Part of a picture is the whole of it.
+      expect(map.spanRangeForTextRange(kekw + 1, kekw + 2), (
+        start: kekw,
+        end: kekw + 1,
+      ));
+
+      final SubtitleTranscriptSpanMap plain = SubtitleTranscriptSpanMap.of(
+        const TextSpan(text: text),
+      );
+      expect(plain.spanRangeForTextRange(3, 9), (start: 3, end: 9));
+      expect(
+        plain.placeholderDimensions(
+          textScaler: TextScaler.noScaling,
+          maxWidth: 100,
+        ),
+        isNull,
+      );
+    });
+
+    // Narrow enough to wrap, and narrower than the wide picture when scaled.
+    for (final (double scale, double width) in <(double, double)>[
+      (1, 700),
+      (1, 150),
+      (1.5, 700),
+      (1.5, 120),
+    ]) {
+      final String size = 'at scale $scale and width $width';
+
+      testWidgets('the line laid out again matches the real one $size', (
+        WidgetTester tester,
+      ) async {
+        final RenderParagraph render = await pump(
+          tester,
+          lookups: <int>[],
+          scale: scale,
+          width: width,
+        );
+        expect(render.text.toPlainText(), '$name$drawn');
+        final TextPainter painter =
+            TextPainter(
+                text: render.text,
+                textDirection: TextDirection.ltr,
+                textScaler: render.textScaler,
+              )
+              ..setPlaceholderDimensions(
+                SubtitleTranscriptSpanMap.of(render.text).placeholderDimensions(
+                  textScaler: render.textScaler,
+                  maxWidth: width,
+                ),
+              )
+              ..layout(maxWidth: width);
+        addTearDown(painter.dispose);
+        expect(painter.height, render.size.height);
+        final TextSelection all = TextSelection(
+          baseOffset: 0,
+          extentOffset: '$name$drawn'.length,
+        );
+        expect(
+          painter.getBoxesForSelection(all),
+          render.getBoxesForSelection(all),
+        );
+      });
+
+      testWidgets('every character around them is looked up exactly $size', (
+        WidgetTester tester,
+      ) async {
+        final List<int> lookups = <int>[];
+        final RenderParagraph render = await pump(
+          tester,
+          lookups: lookups,
+          scale: scale,
+          width: width,
+        );
+        SubtitleListCharHit? barrier(Offset point) =>
+            subtitleListCharHitFromParagraph(
+              render,
+              text,
+              textStart: name.length,
+              localPosition: point,
+              globalPosition: render.localToGlobal(point),
+              exactOnly: true,
+            );
+        for (final String word in words) {
+          int at = name.length + drawn.indexOf(word);
+          int expected = graphemeOf(word);
+          for (final String grapheme in word.characters) {
+            final Offset point = boxes(
+              render,
+              at,
+              at + grapheme.length,
+            ).first.center;
+            lookups.clear();
+            await tester.tapAt(render.localToGlobal(point));
+            expect(lookups, <int>[expected], reason: '$grapheme of $word');
+            expect(barrier(point)?.graphemeIndex, expected, reason: grapheme);
+            at += grapheme.length;
+            expected++;
+          }
+        }
+
+        lookups.clear();
+        int at = drawn.indexOf('\uFFFC');
+        while (at >= 0) {
+          final Rect box = boxes(
+            render,
+            name.length + at,
+            name.length + at + 1,
+          ).single;
+          // The rim too, where the character beside it is within reach.
+          for (final Offset point in <Offset>[
+            box.center,
+            box.centerLeft + const Offset(0.5, 0),
+            box.centerRight - const Offset(0.5, 0),
+          ]) {
+            await tester.tapAt(render.localToGlobal(point));
+            expect(lookups, isEmpty, reason: 'picture at $at, $point');
+            expect(barrier(point), isNull);
+          }
+          at = drawn.indexOf('\uFFFC', at + 1);
+        }
+      });
+
+      testWidgets('the band is under the word that is looked up $size', (
+        WidgetTester tester,
+      ) async {
+        for (final String word in words) {
+          final RenderParagraph render = await pump(
+            tester,
+            lookups: <int>[],
+            scale: scale,
+            width: width,
+            range: (start: graphemeOf(word), count: word.characters.length),
+          );
+          final List<RRect> bands = <RRect>[];
+          expect(
+            find.byKey(highlight),
+            paints..everything((Symbol method, List<dynamic> arguments) {
+              if (method == #drawRRect) bands.add(arguments.first as RRect);
+              return true;
+            }),
+          );
+          expect(tester.takeException(), isNull);
+          final int at = name.length + drawn.indexOf(word);
+          final List<Rect> live = boxes(render, at, at + word.length);
+          expect(bands, isNotEmpty, reason: word);
+          expect(
+            <double>[bands.first.left, bands.first.top],
+            <Matcher>[
+              moreOrLessEquals(live.first.left, epsilon: 0.5),
+              moreOrLessEquals(live.first.top, epsilon: 0.5),
+            ],
+            reason: word,
+          );
+          expect(
+            <double>[bands.last.right, bands.last.bottom],
+            <Matcher>[
+              moreOrLessEquals(live.last.right, epsilon: 0.5),
+              moreOrLessEquals(live.last.bottom, epsilon: 0.5),
+            ],
+            reason: word,
+          );
+        }
+      });
+    }
+
+    testWidgets('a cursor shows the plain text', (WidgetTester tester) async {
+      final List<int> lookups = <int>[];
+      final RenderParagraph render = await pump(
+        tester,
+        lookups: lookups,
+        caret: 3,
+        range: (start: graphemeOf('end'), count: 3),
+      );
+      expect(render.text.toPlainText(), '$name$text');
+      final int at = name.length + text.indexOf('KEKW');
+      await tester.tapAt(
+        render.localToGlobal(boxes(render, at, at + 1).first.center),
+      );
+      expect(lookups, <int>[graphemeOf('KEKW')]);
+    });
+  });
 }

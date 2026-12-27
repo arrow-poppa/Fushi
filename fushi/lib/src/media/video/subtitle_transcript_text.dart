@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show BoxHeightStyle;
 
 import 'package:material_ui/material_ui.dart';
@@ -181,6 +182,169 @@ Rect subtitleListLookupAnchorRect(List<Rect> rects, int graphemeIndex) {
   return anchor;
 }
 
+/// A picture inside a transcript line that stands for [source], such as an emote
+/// drawn in place of its name.
+///
+/// Everything outside the paragraph (lookup, highlights, mining) keeps counting in
+/// the line's own text, where this is [source]; inside the paragraph it is a single
+/// placeholder. [SubtitleTranscriptSpanMap] converts between the two.
+class SubtitleTranscriptPicture extends WidgetSpan {
+  SubtitleTranscriptPicture({
+    required this.source,
+    required this.size,
+    required Widget child,
+  }) : assert(source.isNotEmpty, 'a picture stands for some text'),
+       super(
+         alignment: PlaceholderAlignment.middle,
+         child: SizedBox.fromSize(size: size, child: child),
+       );
+
+  /// The part of the line's text this is drawn for.
+  final String source;
+
+  /// The size before text scaling, which a paragraph applies to inline widgets
+  /// itself. It has to be known up front: the hit test and the highlight lay the
+  /// line out again without its widgets.
+  final Size size;
+}
+
+/// Where the characters of a line are inside its paragraph, for a line that may hold
+/// [SubtitleTranscriptPicture]s.
+///
+/// It is read from the span that is drawn, so it cannot disagree with what is on
+/// screen. "Text" offsets are UTF-16 positions in the flattened source, "span" offsets
+/// are positions in the paragraph; without a picture they are the same.
+@immutable
+class SubtitleTranscriptSpanMap {
+  const SubtitleTranscriptSpanMap._(this.textLength, this._pictures);
+
+  factory SubtitleTranscriptSpanMap.of(InlineSpan span) {
+    final List<_PictureRange> pictures = <_PictureRange>[];
+    int text = 0;
+    // The size a placeholder is scaled by is that of the text around it, found the
+    // way `WidgetSpan.extractFromInlineSpan` does.
+    bool visit(InlineSpan span, double fontSize) {
+      final double size = span.style?.fontSize ?? fontSize;
+      if (span is SubtitleTranscriptPicture) {
+        pictures.add((
+          start: text,
+          end: text + span.source.length,
+          fontSize: size,
+          picture: span,
+        ));
+        text += span.source.length;
+      } else {
+        assert(
+          span is! PlaceholderSpan,
+          'only a SubtitleTranscriptPicture says what text it stands for',
+        );
+        if (span is TextSpan) text += span.text?.length ?? 0;
+      }
+      return span.visitDirectChildren((InlineSpan child) => visit(child, size));
+    }
+
+    visit(span, kDefaultFontSize);
+    return SubtitleTranscriptSpanMap._(text, pictures);
+  }
+
+  /// The length of the flattened source.
+  final int textLength;
+  final List<_PictureRange> _pictures;
+
+  /// The sizes `TextPainter` needs before it can lay the line out, or null when there
+  /// is nothing to say. The same numbers `RenderParagraph` gets from the real widgets.
+  List<PlaceholderDimensions>? placeholderDimensions({
+    required TextScaler textScaler,
+    required double maxWidth,
+  }) => _pictures.isEmpty
+      ? null
+      : <PlaceholderDimensions>[
+          for (final _PictureRange range in _pictures)
+            _dimensions(range, textScaler, maxWidth),
+        ];
+
+  static PlaceholderDimensions _dimensions(
+    _PictureRange range,
+    TextScaler textScaler,
+    double maxWidth,
+  ) {
+    final double scale = textScaler.scale(range.fontSize) / range.fontSize;
+    final Size size = range.picture.size * scale;
+    return PlaceholderDimensions(
+      size: Size(math.min(size.width, maxWidth), size.height),
+      alignment: range.picture.alignment,
+    );
+  }
+
+  /// Where text offset [offset] is in the paragraph; null inside a picture, which has
+  /// no positions of its own.
+  int? spanOffsetForTextOffset(int offset) {
+    int shift = 0;
+    for (final _PictureRange range in _pictures) {
+      if (offset <= range.start) break;
+      if (offset < range.end) return null;
+      shift += range.end - range.start - 1;
+    }
+    return offset - shift;
+  }
+
+  /// The paragraph's part that shows the text from [start] to [end]. A picture that is
+  /// only partly in it is in it as a whole.
+  ({int start, int end}) spanRangeForTextRange(int start, int end) {
+    int from = start, to = end;
+    for (final _PictureRange range in _pictures) {
+      if (range.start < from && from < range.end) from = range.start;
+      if (range.start < to && to < range.end) to = range.end;
+    }
+    return (
+      start: spanOffsetForTextOffset(from)!,
+      end: spanOffsetForTextOffset(to)!,
+    );
+  }
+
+  /// The boxes of the character from [start] to [end], asked of [boxesFor] in paragraph
+  /// positions. A character drawn as part of a picture has none: there is no such
+  /// character on screen to look up.
+  List<TextBox> characterBoxes(
+    int start,
+    int end,
+    List<TextBox> Function(TextSelection selection) boxesFor,
+  ) {
+    for (final _PictureRange range in _pictures) {
+      if (range.start <= start && start < range.end) return const <TextBox>[];
+    }
+    final ({int start, int end}) span = spanRangeForTextRange(start, end);
+    return boxesFor(
+      TextSelection(baseOffset: span.start, extentOffset: span.end),
+    );
+  }
+
+  /// Whether [point] is on a picture. Asked before the characters are, because the
+  /// nearest one would answer for the rim of a picture beside it.
+  bool pictureAt(
+    Offset point,
+    List<TextBox> Function(TextSelection selection) boxesFor,
+  ) {
+    for (final _PictureRange range in _pictures) {
+      final int offset = spanOffsetForTextOffset(range.start)!;
+      final List<TextBox> boxes = boxesFor(
+        TextSelection(baseOffset: offset, extentOffset: offset + 1),
+      );
+      if (boxes.any((TextBox box) => box.toRect().contains(point))) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+typedef _PictureRange = ({
+  int start,
+  int end,
+  double fontSize,
+  SubtitleTranscriptPicture picture,
+});
+
 /// 在一个已布局的行文本 [RenderParagraph] 上，按行内 [localPosition] 反查命中的字符
 /// （BUG-874，供 [VideoSubtitleListHitTester] 用）。逻辑与 [VideoSubtitleJumpPanel] 行内 tap
 /// 的 `hitAt` 同构（同一 grapheme 映射 + 选区盒并集 + 1px 容差），只是取位置 / 选区盒改用
@@ -196,13 +360,19 @@ SubtitleListCharHit? subtitleListCharHitFromParagraph(
   // BUG-910：为 true 时只在点落在字形选区盒内才命中，跳过半字格裙边容差（barrier 关闭
   // 判定用）——点列表行距 / 行尾空白想关闭浮层不被误判成切词。查词/悬停默认 false。
   bool exactOnly = false,
-  // Where [text] starts in the paragraph, in UTF-16 units; see
-  // [SubtitleTranscriptText.leading].
+  // Where [text] starts in the flattened text of the line, in UTF-16 units; see
+  // [SubtitleTranscriptText.leading]. Pictures count as the text they stand for.
   int textStart = 0,
 }) {
   final List<int> starts = subtitleGraphemeStartOffsets(text);
   if (starts.isEmpty) return null;
   final List<int> ends = subtitleGraphemeEndOffsets(text);
+  List<TextBox> boxesFor(TextSelection selection) => paragraph
+      .getBoxesForSelection(selection, boxHeightStyle: BoxHeightStyle.max);
+  final SubtitleTranscriptSpanMap spanMap = SubtitleTranscriptSpanMap.of(
+    paragraph.text,
+  );
+  if (spanMap.pictureAt(localPosition, boxesFor)) return null;
   // BUG-916：对**每个 grapheme 的真实渲染盒**做几何命中，不再走 getPositionForOffset 的
   // caret 边界（后者把某字左右半格塌陷到同一边界、无法区分点在哪侧 → 旧实现系统性偏左一格）。
   // BUG-879：盒用 BoxHeightStyle.max 覆盖整行视觉格（含 1.25 行高的 leading），点在行距里
@@ -210,12 +380,10 @@ SubtitleListCharHit? subtitleListCharHitFromParagraph(
   final List<Rect> rects = <Rect>[
     for (int i = 0; i < starts.length; i++)
       _subtitleUnionBoxes(
-        paragraph.getBoxesForSelection(
-          TextSelection(
-            baseOffset: textStart + starts[i],
-            extentOffset: textStart + ends[i],
-          ),
-          boxHeightStyle: BoxHeightStyle.max,
+        spanMap.characterBoxes(
+          textStart + starts[i],
+          textStart + ends[i],
+          boxesFor,
         ),
       ),
   ];
@@ -297,7 +465,8 @@ class SubtitleTranscriptText extends StatefulWidget {
   final TextStyle style;
 
   /// 带自身样式的正文（字幕列表「显示特效字幕」，left3545）；挂在 [style] 之下继承
-  /// 字号 / 字体。拍平文本必须等于 [text]（逐字命中按 [text] 的 UTF-16 偏移算）。
+  /// 字号 / 字体。拍平文本必须等于 [text]（逐字命中按 [text] 的 UTF-16 偏移算；
+  /// [SubtitleTranscriptPicture] 按它代表的那段文字计）。
   /// null = 纯 [text]。键盘光标显示时退回纯文本（光标要逐字切分正文）。
   final InlineSpan? richSpan;
 
@@ -434,6 +603,8 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
           final List<int> starts = subtitleGraphemeStartOffsets(widget.text);
           final List<int> ends = subtitleGraphemeEndOffsets(widget.text);
           if (starts.isEmpty) return null;
+          final SubtitleTranscriptSpanMap spanMap =
+              SubtitleTranscriptSpanMap.of(textSpan);
           final TextPainter painter = TextPainter(
             text: textSpan,
             textAlign: TextAlign.start,
@@ -442,20 +613,31 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
             maxLines: null,
             ellipsis: null,
           );
+          List<TextBox> boxesFor(TextSelection selection) =>
+              painter.getBoxesForSelection(
+                selection,
+                boxHeightStyle: BoxHeightStyle.max,
+              );
           try {
-            painter.layout(maxWidth: maxWidth);
+            painter
+              ..setPlaceholderDimensions(
+                spanMap.placeholderDimensions(
+                  textScaler: textScaler,
+                  maxWidth: maxWidth,
+                ),
+              )
+              ..layout(maxWidth: maxWidth);
+            if (spanMap.pictureAt(localPosition, boxesFor)) return null;
             // BUG-916：与 barrier / hover 反查同款——对每个 grapheme 的真实渲染盒做几何命中，
             // 不再走 getPositionForOffset 的 caret 边界（会把某字左右半格塌陷到同一边界、
             // 系统性偏左一格）。BUG-879：BoxHeightStyle.max 覆盖整行视觉格，点在行距里也命中。
             final List<Rect> rects = <Rect>[
               for (int i = 0; i < starts.length; i++)
                 _subtitleUnionBoxes(
-                  painter.getBoxesForSelection(
-                    TextSelection(
-                      baseOffset: textStart + starts[i],
-                      extentOffset: textStart + ends[i],
-                    ),
-                    boxHeightStyle: BoxHeightStyle.max,
+                  spanMap.characterBoxes(
+                    textStart + starts[i],
+                    textStart + ends[i],
+                    boxesFor,
                   ),
                 ),
             ];
@@ -537,11 +719,18 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
   TextSpan _plainOrRichSpan() {
     final InlineSpan? rich = widget.richSpan;
     if (rich == null) return TextSpan(text: widget.text, style: widget.style);
-    assert(
-      rich.toPlainText(includeSemanticsLabels: false) == widget.text,
-      'richSpan must flatten to text',
-    );
+    assert(_flattened(rich) == widget.text, 'richSpan must flatten to text');
     return TextSpan(style: widget.style, children: <InlineSpan>[rich]);
+  }
+
+  static String _flattened(InlineSpan span) {
+    final StringBuffer text = StringBuffer();
+    span.visitChildren((InlineSpan part) {
+      if (part is SubtitleTranscriptPicture) text.write(part.source);
+      if (part is TextSpan) text.write(part.text ?? '');
+      return true;
+    });
+    return text.toString();
   }
 
   /// 没有高亮时原样返回 [child]（调用方的组件树零变化）；有高亮时在字形之下
@@ -561,15 +750,23 @@ class _SubtitleTranscriptTextState extends State<SubtitleTranscriptText> {
           widget.lookupHighlight,
         );
     if (range == null) return child;
+    final SubtitleTranscriptSpanMap spanMap = SubtitleTranscriptSpanMap.of(
+      textSpan,
+    );
+    final ({int start, int end}) span = spanMap.spanRangeForTextRange(
+      textStart + range.start,
+      textStart + range.start + range.count,
+    );
     return CustomPaint(
       key: const ValueKey<String>('subtitle-transcript-lookup-highlight'),
       painter: _SubtitleTranscriptHighlightPainter(
         textSpan: textSpan,
+        spanMap: spanMap,
         textDirection: textDirection,
         textScaler: textScaler,
         maxWidth: maxWidth,
-        start: textStart + range.start,
-        end: textStart + range.start + range.count,
+        start: span.start,
+        end: span.end,
         color: Theme.of(context).colorScheme.primary.withValues(
           alpha: kSubtitleTranscriptHighlightAlpha,
         ),
@@ -605,6 +802,7 @@ SubtitleTranscriptHighlightRange? subtitleTranscriptHighlightUtf16Range(
 class _SubtitleTranscriptHighlightPainter extends CustomPainter {
   _SubtitleTranscriptHighlightPainter({
     required this.textSpan,
+    required this.spanMap,
     required this.textDirection,
     required this.textScaler,
     required this.maxWidth,
@@ -614,6 +812,9 @@ class _SubtitleTranscriptHighlightPainter extends CustomPainter {
   });
 
   final InlineSpan textSpan;
+
+  /// The map of [textSpan]; [start] and [end] are already positions in it.
+  final SubtitleTranscriptSpanMap spanMap;
   final TextDirection textDirection;
   final TextScaler textScaler;
   final double maxWidth;
@@ -631,7 +832,14 @@ class _SubtitleTranscriptHighlightPainter extends CustomPainter {
     );
     try {
       // 与 RichText 同一组约束排版，换行位置一致。
-      painter.layout(maxWidth: maxWidth);
+      painter
+        ..setPlaceholderDimensions(
+          spanMap.placeholderDimensions(
+            textScaler: textScaler,
+            maxWidth: maxWidth,
+          ),
+        )
+        ..layout(maxWidth: maxWidth);
       final List<Rect> runs = <Rect>[];
       for (final TextBox box in painter.getBoxesForSelection(
         TextSelection(baseOffset: start, extentOffset: end),

@@ -313,6 +313,107 @@ void main() {
     });
   });
 
+  group('a strip the user sized', () {
+    double strip(double available, double? fraction) =>
+        videoPortraitStripHeight(
+          width: 390,
+          availableHeight: available,
+          customFraction: fraction,
+        );
+
+    test('is their fraction, whatever the shape of the video', () {
+      expect(strip(820, null), closeTo(390 * 9 / 16, 0.01));
+      expect(strip(820, 0.4), closeTo(328, 0.01));
+      expect(
+        videoPortraitStripHeight(
+          width: 390,
+          availableHeight: 820,
+          videoAspectRatio: 2.4,
+          customFraction: 0.4,
+        ),
+        closeTo(328, 0.01),
+      );
+    });
+
+    test('is kept between 18 and 60 percent', () {
+      expect(strip(820, 0.01), closeTo(820 * 0.18, 0.01));
+      expect(strip(820, 0.95), closeTo(820 * 0.60, 0.01));
+    });
+
+    test('leaves the chat 160 below the handle', () {
+      for (double available = 215; available <= 1000; available += 5) {
+        for (final double fraction in <double>[0.18, 0.4, 0.6, 1]) {
+          final double height = strip(available, fraction);
+          expect(
+            available - height - kVideoPortraitSplitGap,
+            greaterThanOrEqualTo(kVideoPortraitLiveChatMinHeight - 0.01),
+            reason: '$fraction of $available',
+          );
+          expect(height, greaterThanOrEqualTo(available * 0.18 - 0.01));
+        }
+      }
+    });
+
+    test('has a height in a window with room for neither', () {
+      expect(strip(120, 0.6), closeTo(120 * 0.18, 0.01));
+      expect(strip(0, 0.6), 0);
+      expect(strip(-20, 0.6), 0);
+    });
+
+    test('moves the top of the lookup card with it, on a phone only', () {
+      const Size phone = Size(390, 844);
+      double bottom(VideoPortraitLayoutKind kind, Size screen) =>
+          videoPortraitVideoBottom(
+            kind: kind,
+            screen: screen,
+            topInset: 24,
+            customFraction: 0.5,
+          );
+      final double video = bottom(VideoPortraitLayoutKind.stacked, phone);
+      expect(video, closeTo(24 + 410, 0.01));
+      expect(
+        VideoLiveLookupHeights(
+          screen: phone,
+          videoBottom: video,
+          remembered: 0,
+        ).full,
+        closeTo(844 - 434, 0.01),
+      );
+      const Size tablet = Size(800, 1280);
+      expect(
+        bottom(VideoPortraitLayoutKind.split, tablet),
+        videoPortraitVideoBottom(
+          kind: VideoPortraitLayoutKind.split,
+          screen: tablet,
+          topInset: 24,
+        ),
+      );
+      expect(bottom(VideoPortraitLayoutKind.none, phone), 0);
+    });
+  });
+
+  group('videoLiveChatPanelWidth', () {
+    test('follows the screen until it is set', () {
+      expect(videoLiveChatPanelWidth(screenWidth: 640), 240);
+      expect(videoLiveChatPanelWidth(screenWidth: 1000), closeTo(280, 0.01));
+      expect(videoLiveChatPanelWidth(screenWidth: 2560), 420);
+    });
+
+    test('is what the user set, between 200 and 60 percent', () {
+      double width(double screen, double custom) =>
+          videoLiveChatPanelWidth(screenWidth: screen, customWidth: custom);
+      expect(width(844, 300), 300);
+      expect(width(844, 50), 200);
+      // Dragged past the edge of the screen is as narrow as it gets, not back
+      // to following the screen.
+      expect(width(844, 0), 200);
+      expect(width(844, -30), 200);
+      expect(width(844, 900), closeTo(844 * 0.6, 0.01));
+      // A window narrower than that still has a chat to read.
+      expect(width(300, 900), 240);
+    });
+  });
+
   group('lookup card next to a live chat', () {
     VideoLiveLookupHeights heights({
       Size screen = const Size(390, 844),

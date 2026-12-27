@@ -8056,6 +8056,13 @@ class AppModel
   Future<void> setVideoPortraitLookupHeight(double value) =>
       prefsRepo.setVideoPortraitLookupHeight(value);
 
+  /// The share of the height the portrait live layout gives the video; see
+  /// [PreferencesRepository.videoPortraitStripFraction].
+  double get videoPortraitStripFraction => prefsRepo.videoPortraitStripFraction;
+
+  Future<void> setVideoPortraitStripFraction(double value) =>
+      prefsRepo.setVideoPortraitStripFraction(value);
+
   /// YouTube 直播回放带聊天回放时开始播放就打开聊天栏，默认关（拍板台 zTedU_pOQF）。
   bool get videoLiveChatAutoOpen => prefsRepo.videoLiveChatAutoOpen;
 
@@ -8067,6 +8074,13 @@ class AppModel
 
   Future<void> setVideoLiveChatShowAuthor(bool value) =>
       prefsRepo.setVideoLiveChatShowAuthor(value);
+
+  /// The width of the chat next to the video in landscape; see
+  /// [PreferencesRepository.videoLiveChatWidth].
+  double get videoLiveChatWidth => prefsRepo.videoLiveChatWidth;
+
+  Future<void> setVideoLiveChatWidth(double value) =>
+      prefsRepo.setVideoLiveChatWidth(value);
 
   /// 手机 / 平板切出 app 或锁屏后视频声音继续播，默认关（拍板台 42UUu_kcwD）。
   bool get videoBackgroundPlay => prefsRepo.videoBackgroundPlay;

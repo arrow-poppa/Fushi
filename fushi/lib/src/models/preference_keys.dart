@@ -1356,6 +1356,9 @@ const Set<String> kKnownPreferenceKeys = <String>{
   // 播放就打开聊天栏；show_author 默认 true = 聊天栏每条消息上方显示发送者。
   'video_live_chat_auto_open',
   'video_live_chat_show_author',
+  // double（默认 0 = 按屏宽自适应）：横屏聊天栏的宽度（逻辑像素），见
+  // PreferencesRepository.videoLiveChatWidth。
+  'video_live_chat_width',
   'video_lock_window_aspect_ratio',
   // int（默认 -1 = 自动）：媒体服务器（Jellyfin/Emby）串流画质档在
   // JellyfinVideoClient.kQualityPresets 里的下标；选档 = 向服务器声明码率 / 宽度上限，
@@ -1393,6 +1396,9 @@ const Set<String> kKnownPreferenceKeys = <String>{
   // double（默认 0 = 半屏）：竖屏直播聊天旁、底部停靠的查词卡高度（逻辑像素），见
   // PreferencesRepository.videoPortraitLookupHeight。
   'video_portrait_lookup_height',
+  // double（默认 0 = 按画面比例）：竖屏直播版式里视频那一条占的高度比例，见
+  // PreferencesRepository.videoPortraitStripFraction。
+  'video_portrait_strip_fraction',
   // bool（默认 true，拍板台 P9AS-fvjJh）：手机竖屏看横版视频时用「视频在上、当前句 +
   // 字幕列表在下」的学习版式；关掉 = 竖屏也是画面铺满、字幕压在画面上。
   'video_portrait_subtitle_list',

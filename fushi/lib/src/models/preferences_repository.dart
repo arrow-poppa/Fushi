@@ -3552,6 +3552,18 @@ class PreferencesRepository extends ChangeNotifier
     notifyListeners();
   }
 
+  /// How much of the height below the status bar the video of the portrait live
+  /// layout takes, the chat having the rest. 0 (the default) follows the shape
+  /// of the video. The layout fits a stored fraction to the screen it is on.
+  double get videoPortraitStripFraction =>
+      (getPref('video_portrait_strip_fraction', defaultValue: 0) as num)
+          .toDouble();
+
+  Future<void> setVideoPortraitStripFraction(double value) async {
+    await setPref('video_portrait_strip_fraction', value);
+    notifyListeners();
+  }
+
   /// 拍板台 zTedU_pOQF：YouTube 直播回放带聊天回放时，开始播放就打开聊天栏（默认关）。
   bool get videoLiveChatAutoOpen =>
       getPref('video_live_chat_auto_open', defaultValue: false) as bool;
@@ -3567,6 +3579,17 @@ class PreferencesRepository extends ChangeNotifier
 
   Future<void> setVideoLiveChatShowAuthor(bool value) async {
     await setPref('video_live_chat_show_author', value);
+    notifyListeners();
+  }
+
+  /// The width, in logical pixels, of the chat next to the video in landscape.
+  /// 0 (the default) follows the screen. The page fits a stored width to the
+  /// screen it is shown on.
+  double get videoLiveChatWidth =>
+      (getPref('video_live_chat_width', defaultValue: 0) as num).toDouble();
+
+  Future<void> setVideoLiveChatWidth(double value) async {
+    await setPref('video_live_chat_width', value);
     notifyListeners();
   }
 

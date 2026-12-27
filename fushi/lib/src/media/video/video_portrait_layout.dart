@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
 import 'package:fushi/src/media/video/video_orientation_policy.dart';
+import 'package:fushi/src/media/video/video_split_handle.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
 import 'package:fushi/src/utils/components/fushi_animated_size.dart';
 import 'package:fushi/src/utils/components/fushi_floating_toolbar.dart';
@@ -30,6 +31,35 @@ class VideoPortraitTabSpec {
   final Widget Function(BuildContext context, EdgeInsets insets) builder;
 }
 
+/// What the handle between the video and the pane of [VideoPortraitLayout]
+/// does, and how it looks.
+@immutable
+class VideoPortraitStripResize {
+  const VideoPortraitStripResize({
+    required this.onChanged,
+    required this.onEnd,
+    required this.onCancel,
+    required this.onReset,
+    required this.label,
+    required this.color,
+    required this.background,
+  });
+
+  /// The video now takes this fraction of the height, within the limits of
+  /// [videoPortraitCustomStripHeight].
+  final ValueChanged<double> onChanged;
+  final VoidCallback onEnd;
+  final VoidCallback onCancel;
+
+  /// Back to the height that follows the video's shape.
+  final VoidCallback onReset;
+  final String label;
+  final Color color;
+
+  /// The gap the handle is in, in the colour of the pane below it.
+  final Color background;
+}
+
 /// 竖屏学习版式（拍板台 P9AS-fvjJh 设计图 A / B，平板分栏见第 6 点）。
 ///
 /// * [VideoPortraitLayoutKind.stacked]（手机）：视频按比例贴顶（控件只盖在这一条上），
@@ -47,6 +77,8 @@ class VideoPortraitLayout extends StatelessWidget {
     this.currentCue,
     this.toolbar,
     this.videoAspectRatio,
+    this.stripFraction,
+    this.stripResize,
     super.key,
   }) : assert(kind != VideoPortraitLayoutKind.none);
 
@@ -63,6 +95,13 @@ class VideoPortraitLayout extends StatelessWidget {
   /// 底部浮动工具栏；为 null 时不占位。
   final Widget? toolbar;
 
+  /// The fraction of the height the user gave the video; null follows its shape.
+  /// Only the stacked layout has the two above each other.
+  final double? stripFraction;
+
+  /// Puts a handle between the video and the pane of the stacked layout.
+  final VideoPortraitStripResize? stripResize;
+
   /// 浮动工具栏占的高度（含上下留白），页签内容据此让位。
   static const double toolbarReserve = 76;
 
@@ -75,17 +114,14 @@ class VideoPortraitLayout extends StatelessWidget {
       screen: screen,
       topInset: padding.top,
       videoAspectRatio: videoAspectRatio,
+      customFraction: stripFraction,
     );
-    final Widget strip = ColoredBox(
+    Widget strip(double height) => ColoredBox(
       key: const ValueKey<String>('video-portrait-strip'),
       color: Colors.black,
       child: Padding(
         padding: EdgeInsets.only(top: padding.top),
-        child: SizedBox(
-          height: videoBottom - padding.top,
-          width: double.infinity,
-          child: video,
-        ),
+        child: SizedBox(height: height, width: double.infinity, child: video),
       ),
     );
     final Widget? floatingToolbar = toolbar == null
@@ -107,7 +143,7 @@ class VideoPortraitLayout extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
-                    strip,
+                    strip(videoBottom - padding.top),
                     Expanded(
                       child: FushiStaggeredEntrance(
                         index: 0,
@@ -130,49 +166,126 @@ class VideoPortraitLayout extends StatelessWidget {
               ),
             ],
           ),
-          _ => Column(
-            key: const ValueKey<String>('video-portrait-stacked'),
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              strip,
-              // Kept as a slot so the pane is not remounted when a subtitle
-              // arrives.
-              FushiStaggeredEntrance(
-                index: 0,
-                child: currentCue ?? const SizedBox.shrink(),
-              ),
-              Expanded(
-                child: Stack(
-                  children: <Widget>[
-                    Positioned.fill(
-                      child: FushiStaggeredEntrance(
-                        index: 1,
-                        child: pane(
-                          EdgeInsets.only(
-                            bottom:
-                                padding.bottom +
-                                (floatingToolbar == null ? 0 : toolbarReserve),
-                          ),
-                        ),
-                      ),
-                    ),
-                    if (floatingToolbar != null)
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        child: FushiStaggeredEntrance(
-                          index: 2,
-                          child: floatingToolbar,
-                        ),
-                      ),
-                  ],
+          _ => _stacked(
+            strip: strip,
+            height: videoBottom - padding.top,
+            available: screen.height - padding.top,
+            topInset: padding.top,
+            // Built once and not for each height: those change with every frame
+            // the keyboard takes to come up.
+            pane: FushiStaggeredEntrance(
+              index: 1,
+              child: pane(
+                EdgeInsets.only(
+                  bottom:
+                      padding.bottom +
+                      (floatingToolbar == null ? 0 : toolbarReserve),
                 ),
               ),
-            ],
+            ),
+            floatingToolbar: floatingToolbar,
           ),
         },
       ),
+    );
+  }
+
+  /// The phone layout, with the video at [height] of the [available] one.
+  Widget _stacked({
+    required Widget Function(double height) strip,
+    required double height,
+    required double available,
+    required double topInset,
+    required Widget pane,
+    required Widget? floatingToolbar,
+  }) {
+    // Kept as a slot so the pane is not remounted when a subtitle arrives.
+    final Widget cue = FushiStaggeredEntrance(
+      index: 0,
+      child: currentCue ?? const SizedBox.shrink(),
+    );
+    return LayoutBuilder(
+      builder: (BuildContext _, BoxConstraints constraints) {
+        // The keyboard takes from the room, not from the screen. A height the
+        // user picked without it gives way, or there would be no chat left to
+        // write in; the one that follows the video's shape is never that tall.
+        final double room = constraints.maxHeight - topInset;
+        final double stripHeight = stripFraction == null
+            ? height
+            : videoPortraitCustomStripHeight(
+                availableHeight: room,
+                height: height,
+              );
+        // No handle where it would take from a chat that is short of room as it
+        // is. The user's own heights always leave enough, give or take the
+        // rounding.
+        final VideoPortraitStripResize? resize =
+            room - stripHeight - kVideoPortraitSplitGap >
+                kVideoPortraitLiveChatMinHeight - 1
+            ? stripResize
+            : null;
+        return Column(
+          key: const ValueKey<String>('video-portrait-stacked'),
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            strip(stripHeight),
+            cue,
+            Expanded(
+              child: Stack(
+                children: <Widget>[
+                  Positioned.fill(
+                    top: resize == null ? 0 : kVideoPortraitSplitGap,
+                    child: pane,
+                  ),
+                  if (resize != null) ...<Widget>[
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      height: kVideoPortraitSplitGap,
+                      child: ColoredBox(color: resize.background),
+                    ),
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      child: VideoSplitHandle(
+                        key: const ValueKey<String>(
+                          'video-portrait-split-handle',
+                        ),
+                        axis: Axis.vertical,
+                        extent: stripHeight,
+                        onChanged: (double dragged) => resize.onChanged(
+                          videoPortraitCustomStripHeight(
+                                availableHeight: available,
+                                height: dragged,
+                              ) /
+                              available,
+                        ),
+                        onEnd: resize.onEnd,
+                        onCancel: resize.onCancel,
+                        onReset: resize.onReset,
+                        label: resize.label,
+                        color: resize.color,
+                      ),
+                    ),
+                  ],
+                  if (floatingToolbar != null)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: FushiStaggeredEntrance(
+                        index: 2,
+                        child: floatingToolbar,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }

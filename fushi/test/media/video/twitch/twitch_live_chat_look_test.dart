@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
+import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
@@ -386,6 +387,64 @@ void main() {
       });
     }
   });
+
+  for (final bool glass in <bool>[false, true]) {
+    testWidgets('fits the least width it can be dragged to in landscape, '
+        '${glass ? 'Apple' : 'MD3'}', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(640, 360);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final double width = videoLiveChatPanelWidth(
+        screenWidth: 640,
+        customWidth: 1,
+      );
+      expect(width, 200);
+      final _Chat chat = _Chat(<LiveChatEntry>[
+        _entry(
+          text: 'averyveryverylongwordwithoutanyspaceinit and some more',
+          receivedAt: DateTime(2026, 1, 2, 20, 25),
+        ),
+      ], canSend: true);
+      addTearDown(chat.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: _theme(Brightness.dark, glass: glass),
+          home: FushiGlassScope(
+            child: Scaffold(
+              body: Align(
+                alignment: Alignment.centerRight,
+                child: Builder(
+                  builder: (BuildContext context) => VideoLiveChatPanel(
+                    chat: chat,
+                    width: width,
+                    colorScheme: Theme.of(context).colorScheme,
+                    headerBanner: TwitchThemeScope(
+                      child: TwitchPlayerChannelHeader(
+                        info: const TwitchPlayerChannelInfo(
+                          login: 'a_channel_with_a_long_name',
+                          displayName: 'A_Channel_With_A_Long_Name',
+                          title: 'A title that does not fit either',
+                          category: 'Just Chatting',
+                          viewerCount: 12345,
+                          isPartner: true,
+                        ),
+                        onTap: () {},
+                      ),
+                    ),
+                    onClose: () {},
+                    onLookup: (_, _, _) {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(VideoLiveChatPanel)).width, 200);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   group('the composer', () {
     final Finder field = find.byType(FushiTextFieldControl);

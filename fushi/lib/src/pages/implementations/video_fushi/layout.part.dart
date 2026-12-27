@@ -1383,6 +1383,7 @@ extension _VideoLayout on _VideoFushiPageState {
           screen: MediaQuery.sizeOf(context),
           topInset: MediaQuery.paddingOf(context).top,
           videoAspectRatio: _videoAspectRatio,
+          customFraction: _portraitStripFraction,
         );
         if (portrait != VideoPortraitLayoutKind.none) {
           return _buildPortraitLayout(controller, video, portrait);

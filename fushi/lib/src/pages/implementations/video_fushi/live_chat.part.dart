@@ -313,8 +313,45 @@ extension _VideoLiveChat on _VideoFushiPageState {
     );
   }
 
+  /// The handle on the left edge of the landscape chat, which is [width] wide on
+  /// a screen of [screenWidth]. Remembered when let go; a double tap goes back to
+  /// the width that follows the screen (0).
+  Widget _liveChatResizeHandle({
+    required double screenWidth,
+    required double width,
+    required ColorScheme colorScheme,
+  }) {
+    void end({double? keep}) {
+      if (keep != null) unawaited(appModel.setVideoLiveChatWidth(keep));
+      _rebuild(() => _liveChatWidthDrag = null);
+    }
+
+    return VideoSplitHandle(
+      key: const ValueKey<String>('video-live-chat-resize-handle'),
+      axis: Axis.horizontal,
+      extent: width,
+      onChanged: (double dragged) => _rebuild(
+        () => _liveChatWidthDrag = videoLiveChatPanelWidth(
+          screenWidth: screenWidth,
+          customWidth: dragged,
+        ),
+      ),
+      onEnd: () => end(keep: _liveChatWidthDrag),
+      onCancel: () {
+        if (_liveChatWidthDrag != null) end();
+      },
+      onReset: () => end(keep: 0),
+      label: t.game_stream_rail_resize,
+      color: colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+      hitWidth: isMobilePlatform ? 24 : 8,
+      // 与字幕列表的把手共用同一个让位标志（BUG-930）：悬在把手上时侧栏不强设光标。
+      onHover: (bool hovered) => _pointerOverSubtitleResizeHandle = hovered,
+    );
+  }
+
   /// 横屏：画面格 + 右侧聊天栏列（与 [_subtitleJumpSidePanel] 同一套推挤几何与光标处理，
-  /// 宽度按屏宽自适应）。没有聊天回放时列宽恒 0、[content] 原样铺满。
+  /// 宽度没拖过时按屏宽自适应，见 [videoLiveChatPanelWidth]）。没有聊天回放时列宽恒 0、
+  /// [content] 原样铺满。
   Widget _liveChatSidePanel(
     VideoPlayerController controller,
     bool visible,
@@ -322,7 +359,11 @@ extension _VideoLiveChat on _VideoFushiPageState {
   ) {
     final ColorScheme cs = _videoChromeColorScheme(context);
     final double screenWidth = MediaQuery.sizeOf(context).width;
-    final double panelWidth = (screenWidth * 0.28).clamp(240.0, 420.0);
+    final double storedWidth = appModel.videoLiveChatWidth;
+    final double panelWidth = videoLiveChatPanelWidth(
+      screenWidth: screenWidth,
+      customWidth: _liveChatWidthDrag ?? (storedWidth > 0 ? storedWidth : null),
+    );
     final EdgeInsets systemPadding = obstructedSafeInsets(
       MediaQuery.paddingOf(context),
       sensorHousingEdge.value,
@@ -350,16 +391,30 @@ extension _VideoLiveChat on _VideoFushiPageState {
         if (live == null) return const SizedBox.shrink();
         return _withSidePanelOpaqueCursor(
           _withSubtitleListCursorReveal(
-            VideoSidebarGamepadHost.wrap(
-              controller: _sidebarGamepadController,
-              child: _buildLiveChatPanel(
-                live,
-                key: const ValueKey<String>('video-live-chat-panel'),
-                width: panelWidth,
-                safeInsets: panelSafeInsets,
-                colorScheme: cs,
-                onClose: _closeLiveChat,
-              ),
+            Stack(
+              children: <Widget>[
+                VideoSidebarGamepadHost.wrap(
+                  controller: _sidebarGamepadController,
+                  child: _buildLiveChatPanel(
+                    live,
+                    key: const ValueKey<String>('video-live-chat-panel'),
+                    width: panelWidth,
+                    safeInsets: panelSafeInsets,
+                    colorScheme: cs,
+                    onClose: _closeLiveChat,
+                  ),
+                ),
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  child: _liveChatResizeHandle(
+                    screenWidth: screenWidth,
+                    width: panelWidth,
+                    colorScheme: cs,
+                  ),
+                ),
+              ],
             ),
           ),
         );

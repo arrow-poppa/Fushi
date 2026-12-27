@@ -227,6 +227,46 @@ extension _VideoPortrait on _VideoFushiPageState {
     );
   }
 
+  /// The fraction of the height the user gave the video of the live layout; null
+  /// follows its shape. The layout and the lookup card's top edge
+  /// ([_VideoFushiPageState._portraitVideoBottom]) both go by this one.
+  double? get _portraitStripFraction {
+    if (!_portraitLiveChatOnlyNow) return null;
+    final double fraction =
+        _portraitStripFractionDrag ?? appModel.videoPortraitStripFraction;
+    return fraction > 0 ? fraction : null;
+  }
+
+  /// Ends a drag of the line between video and chat. With [fraction] it is
+  /// remembered (0 = the video's shape decides again).
+  void _endPortraitStripDrag({double? fraction}) {
+    if (fraction != null) {
+      unawaited(appModel.setVideoPortraitStripFraction(fraction));
+    } else if (_portraitStripFractionDrag == null) {
+      return;
+    }
+    _rebuild(() => _portraitStripFractionDrag = null);
+  }
+
+  /// The handle between the video and the [chat] of the live layout.
+  VideoPortraitStripResize _portraitStripResize(VideoLiveChatController chat) {
+    final ColorScheme cs = _videoChromeColorScheme(context);
+    return VideoPortraitStripResize(
+      onChanged: (double fraction) =>
+          _rebuild(() => _portraitStripFractionDrag = fraction),
+      onEnd: () => _endPortraitStripDrag(fraction: _portraitStripFractionDrag),
+      onCancel: _endPortraitStripDrag,
+      onReset: () => _endPortraitStripDrag(fraction: 0),
+      label: TwitchText.resizeVideo,
+      color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+      background: VideoLiveChatPanel.surfaceColor(
+        context,
+        colorScheme: cs,
+        realtime: chat.realtime,
+      ),
+    );
+  }
+
   /// The live overlay's rotate button: the same rotation as the player's own,
   /// remembered so that back returns to portrait first.
   void _openLandscapeFromLiveOverlay() {
@@ -283,6 +323,8 @@ extension _VideoPortrait on _VideoFushiPageState {
       key: const ValueKey<String>('video-portrait-layout'),
       kind: kind,
       videoAspectRatio: _videoAspectRatio,
+      stripFraction: _portraitStripFraction,
+      stripResize: chatOnly == null ? null : _portraitStripResize(chatOnly),
       video: _webMode ? _wrapWebVideoSurface(video) : video,
       currentCue: chatOnly != null
           ? null

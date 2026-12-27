@@ -183,14 +183,52 @@ VideoPortraitLayoutKind resolveVideoPortraitLayout({
       : VideoPortraitLayoutKind.stacked;
 }
 
+/// The least and the most of the height the user can give the video of the
+/// portrait live layout.
+const double kVideoPortraitStripMinFraction = 0.18;
+const double kVideoPortraitStripMaxFraction = 0.60;
+
+/// The height the chat keeps below a strip the user sized.
+const double kVideoPortraitLiveChatMinHeight = 160;
+
+/// The room between the video and the chat that shows the handle to size them.
+const double kVideoPortraitSplitGap = 16;
+
+/// [height] as the user can have it for the video of the portrait live layout,
+/// with [availableHeight] for video and chat together. The chat keeps
+/// [kVideoPortraitLiveChatMinHeight], unless that left the video less than its
+/// own least.
+double videoPortraitCustomStripHeight({
+  required double availableHeight,
+  required double height,
+}) {
+  if (availableHeight <= 0) return 0;
+  final double least = availableHeight * kVideoPortraitStripMinFraction;
+  final double most = math.min(
+    availableHeight * kVideoPortraitStripMaxFraction,
+    availableHeight - kVideoPortraitLiveChatMinHeight - kVideoPortraitSplitGap,
+  );
+  return height.clamp(least, math.max(least, most)).toDouble();
+}
+
 /// 竖屏版式里视频那一条的高度：按视频比例（未知按 16:9），比例夹在 1:1..2.4:1 之间
 /// （再宽的片子也不至于扁成一条线），且不超过可用高度的 [maxFraction]。
+///
+/// [customFraction] 是用户给直播版式拖出来的占比（见 [videoPortraitCustomStripHeight]）；
+/// null = 没拖过，按上面的比例算。画面按比例缩放进这一条，拖高了上下留黑边、不裁切。
 double videoPortraitStripHeight({
   required double width,
   required double availableHeight,
   double? videoAspectRatio,
   double maxFraction = 0.45,
+  double? customFraction,
 }) {
+  if (customFraction != null) {
+    return videoPortraitCustomStripHeight(
+      availableHeight: availableHeight,
+      height: availableHeight * customFraction,
+    );
+  }
   final double aspect = (videoAspectRatio ?? 16 / 9).clamp(1.0, 2.4);
   final double natural = width / aspect;
   final double cap = availableHeight * maxFraction;
@@ -284,11 +322,13 @@ double videoPortraitSplitPaneWidth(double screenWidth) =>
 /// 竖屏学习版式里视频条下沿到屏顶的距离（含顶部安全区）。页面据此让查词卡展开时停在
 /// 视频下沿（视频始终看得见），版式组件据此摆视频条——两边同一个函数，不各算各的。
 /// [kind] 为 [VideoPortraitLayoutKind.none] 时返回 0（画面铺满，查词卡直接从底部升起）。
+/// [customFraction] 见 [videoPortraitStripHeight]，只有手机的上下版式有这条分界线。
 double videoPortraitVideoBottom({
   required VideoPortraitLayoutKind kind,
   required Size screen,
   required double topInset,
   double? videoAspectRatio,
+  double? customFraction,
 }) {
   final double columnWidth = switch (kind) {
     VideoPortraitLayoutKind.none => 0,
@@ -302,5 +342,17 @@ double videoPortraitVideoBottom({
         width: columnWidth,
         availableHeight: screen.height - topInset,
         videoAspectRatio: videoAspectRatio,
+        customFraction: kind == VideoPortraitLayoutKind.stacked
+            ? customFraction
+            : null,
       );
 }
+
+/// The width of the chat next to the video in landscape. [customWidth] is what
+/// the user dragged it to; null follows the screen.
+double videoLiveChatPanelWidth({
+  required double screenWidth,
+  double? customWidth,
+}) => customWidth == null
+    ? (screenWidth * 0.28).clamp(240.0, 420.0)
+    : customWidth.clamp(200.0, math.max(240.0, screenWidth * 0.60)).toDouble();

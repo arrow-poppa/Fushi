@@ -600,6 +600,21 @@ Widget _portraitLiveScene(
     builder: (context) => VideoPortraitLayout(
       kind: VideoPortraitLayoutKind.stacked,
       videoAspectRatio: 16 / 9,
+      stripResize: VideoPortraitStripResize(
+        onChanged: (_) {},
+        onEnd: () {},
+        onCancel: () {},
+        onReset: () {},
+        label: TwitchText.resizeVideo,
+        color: Theme.of(
+          context,
+        ).colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+        background: VideoLiveChatPanel.surfaceColor(
+          context,
+          colorScheme: Theme.of(context).colorScheme,
+          realtime: true,
+        ),
+      ),
       video: Stack(
         fit: StackFit.expand,
         children: [

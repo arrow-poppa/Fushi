@@ -376,6 +376,7 @@ import 'package:fushi_twitch/fushi_twitch.dart'
     show ResolvedPlaybackSource, TwitchClient;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
+import 'package:fushi/src/media/video/video_split_handle.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
 import 'package:fushi/src/media/video/video_live_mini_player.dart';
 import 'package:fushi/src/media/video/video_live_stats.dart';
@@ -3202,6 +3203,13 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// 竖屏学习版式视频条下沿到屏顶的距离（版式 build 时记下；普通布局为 0）。查词卡
   /// 停靠几何在根 Overlay 的 layout 回调里读它，不在那里借本页 context 重算。
   double _portraitVideoBottom = 0;
+
+  /// The fraction the video of the portrait live layout takes while the handle
+  /// under it is dragged; null = no drag, the preference counts.
+  double? _portraitStripFractionDrag;
+
+  /// The width of the landscape chat while its edge is dragged; null = no drag.
+  double? _liveChatWidthDrag;
 
   /// 视频画面（media_kit [Video] 连同 controls）在横屏布局与竖屏学习版式之间搬家时
   /// 保留同一个 element，转屏不重建播放器 chrome 的状态。

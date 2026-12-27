@@ -567,6 +567,7 @@ void main() {
         'GET /helix/videos',
         'GET /helix/clips',
         'GET /helix/schedule',
+        'GET /helix/channels/followed',
       ];
       for (final route in routes) {
         twitch.mock.routes[route] = (seen, response) => _reply(response, 200, {
@@ -585,6 +586,7 @@ void main() {
         (cursor) => client.videos(userId: '100', cursor: cursor),
         (cursor) => client.clips(broadcasterId: '100', cursor: cursor),
         (cursor) => client.schedule('100', cursor: cursor),
+        (cursor) => client.followedChannels(cursor: cursor),
       ];
 
       for (final (index, call) in calls.indexed) {
@@ -657,6 +659,138 @@ void main() {
         expect(error.code, 'forbidden');
         expect(error.status, 403);
         expect(twitch.mock.count('GET /helix/videos'), 0);
+      },
+    );
+
+    test(
+      'followed channels come with their profiles in two requests',
+      () async {
+        final twitch = await _Twitch.start();
+        twitch.followedIds = ['100', '200', '300', 'not an id'];
+        final client = await _newClient(twitch, _Vault());
+        await _signIn(client);
+
+        final page = await client.followedChannels(first: 40);
+
+        expect(page.cursor, isNull);
+        expect(page.items.map((c) => c.broadcasterId), ['100', '200', '300']);
+        final channel = page.items.first;
+        expect(channel.broadcasterLogin, 'somechannel');
+        expect(channel.broadcasterName, 'SomeChannel');
+        expect(channel.followedAt, DateTime.utc(2024, 5));
+        expect(channel.profile?.id, '100');
+        expect(channel.profile?.profileImageUrl, isNotEmpty);
+        expect(page.items.last.profile, isNull, reason: 'no such account');
+        final follows = twitch.mock
+            .where('GET /helix/channels/followed')
+            .single;
+        expect(follows.uri.queryParameters, {'user_id': '42', 'first': '40'});
+        final profiles = twitch.mock
+            .where('GET /helix/users')
+            .where((seen) => seen.uri.queryParametersAll.containsKey('id'))
+            .single;
+        expect(profiles.uri.queryParametersAll['id'], ['100', '200', '300']);
+        expect(twitch.mock.count('GET /helix/videos'), 0);
+      },
+    );
+
+    test('a refused followed list is thrown as it is', () async {
+      final twitch = await _Twitch.start();
+      twitch.mock.routes['GET /helix/channels/followed'] = (seen, response) =>
+          _reply(response, 403, {'status': 403, 'message': 'refused'});
+      final client = await _newClient(twitch, _Vault());
+      await _signIn(client);
+
+      final error = await _fails(client.followedChannels());
+
+      expect(error.code, 'forbidden');
+      expect(error.status, 403);
+    });
+
+    test(
+      'recent archives ask once per channel and outlive one failure',
+      () async {
+        final twitch = await _Twitch.start();
+        twitch.mock.routes['GET /helix/videos'] = (seen, response) {
+          final userId = seen.uri.queryParameters['user_id'];
+          if (userId == '200') {
+            return _reply(response, 403, {'status': 403, 'message': 'refused'});
+          }
+          return _reply(response, 200, {
+            'data': [
+              _archive('9$userId', userId!, '2026-01-0${userId[0]}T00:00:00Z'),
+            ],
+            'pagination': {'cursor': 'more'},
+          });
+        };
+        final client = await _newClient(twitch, _Vault());
+        await _signIn(client);
+
+        final archives = await client.recentArchives([
+          '100',
+          '200',
+          '300',
+          '100',
+        ], perChannel: 2);
+
+        expect(archives.map((vod) => vod.id), ['9300', '9100']);
+        final asked = twitch.mock.where('GET /helix/videos');
+        expect(
+          asked.map((seen) => seen.uri.queryParameters['user_id']).toSet(),
+          {'100', '200', '300'},
+        );
+        expect(asked, hasLength(3));
+        for (final seen in asked) {
+          expect(seen.uri.queryParameters['type'], 'archive');
+          expect(seen.uri.queryParameters['first'], '2');
+        }
+        expect(
+          (await _fails(client.recentArchives(['200']))).code,
+          'forbidden',
+        );
+        expect(
+          (await _fails(client.recentArchives([]))).code,
+          'invalid_request',
+        );
+      },
+    );
+
+    test(
+      'a deleted video does not hide the others asked for with it',
+      () async {
+        final twitch = await _Twitch.start();
+        twitch.mock.routes['GET /helix/videos'] = (seen, response) {
+          final ids = seen.uri.queryParametersAll['id']!;
+          // The whole batch is refused when one of its videos is gone.
+          if (ids.contains('2')) {
+            return _reply(response, 404, {
+              'status': 404,
+              'message': 'not found',
+            });
+          }
+          return _reply(response, 200, {
+            'data': [
+              for (final id in ids) _archive(id, '100', '2026-01-01T00:00:00Z'),
+            ],
+            'pagination': {},
+          });
+        };
+        final client = await _newClient(twitch, _Vault());
+        await _signIn(client);
+
+        final whole = await client.videos(ids: ['1', '3']);
+        expect(whole.items.map((vod) => vod.id), ['1', '3']);
+        final batch = twitch.mock.where('GET /helix/videos').single;
+        expect(batch.uri.queryParametersAll, {
+          'id': ['1', '3'],
+        }, reason: 'page size and filters only go with a user or a game');
+
+        final partial = await client.videos(ids: ['1', '2', '3']);
+        expect(partial.items.map((vod) => vod.id), ['1', '3']);
+        expect(partial.cursor, isNull);
+        final none = await client.videos(ids: ['2', '2']);
+        expect(none.items, isEmpty);
+        expect((await _fails(client.videos(ids: ['2']))).code, 'not_found');
       },
     );
 
@@ -2659,6 +2793,21 @@ final class _Mock {
     }
   }
 }
+
+Map<String, Object?> _archive(String id, String userId, String published) => {
+  'id': id,
+  'user_id': userId,
+  'user_login': 'user$userId',
+  'user_name': 'User$userId',
+  'title': 'Past stream $id',
+  'created_at': published,
+  'published_at': published,
+  'duration': '1h0m0s',
+  'view_count': 1,
+  'url': 'https://www.twitch.tv/videos/$id',
+  'thumbnail_url': '',
+  'type': 'archive',
+};
 
 /// Twitch's OAuth and Helix surfaces, reduced to what the core calls.
 final class _Twitch {

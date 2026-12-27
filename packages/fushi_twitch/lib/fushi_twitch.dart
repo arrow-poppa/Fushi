@@ -1052,6 +1052,27 @@ interface class TwitchClient {
         'first': first,
       }, (d) => _list(d['items'], TwitchFollowedCarouselItem.fromJson));
 
+  /// One page of the channels the signed-in user follows, newest follow first,
+  /// each with its profile when Twitch gives it.
+  Future<TwitchPage<TwitchFollowedChannel>> followedChannels({
+    int first = 20,
+    String? cursor,
+  }) => _read('followed_channels', {
+    'first': first,
+    if (cursor != null) 'cursor': cursor,
+  }, (d) => _page(d, TwitchFollowedChannel.fromJson));
+
+  /// The latest archived broadcasts of up to eight channels, newest first, in
+  /// one native call that asks Twitch about all of them at once. A channel that
+  /// cannot be read is left out; it throws only when none can.
+  Future<List<TwitchVod>> recentArchives(
+    List<String> userIds, {
+    int perChannel = 1,
+  }) => _read('recent_archives', {
+    'userIds': userIds,
+    'perChannel': perChannel,
+  }, (d) => _list(d['items'], TwitchVod.fromJson));
+
   /// Coarse-grained channel page query returning profile, follower total,
   /// follow status, recent videos, featured clips, categories, and schedule in
   /// a single native call.
@@ -1092,6 +1113,9 @@ interface class TwitchClient {
         await _call('unfollow', {'broadcasterId': broadcasterId});
       });
 
+  /// Videos by id, or of one user or game. With [ids] alone the page size, the
+  /// cursor and the filters do not apply, and videos that no longer exist are
+  /// left out of the answer; a single missing id throws `not_found`.
   Future<TwitchPage<TwitchVod>> videos({
     List<String> ids = const [],
     String? userId,

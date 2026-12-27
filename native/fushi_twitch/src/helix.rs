@@ -214,6 +214,8 @@ impl Helix {
             "channels" => self.channels(ctx, req).await,
             "followed_streams" => self.followed_streams(ctx, req).await,
             "followed_carousel" => self.followed_carousel(ctx, req).await,
+            "followed_channels" => self.followed_channels(ctx, req).await,
+            "recent_archives" => self.recent_archives(ctx, req).await,
             "streams" => self.streams(ctx, req).await,
             "top_categories" => self.top_categories(ctx, req).await,
             "search_channels" => self.search_channels(ctx, req).await,
@@ -354,6 +356,66 @@ impl Helix {
             .opt("after", cursor(req)?);
         let response = self.get(ctx, "/streams/followed", &query.0).await?;
         Ok(page(&response, norm_stream))
+    }
+
+    /// One page of the channels the user follows, in the order Helix lists them
+    /// (newest follow first), each with its profile. The profiles are one
+    /// best-effort request for the whole page: without them the page still
+    /// lists the channels, with a null profile.
+    async fn followed_channels(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let user_id = self.self_id()?;
+        let mut query = Query::new();
+        query
+            .add("user_id", user_id)
+            .add("first", first(req))
+            .opt("after", cursor(req)?);
+        let response = self.get(ctx, "/channels/followed", &query.0).await?;
+        let ids = followed_ids(&response);
+        let users = if ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut users_query = Query::new();
+            users_query.multi("id", &ids);
+            match self.get(ctx, "/users", &users_query.0).await {
+                Ok(users) => rows(&users, norm_user),
+                Err(_) => Vec::new(),
+            }
+        };
+        Ok(followed_channels_page(&response, &users))
+    }
+
+    /// The latest archived broadcasts of a few channels, newest first: one
+    /// parallel `/videos` request per channel, at most [`ARCHIVE_CHANNELS`]. A
+    /// channel whose request fails is left out; only when every one fails is
+    /// the (first) error returned.
+    async fn recent_archives(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
+        let user_ids = distinct(checked_ids(
+            &get_str_list(req, "userIds"),
+            ARCHIVE_CHANNELS,
+        )?);
+        if user_ids.is_empty() {
+            return Err(invalid("userIds are required"));
+        }
+        let per_channel = get_u64(req, "perChannel")
+            .unwrap_or(1)
+            .clamp(1, ARCHIVES_PER_CHANNEL);
+        let answers = join_all(
+            user_ids
+                .iter()
+                .map(|user_id| self.archives_of(ctx, user_id, per_channel)),
+        )
+        .await;
+        Ok(json!({"items": merge_archives(answers)?}))
+    }
+
+    async fn archives_of(&self, ctx: &Ctx, user_id: &str, count: u64) -> TwResult<Vec<Value>> {
+        let mut query = Query::new();
+        query
+            .add("user_id", user_id)
+            .add("first", count.to_string())
+            .add("type", "archive");
+        let response = self.get(ctx, "/videos", &query.0).await?;
+        Ok(rows(&response, norm_video))
     }
 
     async fn streams(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
@@ -665,6 +727,9 @@ impl Helix {
                 return Err(invalid("invalid id"));
             }
         }
+        if user_id.is_none() && game_id.is_none() {
+            return self.videos_by_id(ctx, &ids).await;
+        }
         let mut query = Query::new();
         query
             .multi("id", &ids)
@@ -687,6 +752,36 @@ impl Helix {
             );
         let response = self.get(ctx, "/videos", &query.0).await?;
         Ok(page(&response, norm_video))
+    }
+
+    /// The videos with these ids that still exist. Helix takes the page size,
+    /// the cursor and the filters only with a user or a game, so they are not
+    /// sent. Helix documents that it skips an unknown id among known ones, but
+    /// it has also been reported to refuse the whole batch with a 404. A refused
+    /// batch is therefore asked for one id at a time, so that one deleted video
+    /// cannot hide the rest. One id alone keeps its `not_found`.
+    async fn videos_by_id(&self, ctx: &Ctx, ids: &[String]) -> TwResult<Value> {
+        let mut query = Query::new();
+        query.multi("id", ids);
+        match self.get(ctx, "/videos", &query.0).await {
+            Err(error) if error.code == code::NOT_FOUND && ids.len() > 1 => {}
+            answer => return Ok(page(&answer?, norm_video)),
+        }
+        let answers = join_all(ids.iter().map(|id| async move {
+            let mut query = Query::new();
+            query.add("id", id.clone());
+            self.get(ctx, "/videos", &query.0).await
+        }))
+        .await;
+        let mut items = Vec::new();
+        for answer in answers {
+            match answer {
+                Ok(response) => items.extend(rows(&response, norm_video)),
+                Err(error) if error.code == code::NOT_FOUND => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(json!({"items": items, "cursor": null}))
     }
 
     async fn clips(&self, ctx: &Ctx, req: &Value) -> TwResult<Value> {
@@ -843,6 +938,96 @@ const CAROUSEL_DEFAULT: u64 = 12;
 const CAROUSEL_MAX: u64 = 20;
 /// Offline channels dated with one `/videos` request each.
 const CAROUSEL_DATED: usize = 4;
+
+/// Channels one `recent_archives` call may ask about, one request each.
+const ARCHIVE_CHANNELS: usize = 8;
+const ARCHIVES_PER_CHANNEL: u64 = 5;
+
+fn distinct(ids: Vec<String>) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    ids.into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
+}
+
+/// The channels of a `/channels/followed` answer, each once.
+fn followed_ids(follows: &Value) -> Vec<String> {
+    distinct(
+        follows["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["broadcaster_id"].as_str())
+            .filter(|id| valid_id(id))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// A `/channels/followed` answer as a page: one item per channel, its names
+/// taken from the profile when the row has none.
+fn followed_channels_page(follows: &Value, users: &[Value]) -> Value {
+    let users = index_by(users, "id");
+    let mut listed: HashSet<&str> = HashSet::new();
+    let items: Vec<Value> = follows["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = row["broadcaster_id"].as_str().filter(|id| valid_id(id))?;
+            if !listed.insert(id) {
+                return None;
+            }
+            let profile = users.get(id).copied();
+            let name = |key: &str, profile_key: &str| {
+                vo(row, key)
+                    .or_else(|| profile.and_then(|user| vo(user, profile_key)))
+                    .unwrap_or_default()
+            };
+            Some(json!({
+                "broadcasterId": id,
+                "broadcasterLogin": name("broadcaster_login", "login"),
+                "broadcasterName": name("broadcaster_name", "displayName"),
+                "followedAt": vo(row, "followed_at"),
+                "profile": profile,
+            }))
+        })
+        .collect();
+    json!({
+        "items": items,
+        "cursor": follows["pagination"].get("cursor").and_then(Value::as_str),
+    })
+}
+
+/// The archives of every channel that answered, newest first. The error is the
+/// first one, and only when no channel answered.
+fn merge_archives(answers: Vec<TwResult<Vec<Value>>>) -> TwResult<Vec<Value>> {
+    let mut archives: Vec<Value> = Vec::new();
+    let mut answered = false;
+    let mut first_error = None;
+    for answer in answers {
+        match answer {
+            Ok(videos) => {
+                answered = true;
+                archives.extend(videos);
+            }
+            Err(error) => first_error = first_error.or(Some(error)),
+        }
+    }
+    if let Some(error) = first_error.filter(|_| !answered) {
+        return Err(error);
+    }
+    // Helix writes every date as `YYYY-MM-DDTHH:MM:SSZ`, which sorts as text.
+    archives.sort_by(|a, b| archive_date(b).cmp(archive_date(a)));
+    Ok(archives)
+}
+
+fn archive_date(video: &Value) -> &str {
+    video["publishedAt"]
+        .as_str()
+        .or_else(|| video["createdAt"].as_str())
+        .unwrap_or("")
+}
 
 /// The channels of the carousel: the live ones first, then the followed channels
 /// in the order Helix lists them, each once, at most `cap`.
@@ -1480,9 +1665,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.unwrap_err().code, code::UNAUTHORIZED);
-        for op in ["followed_streams", "followed_carousel"] {
-            let result = helix.dispatch(&ctx(), op, &json!({})).await.unwrap();
+        for (op, req) in [
+            ("followed_streams", json!({})),
+            ("followed_carousel", json!({})),
+            ("followed_channels", json!({"first": 40, "cursor": "next"})),
+            ("recent_archives", json!({"userIds": ["1"]})),
+            ("videos", json!({"ids": ["1", "2"]})),
+        ] {
+            let result = helix.dispatch(&ctx(), op, &req).await.unwrap();
             assert_eq!(result.unwrap_err().code, code::UNAUTHORIZED, "{op}");
         }
+    }
+
+    #[tokio::test]
+    async fn followed_channels_and_archives_reject_bad_arguments_before_the_network() {
+        let helix = signed_in_helix();
+        let too_many: Vec<String> = (0..=ARCHIVE_CHANNELS).map(|id| id.to_string()).collect();
+        for (op, req) in [
+            ("followed_channels", json!({"cursor": "a&user_id=1"})),
+            ("recent_archives", json!({})),
+            ("recent_archives", json!({"userIds": []})),
+            ("recent_archives", json!({"userIds": ["1", "../x"]})),
+            ("recent_archives", json!({"userIds": too_many})),
+        ] {
+            let result = helix.dispatch(&ctx(), op, &req).await.unwrap();
+            assert_eq!(
+                result.unwrap_err().code,
+                code::INVALID_REQUEST,
+                "{op} {req}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_followed_page_pairs_each_channel_with_its_profile_once() {
+        let follows = json!({
+            "data": [
+                {"broadcaster_id": "1", "broadcaster_login": "one", "broadcaster_name": "One",
+                 "followed_at": "2026-01-02T03:04:05Z"},
+                {"broadcaster_id": "2", "followed_at": "2026-01-01T00:00:00Z"},
+                {"broadcaster_id": "1", "broadcaster_login": "one", "broadcaster_name": "One"},
+                {"broadcaster_id": "../3", "broadcaster_login": "three"},
+                {"broadcaster_login": "none"},
+                {"broadcaster_id": "4", "broadcaster_login": "four", "broadcaster_name": "Four"},
+            ],
+            "pagination": {"cursor": "next"},
+        });
+        assert_eq!(followed_ids(&follows), ["1", "2", "4"]);
+        let users: Vec<Value> = [
+            json!({"id": "1", "login": "one", "display_name": "One",
+                   "profile_image_url": "https://img/one.png"}),
+            json!({"id": "2", "login": "two", "display_name": "Two"}),
+        ]
+        .iter()
+        .map(norm_user)
+        .collect();
+
+        let page = followed_channels_page(&follows, &users);
+
+        assert_eq!(page["cursor"], "next");
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["broadcasterId"], "1");
+        assert_eq!(items[0]["broadcasterLogin"], "one");
+        assert_eq!(items[0]["broadcasterName"], "One");
+        assert_eq!(items[0]["followedAt"], "2026-01-02T03:04:05Z");
+        assert_eq!(
+            items[0]["profile"]["profileImageUrl"],
+            "https://img/one.png"
+        );
+        assert_eq!(items[1]["broadcasterLogin"], "two", "from the profile");
+        assert_eq!(items[1]["broadcasterName"], "Two", "from the profile");
+        assert_eq!(items[2]["broadcasterName"], "Four");
+        assert_eq!(items[2]["profile"], Value::Null);
+        assert_eq!(items[2]["followedAt"], Value::Null);
+
+        let last = followed_channels_page(&json!({"data": [], "pagination": {}}), &[]);
+        assert_eq!(last, json!({"items": [], "cursor": null}));
+    }
+
+    #[test]
+    fn archives_merge_newest_first_and_survive_a_failed_channel() {
+        let archive = |id: &str, published: Option<&str>| {
+            norm_video(&json!({
+                "id": id, "published_at": published, "created_at": "2026-01-02T00:00:00Z",
+            }))
+        };
+        let merged = merge_archives(vec![
+            Ok(vec![
+                archive("old", Some("2026-01-01T00:00:00Z")),
+                archive("undated", None),
+            ]),
+            Err(TwError::new(code::NOT_FOUND)),
+            Ok(vec![archive("new", Some("2026-01-03T00:00:00Z"))]),
+        ])
+        .unwrap();
+        let ids: Vec<&str> = merged.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, ["new", "undated", "old"]);
+
+        assert!(merge_archives(vec![Ok(Vec::new())]).unwrap().is_empty());
+        let failed = merge_archives(vec![
+            Err(TwError::new(code::FORBIDDEN)),
+            Err(TwError::new(code::NOT_FOUND)),
+        ]);
+        assert_eq!(failed.unwrap_err().code, code::FORBIDDEN);
     }
 }

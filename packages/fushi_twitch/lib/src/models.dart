@@ -327,6 +327,24 @@ final class TwitchFollowedCarouselItem {
   bool get isLive => stream != null;
 }
 
+/// One channel the user follows, live or not.
+final class TwitchFollowedChannel {
+  TwitchFollowedChannel.fromJson(Map<String, dynamic> data)
+    : broadcasterId = _s(data['broadcasterId']),
+      broadcasterLogin = _s(data['broadcasterLogin']),
+      broadcasterName = _s(data['broadcasterName']),
+      followedAt = _date(data['followedAt']),
+      profile = data['profile'] is Map
+          ? TwitchUser.fromJson(_asJson(data['profile']))
+          : null;
+  final String broadcasterId, broadcasterLogin, broadcasterName;
+  final DateTime? followedAt;
+
+  /// The channel's account with its picture, or null when Twitch did not give
+  /// it: a closed account, or a failed profile request.
+  final TwitchUser? profile;
+}
+
 /// The end of a broadcast from its start and its length in seconds.
 DateTime? _lastBroadcastEnd(Object? raw) {
   if (raw is! Map) return null;

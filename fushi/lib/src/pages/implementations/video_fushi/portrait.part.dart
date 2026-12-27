@@ -139,6 +139,13 @@ extension _VideoPortrait on _VideoFushiPageState {
   /// The buttons of the live layout beside rotation, at the bottom end.
   List<VideoPortraitLiveAction> get _portraitLiveBottomActions =>
       <VideoPortraitLiveAction>[
+        if (_miniWindowAvailable)
+          (
+            key: const ValueKey<String>('video-portrait-live-pip'),
+            icon: FushiIcons.pictureInPicture,
+            tooltip: t.video_mini_window,
+            onPressed: () => unawaited(_toggleVideoMiniWindow()),
+          ),
         if (_hasLiveVideoStats)
           (
             key: const ValueKey<String>('video-portrait-live-stats'),

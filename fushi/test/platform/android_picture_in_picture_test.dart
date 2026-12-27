@@ -48,6 +48,38 @@ void main() {
     });
   });
 
+  group('shouldAutoEnterAndroidPiP', () {
+    bool enters({
+      bool supported = true,
+      bool webMode = false,
+      bool playing = true,
+      bool backgroundPlay = false,
+      bool ownsPlayback = true,
+    }) => shouldAutoEnterAndroidPiP(
+      supported: supported,
+      webMode: webMode,
+      playing: playing,
+      backgroundPlay: backgroundPlay,
+      ownsPlayback: ownsPlayback,
+    );
+
+    test('a player that is on screen and playing goes along', () {
+      expect(enters(), isTrue);
+    });
+
+    test('any one of the others keeps it in the app', () {
+      expect(enters(supported: false), isFalse);
+      expect(enters(webMode: true), isFalse);
+      expect(enters(playing: false), isFalse, reason: 'paused or finished');
+      expect(
+        enters(backgroundPlay: true),
+        isFalse,
+        reason: 'the setting asks for the sound alone',
+      );
+      expect(enters(ownsPlayback: false), isFalse, reason: 'covered page');
+    });
+  });
+
   group('AndroidPictureInPicture 通道契约', () {
     late List<MethodCall> calls;
 
@@ -152,6 +184,121 @@ void main() {
 
       expect(await AndroidPictureInPicture.isSupported(), isFalse);
       expect(await AndroidPictureInPicture.enter(aspectRatio: 16 / 9), isFalse);
+      expect(calls, isEmpty);
+    });
+  });
+
+  group('AndroidPictureInPicture.setAutoEnter', () {
+    const PictureInPictureControls playing = PictureInPictureControls(
+      playing: true,
+      playPauseLabel: 'Play / pause',
+    );
+    late List<MethodCall> calls;
+    late bool supported;
+
+    List<Object?> sent() => calls
+        .where((MethodCall call) => call.method == 'setAutoEnter')
+        .map((MethodCall call) => call.arguments)
+        .toList();
+
+    Future<bool> arm({double? aspectRatio = 16 / 9}) =>
+        AndroidPictureInPicture.setAutoEnter(
+          enabled: true,
+          aspectRatio: aspectRatio,
+          controls: playing,
+        );
+    Future<bool> disarm() =>
+        AndroidPictureInPicture.setAutoEnter(enabled: false);
+
+    setUp(() {
+      calls = <MethodCall>[];
+      supported = true;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      AndroidPictureInPicture.resetForTesting();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(FushiChannels.pictureInPicture, (
+            MethodCall call,
+          ) async {
+            calls.add(call);
+            return switch (call.method) {
+              'isSupported' => supported,
+              'enter' => true,
+              _ => null,
+            };
+          });
+    });
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(FushiChannels.pictureInPicture, null);
+      AndroidPictureInPicture.resetForTesting();
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    test('only a change is sent, and disarming is that one field', () async {
+      expect(await disarm(), isFalse);
+      expect(calls, isEmpty, reason: 'nothing was armed');
+
+      expect(await arm(), isTrue);
+      expect(await arm(), isFalse, reason: 'a progress tick changes nothing');
+      expect(await arm(aspectRatio: 3), isTrue);
+      expect(await disarm(), isTrue);
+      expect(await disarm(), isFalse);
+      expect(await arm(aspectRatio: 3), isTrue, reason: 'armed anew');
+
+      const Map<String, Object?> button = <String, Object?>{
+        'playing': true,
+        'playPauseLabel': 'Play / pause',
+      };
+      expect(sent(), <Object?>[
+        <String, Object?>{'enabled': true, 'aspectRatio': 16 / 9, ...button},
+        <String, Object?>{'enabled': true, 'aspectRatio': 2.39, ...button},
+        <String, Object?>{'enabled': false},
+        <String, Object?>{'enabled': true, 'aspectRatio': 2.39, ...button},
+      ]);
+    });
+
+    test('an unknown shape keeps the one of an open window', () async {
+      await arm(aspectRatio: null);
+      await disarm();
+      await AndroidPictureInPicture.enter(aspectRatio: 4 / 3);
+      await arm(aspectRatio: null);
+      expect((sent().first! as Map<Object?, Object?>)['aspectRatio'], 16 / 9);
+      expect((sent().last! as Map<Object?, Object?>)['aspectRatio'], 4 / 3);
+    });
+
+    test('leaving the window does not forget what is armed', () async {
+      await arm();
+      AndroidPictureInPicture.debugHandleModeChanged(true);
+      AndroidPictureInPicture.debugHandleModeChanged(false);
+      expect(await disarm(), isTrue, reason: 'the activity is still armed');
+    });
+
+    test(
+      'of two changes during the first probe only the last is sent',
+      () async {
+        final List<bool> results = await Future.wait(<Future<bool>>[
+          arm(),
+          disarm(),
+        ]);
+        expect(results, <bool>[false, true]);
+        expect(sent(), <Object?>[
+          <String, Object?>{'enabled': false},
+        ]);
+      },
+    );
+
+    test('nothing is sent where there is no system window', () async {
+      supported = false;
+      expect(await arm(), isFalse);
+      expect(await disarm(), isFalse);
+      expect(sent(), isEmpty);
+
+      AndroidPictureInPicture.resetForTesting();
+      calls.clear();
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      expect(await arm(), isFalse);
+      expect(await disarm(), isFalse);
       expect(calls, isEmpty);
     });
   });

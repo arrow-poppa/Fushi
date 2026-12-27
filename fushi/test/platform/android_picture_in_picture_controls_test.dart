@@ -23,13 +23,22 @@ class _FakePlayback extends ChangeNotifier {
   void tick() => notifyListeners();
 }
 
-Widget _sync(_FakePlayback playback, {String label = 'Play / pause'}) {
+Widget _sync(
+  _FakePlayback playback, {
+  String label = 'Play / pause',
+  bool autoEnter = false,
+  Key? key,
+}) {
   return AndroidPictureInPicturePlaybackSync(
+    key: key,
     playback: playback,
     isPlaying: () => playback.playing,
     aspectRatio: () => playback.aspectRatio,
     playPauseLabel: label,
     onPlayPause: () => playback.toggles++,
+    autoEnter: autoEnter
+        ? (bool routeIsCurrent) => routeIsCurrent && playback.playing
+        : null,
   );
 }
 
@@ -446,6 +455,114 @@ void main() {
 
       expect(updates(), hasLength(baseline));
       expect(playback.toggles, 0);
+    });
+  });
+
+  group('AndroidPictureInPicturePlaybackSync: leaving the app', () {
+    List<bool> armed() => calls
+        .where((MethodCall call) => call.method == 'setAutoEnter')
+        .map(
+          (MethodCall call) =>
+              (call.arguments as Map<Object?, Object?>)['enabled']! as bool,
+        )
+        .toList();
+
+    testWidgets('armed while playing, and once per change', (
+      WidgetTester tester,
+    ) async {
+      final _FakePlayback playback = _FakePlayback();
+      await tester.pumpWidget(_sync(playback, autoEnter: true));
+      await tester.pump();
+      expect(armed(), <bool>[true]);
+
+      playback
+        ..tick()
+        ..tick();
+      await tester.pump();
+      expect(armed(), <bool>[true], reason: 'progress');
+
+      playback
+        ..playing = false
+        ..tick();
+      await tester.pump();
+      expect(armed(), <bool>[true, false]);
+
+      playback
+        ..playing = true
+        ..tick();
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(armed(), <bool>[true, false, true, false], reason: 'unmounted');
+      expect(updates(), isEmpty, reason: 'no window is open');
+    });
+
+    testWidgets('a page that is covered is not what the window would show', (
+      WidgetTester tester,
+    ) async {
+      final GlobalKey<NavigatorState> navigator = GlobalKey<NavigatorState>();
+      Route<void> route(Widget child) => PageRouteBuilder<void>(
+        pageBuilder: (_, _, _) => child,
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+      );
+      final _FakePlayback playback = _FakePlayback();
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Navigator(
+            key: navigator,
+            onGenerateRoute: (_) => route(_sync(playback, autoEnter: true)),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(armed(), <bool>[true]);
+
+      unawaited(navigator.currentState!.push(route(const SizedBox.expand())));
+      await tester.pumpAndSettle();
+      expect(armed(), <bool>[true, false]);
+
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(armed(), <bool>[true, false, true]);
+    });
+
+    testWidgets('the player that took over is not disarmed by the one before', (
+      WidgetTester tester,
+    ) async {
+      // A page that is replaced, or handed to the floating player, goes away
+      // after its successor is there.
+      const ValueKey<String> before = ValueKey<String>('before');
+      const ValueKey<String> after = ValueKey<String>('after');
+      final _FakePlayback first = _FakePlayback();
+      final _FakePlayback second = _FakePlayback()..aspectRatio = 4 / 3;
+      Widget both(List<Widget> children) => Column(children: children);
+      await tester.pumpWidget(
+        both(<Widget>[_sync(first, autoEnter: true, key: before)]),
+      );
+      await tester.pump();
+      await tester.pumpWidget(
+        both(<Widget>[
+          _sync(first, autoEnter: true, key: before),
+          _sync(second, autoEnter: true, key: after),
+        ]),
+      );
+      await tester.pump();
+      expect(armed(), <bool>[true, true], reason: 'the shape is the new one');
+
+      await tester.pumpWidget(
+        both(<Widget>[_sync(second, autoEnter: true, key: after)]),
+      );
+      await tester.pump();
+      expect(armed(), <bool>[true, true]);
+
+      // And the old one pausing on its way out says nothing either.
+      first
+        ..playing = false
+        ..tick();
+      await tester.pump();
+      expect(armed(), <bool>[true, true]);
     });
   });
 

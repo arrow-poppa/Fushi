@@ -39,8 +39,7 @@ import io.flutter.plugin.common.MethodChannel;
  *       minSdk 是 24。所以 {@code isSupported} 必须同时问版本和
  *       {@link PackageManager#FEATURE_PICTURE_IN_PICTURE}——后者不是多余的：
  *       电视 / 部分定制 ROM 会在系统里整块关掉 PiP，光看版本号会在真机上
- *       直接吃一个 IllegalStateException。这里**不用** {@code setAutoEnterEnabled}
- *       （API 31），本次只做显式进入。</li>
+ *       直接吃一个 IllegalStateException。</li>
  *   <li><b>宽高比钳制</b>：系统只接受 {@code [1/2.39, 2.39]} 区间内的比例，越界
  *       时 {@code enterPictureInPictureMode} 抛 IllegalArgumentException。视频的
  *       真实比例（竖屏短视频、超宽银幕片源）很容易越界，所以送进
@@ -58,6 +57,12 @@ import io.flutter.plugin.common.MethodChannel;
  *       **只发给本包**的广播，由本类动态注册的**不导出**接收器收下、转成
  *       {@code onAction} 回程给 Dart。图标跟播放态走，所以播放态一变 Dart 就调
  *       {@code update} 让这里 {@code setPictureInPictureParams} 一次。</li>
+ *   <li><b>离开 app 时自动进小窗分两套做法</b>：API 31 起把
+ *       {@link PictureInPictureParams.Builder#setAutoEnterEnabled} 交给系统，由它在
+ *       手势回桌面的动画里直接变成小窗；更早的系统没有这个字段，只能记住「已武装」，
+ *       等 {@link #onUserLeaveHint()} 里自己调 enter。两套**互斥**：API 31 起再在
+ *       {@code onUserLeaveHint} 里进一次会打断系统那段动画。要不要武装只由 Dart 决定
+ *       （正在播、没被盖住、没开「后台继续播放声音」），这里不猜。</li>
  * </ol>
  */
 public final class PictureInPictureChannelHandler {
@@ -65,6 +70,7 @@ public final class PictureInPictureChannelHandler {
     private static final String METHOD_ENTER = "enter";
     private static final String METHOD_UPDATE = "update";
     private static final String METHOD_IS_ACTIVE = "isActive";
+    private static final String METHOD_SET_AUTO_ENTER = "setAutoEnter";
     /** Dart 侧接收方向的方法名（原生 → Dart）。 */
     private static final String METHOD_ON_CHANGED = "onChanged";
     /** Dart 侧接收方向：用户点了 PiP 窗口上的动作键，参数是动作的 wire 名。 */
@@ -72,6 +78,7 @@ public final class PictureInPictureChannelHandler {
     private static final String ARG_ASPECT_RATIO = "aspectRatio";
     private static final String ARG_PLAYING = "playing";
     private static final String ARG_PLAY_PAUSE_LABEL = "playPauseLabel";
+    private static final String ARG_ENABLED = "enabled";
     /** Dart 侧 {@code PictureInPictureAction.playPause} 的枚举名。 */
     private static final String ACTION_WIRE_PLAY_PAUSE = "playPause";
     /**
@@ -108,6 +115,19 @@ public final class PictureInPictureChannelHandler {
     @Nullable
     private BroadcastReceiver actionReceiver;
 
+    /**
+     * Whether leaving the app should open the window, with what it opens with. Dart keeps
+     * this current. Read by {@link #onUserLeaveHint()} below API 31; from there on the system
+     * holds the same in the activity's own parameters.
+     */
+    private boolean autoEnterArmed;
+    @Nullable
+    private Object autoEnterAspectRatio;
+    @Nullable
+    private Boolean autoEnterPlaying;
+    @Nullable
+    private String autoEnterPlayPauseLabel;
+
     public PictureInPictureChannelHandler(@NonNull Activity activity) {
         this.activity = activity;
     }
@@ -136,6 +156,14 @@ public final class PictureInPictureChannelHandler {
                     return;
                 case METHOD_IS_ACTIVE:
                     result.success(isActive());
+                    return;
+                case METHOD_SET_AUTO_ENTER:
+                    setAutoEnter(
+                            Boolean.TRUE.equals(call.<Boolean>argument(ARG_ENABLED)),
+                            call.argument(ARG_ASPECT_RATIO),
+                            call.argument(ARG_PLAYING),
+                            call.argument(ARG_PLAY_PAUSE_LABEL));
+                    result.success(null);
                     return;
                 default:
                     result.notImplemented();
@@ -183,6 +211,10 @@ public final class PictureInPictureChannelHandler {
 
     /** MainActivity 的 onDestroy 调用：断开 handler 并置空，防止对死引擎 invoke。 */
     public void destroy() {
+        autoEnterArmed = false;
+        autoEnterAspectRatio = null;
+        autoEnterPlaying = null;
+        autoEnterPlayPauseLabel = null;
         if (actionReceiver != null) {
             activity.unregisterReceiver(actionReceiver);
             actionReceiver = null;
@@ -283,6 +315,55 @@ public final class PictureInPictureChannelHandler {
     }
 
     /**
+     * Arms or disarms opening the window when the user leaves the app (class comment, item 5).
+     *
+     * <p>Disarming sets that one field alone: it can happen while the window is open, whose
+     * shape and button belong to {@link #update}. Nothing thrown here may reach the player, as
+     * in {@link #enter}.
+     */
+    private void setAutoEnter(
+            boolean enabled,
+            @Nullable Object rawAspectRatio,
+            @Nullable Boolean playing,
+            @Nullable String playPauseLabel) {
+        autoEnterArmed = enabled;
+        autoEnterAspectRatio = enabled ? rawAspectRatio : null;
+        autoEnterPlaying = enabled ? playing : null;
+        autoEnterPlayPauseLabel = enabled ? playPauseLabel : null;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !isSupported()) {
+            return;
+        }
+        try {
+            final PictureInPictureParams.Builder builder = enabled
+                    ? paramsBuilder(rawAspectRatio, playing, playPauseLabel)
+                            // The picture is one texture that scales with its window.
+                            .setSeamlessResizeEnabled(true)
+                    : new PictureInPictureParams.Builder();
+            activity.setPictureInPictureParams(builder.setAutoEnterEnabled(enabled).build());
+        } catch (Throwable error) {
+            android.util.Log.w("fushi-pip", "setAutoEnterEnabled failed", error);
+        }
+    }
+
+    /**
+     * Forwarded from MainActivity: the user is leaving the app by choice (Home, the app
+     * switcher, another app opened from here).
+     */
+    public void onUserLeaveHint() {
+        if (!entersOnUserLeave(
+                Build.VERSION.SDK_INT, autoEnterArmed, isSupported(), isActive())) {
+            return;
+        }
+        enter(autoEnterAspectRatio, autoEnterPlaying, autoEnterPlayPauseLabel);
+    }
+
+    /** Whether {@link #onUserLeaveHint()} opens the window itself. */
+    static boolean entersOnUserLeave(
+            int sdkInt, boolean armed, boolean supported, boolean active) {
+        return sdkInt < Build.VERSION_CODES.S && armed && supported && !active;
+    }
+
+    /**
      * 组装 PiP 参数。{@code rawAspectRatio} 为 null 时不设比例（仅 {@link #update}
      * 会这样传；{@link #enter} 的 Dart 侧恒带比例）；{@code playing} 为 null 表示
      * 调用方不要动作键：窗口上只留系统的「展开 / 关闭」，之前交过的键一并撤掉。
@@ -290,6 +371,16 @@ public final class PictureInPictureChannelHandler {
     @RequiresApi(Build.VERSION_CODES.O)
     @NonNull
     private PictureInPictureParams buildParams(
+            @Nullable Object rawAspectRatio,
+            @Nullable Boolean playing,
+            @Nullable String playPauseLabel) {
+        return paramsBuilder(rawAspectRatio, playing, playPauseLabel).build();
+    }
+
+    /** {@link #buildParams} 的未 build 版：自动进入还要在上面加 API 31 的字段。 */
+    @RequiresApi(Build.VERSION_CODES.O)
+    @NonNull
+    private PictureInPictureParams.Builder paramsBuilder(
             @Nullable Object rawAspectRatio,
             @Nullable Boolean playing,
             @Nullable String playPauseLabel) {
@@ -309,7 +400,7 @@ public final class PictureInPictureChannelHandler {
         } else {
             builder.setActions(Collections.<RemoteAction>emptyList());
         }
-        return builder.build();
+        return builder;
     }
 
     @RequiresApi(Build.VERSION_CODES.O)

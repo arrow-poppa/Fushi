@@ -25,6 +25,11 @@
 ///    原生；用户点它时原生经 `onAction` 回程，落到
 ///    [AndroidPictureInPicture.actions]。图标跟播放态走，播放态一变就得
 ///    `update` 一次。
+/// 5. **离开 app 时自动进小窗要提前「武装」**：系统（API 31 起）或原生的
+///    `onUserLeaveHint`（更早）在用户按下 Home 的那一刻就要答案，来不及回头问
+///    Dart。所以要不要进由 [shouldAutoEnterAndroidPiP] 判、播放态一变就经
+///    [AndroidPictureInPicture.setAutoEnter] 送过去；谁有资格武装，与动作键同一条
+///    规矩——只认最后挂载的那份 [AndroidPictureInPicturePlaybackSync]。
 library;
 
 import 'dart:async';
@@ -63,6 +68,21 @@ double clampPictureInPictureAspectRatio(double aspectRatio) {
   return aspectRatio;
 }
 
+/// Whether leaving the app now should turn the player into the system window.
+///
+/// [playing] is what the user would go on watching: a paused, finished or failed
+/// player stays behind. [backgroundPlay] is the setting that keeps only the
+/// sound when the app is left, which is an answer of its own. [ownsPlayback] is
+/// false for a player whose page is covered: the window would show the page on
+/// top of it.
+bool shouldAutoEnterAndroidPiP({
+  required bool supported,
+  required bool webMode,
+  required bool playing,
+  required bool backgroundPlay,
+  required bool ownsPlayback,
+}) => supported && !webMode && playing && !backgroundPlay && ownsPlayback;
+
 /// PiP 窗口上的动作键（用户点了哪一个）。wire 名即枚举名，是跨语言契约。
 enum PictureInPictureAction {
   /// 播放 / 暂停。
@@ -99,11 +119,13 @@ abstract final class AndroidPictureInPicture {
   static const String _methodEnter = 'enter';
   static const String _methodUpdate = 'update';
   static const String _methodIsActive = 'isActive';
+  static const String _methodSetAutoEnter = 'setAutoEnter';
   static const String _methodOnChanged = 'onChanged';
   static const String _methodOnAction = 'onAction';
   static const String _argAspectRatio = 'aspectRatio';
   static const String _argPlaying = 'playing';
   static const String _argPlayPauseLabel = 'playPauseLabel';
+  static const String _argEnabled = 'enabled';
 
   static final StreamController<bool> _modeChanges =
       StreamController<bool>.broadcast();
@@ -117,6 +139,15 @@ abstract final class AndroidPictureInPicture {
   static double? _sentAspectRatio;
   static PictureInPictureControls? _sentControls;
 
+  /// What leaving the app opens, as last asked with [setAutoEnter]; null is
+  /// nothing. Unlike [_sentAspectRatio] it outlives the window: the activity
+  /// keeps it too.
+  static ({double aspectRatio, PictureInPictureControls? controls})? _autoEnter;
+
+  /// Counts the changes of [_autoEnter], so that one overtaken while the first
+  /// capability probe runs is not sent after its successor.
+  static int _autoEnterRequest = 0;
+
   /// 能力探测结果缓存：这个答案在一次进程生命周期里不会变（版本门 + 系统特性
   /// 都是安装期就定死的），没必要每次开视频都过一次通道。
   static bool? _supported;
@@ -129,6 +160,9 @@ abstract final class AndroidPictureInPicture {
   static bool _active = false;
 
   static MethodChannel get _channel => FushiChannels.pictureInPicture;
+
+  /// The cached answer of [isSupported], false until it is known.
+  static bool get isKnownSupported => _supported ?? false;
 
   /// 本机是否支持（非 Android 恒 false；Android 上问原生）。结果缓存。
   static Future<bool> isSupported() async {
@@ -226,6 +260,49 @@ abstract final class AndroidPictureInPicture {
       await _channel.invokeMethod<void>(_methodUpdate, <String, Object?>{
         _argAspectRatio: clamped,
         if (controls != null) ..._controlsArguments(controls),
+      });
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+    return true;
+  }
+
+  /// Arms or disarms opening the window when the user leaves the app.
+  ///
+  /// Meant to be called with every notification of the player: only a change is
+  /// sent. Null [aspectRatio] is "not known yet" and keeps an open window's
+  /// shape, see [update]; [controls] are the window's button, as in [enter].
+  /// Does nothing where there is no system window. Returns whether it was sent.
+  static Future<bool> setAutoEnter({
+    required bool enabled,
+    double? aspectRatio,
+    PictureInPictureControls? controls,
+  }) async {
+    final ({double aspectRatio, PictureInPictureControls? controls})? next =
+        enabled
+        ? (
+            aspectRatio: clampPictureInPictureAspectRatio(
+              aspectRatio ??
+                  _sentAspectRatio ??
+                  kPictureInPictureDefaultAspectRatio,
+            ),
+            controls: controls,
+          )
+        : null;
+    if (next == _autoEnter) return false;
+    _autoEnter = next;
+    final int request = ++_autoEnterRequest;
+    if (!await isSupported() || request != _autoEnterRequest) return false;
+    try {
+      await _channel.invokeMethod<void>(_methodSetAutoEnter, <String, Object?>{
+        _argEnabled: next != null,
+        if (next != null) ...<String, Object?>{
+          _argAspectRatio: next.aspectRatio,
+          if (next.controls case final PictureInPictureControls button)
+            ..._controlsArguments(button),
+        },
       });
     } on MissingPluginException {
       return false;
@@ -336,6 +413,8 @@ abstract final class AndroidPictureInPicture {
     _active = false;
     _sentAspectRatio = null;
     _sentControls = null;
+    _autoEnter = null;
+    _autoEnterRequest++;
     _listening = false;
     _channel.setMethodCallHandler(null);
   }
@@ -353,13 +432,14 @@ abstract final class AndroidPictureInPicture {
 /// controls 子树不存在的那些状态——换集后新一集还在加载、加载失败、蓝光原盘菜单
 /// 阶段——窗口上因此不会留一枚点了没反应、图标也不再更新的键。
 ///
-/// 不在 PiP 里时它只是播放器上的一个监听，[AndroidPictureInPicture.update] 第一行
-/// 就早退，不发通道调用。
+/// 不在 PiP 里时它只是播放器上的一个监听：[AndroidPictureInPicture.update] 第一行
+/// 就早退，[AndroidPictureInPicture.setAutoEnter] 只在答案变了时才发一次。
 ///
 /// 同一个播放器可能同时被两棵 controls 子树引用（页面本身 + 全屏路由复用同一个
 /// controls builder），两份都响应的话一次点击会被执行两遍（暂停完立刻又播）。所以
 /// 进程内只认**最后挂载的那一份**：其余的既不推参数、也不响应动作键；它卸载后由
-/// 前一份接手。
+/// 前一份接手。自动进小窗的武装（[autoEnter]）同此：旧页面的卸载晚于新页面 / 悬浮
+/// 播放器的挂载，若由各页自己在 dispose 里撤，撤掉的会是别人刚武装好的那一次。
 class AndroidPictureInPicturePlaybackSync extends StatefulWidget {
   const AndroidPictureInPicturePlaybackSync({
     required this.playback,
@@ -367,6 +447,7 @@ class AndroidPictureInPicturePlaybackSync extends StatefulWidget {
     required this.aspectRatio,
     required this.playPauseLabel,
     required this.onPlayPause,
+    this.autoEnter,
     super.key,
   });
 
@@ -385,6 +466,12 @@ class AndroidPictureInPicturePlaybackSync extends StatefulWidget {
 
   /// 用户在 PiP 窗口上点了播放 / 暂停。
   final VoidCallback onPlayPause;
+
+  /// Whether leaving the app now should open the window, decided with
+  /// [shouldAutoEnterAndroidPiP]. Asked again with every notification of
+  /// [playback]; the argument is whether the route this widget is in is the top
+  /// one (true outside of any route). Null never opens it.
+  final bool Function(bool routeIsCurrent)? autoEnter;
 
   /// 此刻该交给 PiP 窗口的动作键：有同步器挂着就是它读到的当前播放态，没有则为
   /// null（不交键）。给 [AndroidPictureInPicture.enter] 的调用方用。
@@ -407,6 +494,8 @@ class _AndroidPictureInPicturePlaybackSyncState
 
   StreamSubscription<PictureInPictureAction>? _actionSub;
 
+  bool _routeIsCurrent = false;
+
   bool get _isCurrent => _mounted.isNotEmpty && identical(_mounted.last, this);
 
   PictureInPictureControls get _controls => PictureInPictureControls(
@@ -420,6 +509,13 @@ class _AndroidPictureInPicturePlaybackSyncState
     _mounted.add(this);
     widget.playback.addListener(_push);
     _actionSub = AndroidPictureInPicture.actions.listen(_handleAction);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Also runs when a route covers this one or uncovers it.
+    _routeIsCurrent = ModalRoute.isCurrentOf(context) ?? true;
     // 挂载即推一次：本地换集是 pushReplacement 的新页，PiP 窗口上还是上一集留下的
     // 按钮图标与比例。
     _push();
@@ -450,14 +546,24 @@ class _AndroidPictureInPicturePlaybackSyncState
       unawaited(
         AndroidPictureInPicture.update(aspectRatio: null, controls: null),
       );
+      unawaited(AndroidPictureInPicture.setAutoEnter(enabled: false));
     }
     super.dispose();
   }
 
   void _push() {
+    if (!_isCurrent) return;
+    final bool autoEnter = widget.autoEnter?.call(_routeIsCurrent) ?? false;
+    unawaited(
+      AndroidPictureInPicture.setAutoEnter(
+        enabled: autoEnter,
+        aspectRatio: autoEnter ? widget.aspectRatio() : null,
+        controls: autoEnter ? _controls : null,
+      ),
+    );
     // 不在 PiP 里：播放器每个进度 tick 都会进来，别为一次注定早退的 update 去读
     // 播放态、拼参数。
-    if (!_isCurrent || !AndroidPictureInPicture.isActive) return;
+    if (!AndroidPictureInPicture.isActive) return;
     unawaited(
       AndroidPictureInPicture.update(
         aspectRatio: widget.aspectRatio(),

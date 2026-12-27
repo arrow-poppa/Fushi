@@ -113,6 +113,17 @@ extension _VideoMiniWindow on _VideoFushiPageState {
     _miniSurface.value = next;
     // 密度档随表面变，控制条 theme / 字幕避让都要按新几何重算一帧。
     _rebuild(() {});
+    if (active) {
+      // 直播查词不停画面，所以按 Home 自动进小窗时浮层可能还开着；小窗里它只会
+      // 盖住整个画面、也点不到。
+      if (_hasVisiblePopup) _popNestedPopupAt(0);
+    } else if (WidgetsBinding.instance.lifecycleState ==
+        AppLifecycleState.paused) {
+      // 用户点「×」关掉小窗：系统先停 Activity（`paused`，那一刻还在小窗里，
+      // [_pauseForBackground] 因此放行了），再告诉我们小窗没了。后台处理补在这里，
+      // 否则窗口没了声音还在放。
+      _pauseForBackground();
+    }
   }
 
   /// 切换小窗（快捷键与控制条按钮共用）。
@@ -324,12 +335,10 @@ extension _VideoMiniWindow on _VideoFushiPageState {
   /// 触达面积反而比底栏更大。
   Widget _buildMiniWindowCenterControls(VideoPlayerController controller) {
     final VideoControlsDensitySpec density = _controlsDensity;
-    if (!density.showCenterTransport) {
-      // 常规档与系统画中画都落在这一支（PiP 下 showCenterTransport 恒 false）：画面
-      // 里不画三键。PiP 里改由系统窗口上的播放 / 暂停键顶上，同步器从常规档起就
-      // 挂着（进 PiP 时才有键可交）。
-      return _buildPictureInPicturePlaybackSync(controller);
-    }
+    // 常规档与系统画中画都落在这一支（PiP 下 showCenterTransport 恒 false）：画面里
+    // 不画三键。PiP 里改由系统窗口上的播放 / 暂停键顶上
+    // （[_buildPictureInPicturePlaybackSync]，与本层并列、不看密度档）。
+    if (!density.showCenterTransport) return const SizedBox.shrink();
     final ColorScheme cs = _videoChromeColorScheme(context);
     // 与底栏短步进键同一个值（见 [_buildBottomSlotButton] 的 seekBackward /
     // seekForward 分支，读 asbplayer 配置 seekSeconds）：小窗里换个位置，语义必须
@@ -414,8 +423,10 @@ extension _VideoMiniWindow on _VideoFushiPageState {
   /// **窗口上有没有这枚键，只取决于这个同步器挂没挂着**（见
   /// [AndroidPictureInPicturePlaybackSync]）：它在 controls 子树里，播放器没就绪 /
   /// 加载失败 / 原盘菜单阶段这棵子树不存在，键随之撤掉，不会留一枚点了没人接的键。
-  /// 所以它不看「此刻在不在 PiP 里」——进 PiP 之前就得挂着，进入时才有键可交；不在
-  /// PiP 里时它只是播放器上的一个早退的监听，不发通道调用。桌面不挂（那边的小窗
+  /// 所以它不看「此刻在不在 PiP 里」——进 PiP 之前就得挂着，进入时才有键可交；也不看
+  /// 密度档——手机竖屏那条直播画面不足 480 宽、自己就是 mini 档，按钮进小窗与离开
+  /// app 自动进小窗都从那里开始。不在 PiP 里时它只是播放器上的一个监听，只有「离开
+  /// app 要不要进小窗」的答案变了才发一次通道调用。桌面不挂（那边的小窗
   /// chrome 是本仓自绘的）；门用同步可读的平台判据而不是异步探测出来的
   /// `_pictureInPictureSupported`，免得「探测结果晚到、这棵子树却没重建」时漏挂。
   /// 动作与画面里那枚居中播放键同一条路（`playOrPause`），不另立语义。
@@ -427,6 +438,13 @@ extension _VideoMiniWindow on _VideoFushiPageState {
       aspectRatio: _knownVideoAspectRatio,
       playPauseLabel: t.video_bottom_play_pause,
       onPlayPause: () => unawaited(controller.playOrPause()),
+      autoEnter: (bool routeIsCurrent) => shouldAutoEnterAndroidPiP(
+        supported: _pictureInPictureSupported,
+        webMode: _webMode,
+        playing: controller.isPlaying,
+        backgroundPlay: appModel.videoBackgroundPlay,
+        ownsPlayback: routeIsCurrent && identical(controller, _controller),
+      ),
     );
   }
 

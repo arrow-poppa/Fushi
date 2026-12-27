@@ -52,6 +52,7 @@ bool _showsOverlay(Size screen, {required bool realtimeChat}) {
 Future<List<String>> _pump(
   WidgetTester tester,
   Size screen, {
+  bool window = false,
   bool stats = false,
   bool card = false,
   bool quality = true,
@@ -72,6 +73,7 @@ Future<List<String>> _pump(
     action('settings', Icons.tune),
   ];
   final List<VideoPortraitLiveAction> bottomActions = <VideoPortraitLiveAction>[
+    if (window) action('window', Icons.picture_in_picture),
     if (stats) action('stats', Icons.info),
   ];
   await tester.pumpWidget(
@@ -214,10 +216,55 @@ void main() {
   }
 
   for (final Size screen in _phones) {
-    for (final bool quality in <bool>[true, false]) {
+    testWidgets('three buttons leave room for the status at ${screen.width}', (
+      WidgetTester tester,
+    ) async {
+      final List<String> taps = await _pump(
+        tester,
+        screen,
+        window: true,
+        stats: true,
+      );
+      final Rect strip = tester.getRect(_find('video'));
+      final Rect status = tester.getRect(_find('status'));
+      Rect before = status;
+      for (final String name in <String>['window', 'stats', 'fullscreen']) {
+        final Rect button = tester.getRect(_find(name));
+        expect(button.width, greaterThanOrEqualTo(48));
+        expect(button.height, greaterThanOrEqualTo(48));
+        expect(button.left, greaterThanOrEqualTo(before.right - 1));
+        expect(button.center.dy, closeTo(status.center.dy, 1));
+        before = button;
+      }
+      expect(before.right, closeTo(strip.right - 4, 1));
+      for (final String name in <String>['window', 'stats', 'fullscreen']) {
+        await tester.tap(_find(name));
+      }
+      await tester.pumpAndSettle();
+      expect(taps, <String>['window', 'stats', 'fullscreen']);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final Size screen in _phones) {
+    for (final (bool quality, bool window) in <(bool, bool)>[
+      (true, false),
+      (false, false),
+      (true, true),
+      (false, true),
+    ]) {
       testWidgets('the stats card touches no corner at ${screen.width}, '
-          'quality button: $quality', (WidgetTester tester) async {
-        await _pump(tester, screen, stats: true, card: true, quality: quality);
+          'quality button: $quality, window button: $window', (
+        WidgetTester tester,
+      ) async {
+        await _pump(
+          tester,
+          screen,
+          window: window,
+          stats: true,
+          card: true,
+          quality: quality,
+        );
         final Rect card = tester.getRect(
           find.descendant(
             of: find.byType(VideoLiveStatsOverlay),
@@ -232,6 +279,7 @@ void main() {
           if (quality) 'quality',
           'settings',
           'status',
+          if (window) 'window',
           'stats',
           'fullscreen',
         ]) {

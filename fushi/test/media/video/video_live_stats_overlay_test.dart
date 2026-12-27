@@ -89,6 +89,14 @@ void main() {
             bottomActions: 1,
           ),
         ),
+        (
+          'portrait strip with a window button',
+          const Size(360, 202.5),
+          VideoPortraitLiveOverlay.cardMarginFor(
+            topActions: 2,
+            bottomActions: 2,
+          ),
+        ),
         ('landscape phone', const Size(640, 360), const EdgeInsets.all(8)),
       ]) {
     for (final double textScale in <double>[1, 1.5]) {

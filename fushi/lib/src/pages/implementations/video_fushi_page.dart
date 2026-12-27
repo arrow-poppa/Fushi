@@ -5008,7 +5008,11 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// [VideoPlayerController.isPlaying]：用户自己按了暂停再切走的，这里不置标记，
   /// 回前台也就不会被凭空播起来。fire-and-forget：pause 失败（player 已释放）没有
   /// 需要回滚的状态，最坏是回前台多发一次无害的 play。
+  ///
+  /// 还在系统小窗里就不算「看不见了」（锁屏也会停 Activity），不动播放；小窗关掉时
+  /// 由 [_handlePictureInPictureChanged] 再走一遍这里。
   void _pauseForBackground() {
+    if (AndroidPictureInPicture.isActive) return;
     final VideoPlayerController? controller = _controller;
     if (controller == null) return;
     if (!VideoFushiPage.shouldPauseForBackground(

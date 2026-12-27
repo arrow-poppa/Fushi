@@ -605,10 +605,11 @@ Widget _portraitLiveScene(
           TwitchThumbnail(source: (_, _) => _url(0, false)),
           if (stats)
             VideoLiveStatsOverlay(
-              // Two buttons at the top end, the stats button at the bottom end.
+              // Two buttons at the top end, the window and the stats buttons at
+              // the bottom end.
               margin: VideoPortraitLiveOverlay.cardMarginFor(
                 topActions: 2,
-                bottomActions: 1,
+                bottomActions: 2,
               ),
               view: const VideoLiveStatsView(
                 quality: '1080p60 (source)',
@@ -632,6 +633,7 @@ Widget _portraitLiveScene(
               _stripButton('Player settings', Icons.tune),
             ],
             bottomActions: [
+              _stripButton('Mini window', FushiIcons.pictureInPicture),
               _stripButton(
                 TwitchText.liveStats,
                 FushiIcons.resolve(FushiIcons.info, filled: stats),

@@ -643,6 +643,8 @@ extension _VideoLayout on _VideoFushiPageState {
                         // 非 mini 档两者都返回 SizedBox.shrink()，零开销。
                         _buildMiniWindowTopChrome(),
                         _buildMiniWindowCenterControls(controller),
+                        // 不画东西：播放态、比例与动作键 ↔ 系统画中画窗口。
+                        _buildPictureInPicturePlaybackSync(controller),
                         // The live layout's corners on a phone in portrait.
                         _buildPortraitLiveOverlay(controller),
                         Positioned.fill(

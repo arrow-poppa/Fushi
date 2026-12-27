@@ -104,14 +104,20 @@ void main() {
     });
 
     test('controls 子树挂同步器：播放态 / 换集比例 → 窗口，窗口上的键 → 播放器', () {
-      final String center = methodBody(
-        miniPart,
-        'Widget _buildMiniWindowCenterControls(VideoPlayerController controller)',
+      final String layout = maskComments(
+        File(
+          'lib/src/pages/implementations/video_fushi/layout.part.dart',
+        ).readAsStringSync(),
       );
       expect(
-        center,
-        contains('_buildPictureInPicturePlaybackSync(controller)'),
-        reason: 'PiP 与常规档 showCenterTransport 都是 false，同步器挂在这一支上',
+        layout.replaceAll(RegExp(r'\s+'), ''),
+        contains(
+          '_buildMiniWindowCenterControls(controller),'
+          '_buildPictureInPicturePlaybackSync(controller),',
+        ),
+        reason:
+            '同步器与三键并列、无条件挂：手机竖屏的直播画面自己就是 mini 档，'
+            '挂在「不画三键」那一支上，从那里进的小窗就没有键、离开 app 也不会进',
       );
       final String sync = methodBody(
         miniPart,
@@ -137,6 +143,27 @@ void main() {
         reason: '尺寸未知时必须给 null，而不是 16:9 兜底——否则每换一集窗口先跳一次',
       );
       expect(flat, contains('controller.playOrPause()'));
+      expect(flat, contains('shouldAutoEnterAndroidPiP('));
+      expect(flat, contains('ownsPlayback:routeIsCurrent&&'));
+    });
+
+    test('小窗里被停 Activity 不算进后台；小窗关掉时把那次补上', () {
+      final String pause = methodBody(
+        File(
+          'lib/src/pages/implementations/video_fushi_page.dart',
+        ).readAsStringSync(),
+        'void _pauseForBackground()',
+      ).replaceAll(RegExp(r'\s+'), '');
+      expect(pause, contains('if(AndroidPictureInPicture.isActive)return;'));
+      final String changed = methodBody(
+        miniPart,
+        'void _handlePictureInPictureChanged(bool active)',
+      ).replaceAll(RegExp(r'\s+'), '');
+      // 系统先停 Activity、再报小窗没了：只有前一句的话，点「×」之后声音还在放。
+      expect(changed, contains('lifecycleState==AppLifecycleState.paused){'));
+      expect(changed, contains('_pauseForBackground();'));
+      // 直播查词不停画面，进小窗时浮层可能还开着。
+      expect(changed, contains('if(_hasVisiblePopup)_popNestedPopupAt(0);'));
     });
 
     test('原生侧：动作键广播只在本包内、接收器不导出、PendingIntent 不可变', () {
@@ -178,6 +205,8 @@ void main() {
         '"playing"',
         '"playPauseLabel"',
         '"playPause"',
+        '"setAutoEnter"',
+        '"enabled"',
       ]) {
         expect(java, contains(name), reason: '与 Dart 门面的契约名 $name');
       }
@@ -189,6 +218,30 @@ void main() {
         );
       }
     });
+  });
+
+  test('离开 app 自动进小窗：API 31 起交给系统，更早的由 onUserLeaveHint 进', () {
+    final String java = File(
+      'android/app/src/main/java/app/fushi/reader/'
+      'PictureInPictureChannelHandler.java',
+    ).readAsStringSync().replaceAll(RegExp(r'\s+'), '');
+    expect(java, contains('builder.setAutoEnterEnabled(enabled).build()'));
+    expect(
+      java,
+      contains(
+        'returnsdkInt<Build.VERSION_CODES.S&&armed&&supported&&!active;',
+      ),
+      reason: '两套同时生效会在系统的回桌面动画里再进一次',
+    );
+    final String activity = File(
+      'android/app/src/main/java/app/fushi/reader/MainActivity.java',
+    ).readAsStringSync().replaceAll(RegExp(r'\s+'), '');
+    expect(
+      activity,
+      contains(
+        'super.onUserLeaveHint();if(pictureInPictureChannelHandler!=null)',
+      ),
+    );
   });
 
   group('小窗 chrome 只认显式唤出（用户 2026-09-22：常态只留字幕，别太乱）', () {

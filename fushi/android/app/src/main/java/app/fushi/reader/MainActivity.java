@@ -395,6 +395,14 @@ public class MainActivity extends AudioServiceActivity {
     }
 
     @Override
+    public void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (pictureInPictureChannelHandler != null) {
+            pictureInPictureChannelHandler.onUserLeaveHint();
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         CrossAppAudioChannel.unregisterMain();
         SrsWriteRelay.detachMain(getFlutterEngine());

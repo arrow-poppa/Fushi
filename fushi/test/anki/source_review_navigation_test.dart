@@ -83,4 +83,36 @@ void main() {
       expect(nav.returnToReading, isNull);
     },
   );
+
+  test('a player without a page ends with the page in front of it', () async {
+    final ExternalMediaNavigation nav = ExternalMediaNavigation.forTesting();
+    final Object player = Object();
+    final Object page = Object();
+    int ended = 0;
+    nav.registerDetached(player, () => ended++);
+    expect(nav.activeVideoUid, isNull, reason: 'it is not the active page');
+    expect(await nav.closeActive(), isTrue);
+    expect(ended, 1);
+
+    // A page that cannot close keeps the link from opening, so nothing ends.
+    nav.register(page, () async => false, videoUid: () => 'video/current');
+    expect(nav.activeVideoUid, 'video/current');
+    expect(await nav.closeActive(), isFalse);
+    expect(ended, 1);
+    nav.register(page, () async => true);
+    expect(await nav.closeActive(), isTrue);
+    expect(ended, 2);
+
+    // Its successor is not taken out by its own late goodbye.
+    int nextEnded = 0;
+    final Object next = Object();
+    nav
+      ..registerDetached(next, () => nextEnded++)
+      ..unregisterDetached(player);
+    await nav.closeActive();
+    expect(<int>[ended, nextEnded], <int>[2, 1]);
+    nav.unregisterDetached(next);
+    await nav.closeActive();
+    expect(<int>[ended, nextEnded], <int>[2, 1]);
+  });
 }

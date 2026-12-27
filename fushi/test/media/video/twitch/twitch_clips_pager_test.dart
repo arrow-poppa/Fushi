@@ -5,10 +5,12 @@ import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
 import 'package:fushi/src/media/video/twitch/twitch_inline_preview.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/media/video/video_live_mini_player.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../fake_live_stream.dart';
 import 'twitch_preview_fakes.dart';
 
 const Duration _settle = Duration(milliseconds: 100);
@@ -282,6 +284,25 @@ void main() {
       await _swipeUp(tester);
       expect(find.text('embed ClipB muted=false'), findsOneWidget);
       expect(find.textContaining('embed ClipA'), findsNothing);
+    });
+
+    testWidgets('clips are still pictures while a live stream plays on', (
+      WidgetTester tester,
+    ) async {
+      _phone(tester);
+      final VideoLiveMiniPlayerManager miniPlayer =
+          VideoLiveMiniPlayerManager.instance;
+      miniPlayer.start(FakeLiveStream().session);
+      await tester.pumpWidget(
+        _pager(categories: _oneCategory, clips: _twoClips),
+      );
+      await tester.pumpAndSettle();
+      expect(_currentClip(tester), 'ClipA');
+      expect(find.textContaining('embed Clip'), findsNothing);
+
+      miniPlayer.close();
+      await tester.pumpAndSettle();
+      expect(find.text('embed ClipA muted=true'), findsOneWidget);
     });
 
     testWidgets('the shown clip follows a resolver that arrives or goes', (

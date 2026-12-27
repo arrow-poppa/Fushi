@@ -1,8 +1,12 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/anki/source_review_navigation.dart';
+import 'package:fushi/src/media/playback_route_marks.dart';
 import 'package:fushi/src/media/video/twitch/twitch_inline_preview.dart';
+import 'package:fushi/src/media/video/video_live_mini_player.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../fake_live_stream.dart';
 import 'twitch_preview_fakes.dart';
 
 const Duration _settle = Duration(milliseconds: 300);
@@ -205,6 +209,50 @@ void main() {
 
       host.setPaused(false);
       await tester.pump(_settle + const Duration(milliseconds: 10));
+      expect(env.engines, hasLength(2));
+      expect(env.engines.last.uri, 'https://media.example/b.m3u8');
+    });
+
+    testWidgets('a live stream in the mini-player leaves no preview running', (
+      WidgetTester tester,
+    ) async {
+      final VideoLiveMiniPlayerManager miniPlayer =
+          VideoLiveMiniPlayerManager.forTesting(
+            marks: PlaybackRouteMarks(),
+            navigation: ExternalMediaNavigation.forTesting(),
+          );
+      final PreviewEnv env = PreviewEnv();
+      final TwitchInlinePreviewHost host = env.host(miniPlayer: miniPlayer);
+      addTearDown(host.dispose);
+      host.show('a');
+      await tester.pump(_settle + const Duration(milliseconds: 10));
+      env.engines.single.firstFrame.complete();
+      await tester.pump();
+      expect(host.isPlaying('a'), isTrue);
+
+      int notified = 0;
+      host.addListener(() => notified++);
+      miniPlayer.start(FakeLiveStream().session);
+      await tester.pump();
+      expect(host.suppressed, isTrue);
+      expect(notified, greaterThan(0));
+      expect(env.alive, isEmpty);
+      host.show('b');
+      await tester.pump(_settle * 2);
+      expect(env.engines, hasLength(1));
+
+      // A feed that opens meanwhile knows from the start.
+      final TwitchInlinePreviewHost later = env.host(miniPlayer: miniPlayer);
+      later.show('c');
+      await tester.pump(_settle * 2);
+      expect(later.suppressed, isTrue);
+      expect(env.engines, hasLength(1));
+      later.dispose();
+
+      miniPlayer.close();
+      await tester.pump();
+      await tester.pump(_settle + const Duration(milliseconds: 10));
+      expect(host.suppressed, isFalse);
       expect(env.engines, hasLength(2));
       expect(env.engines.last.uri, 'https://media.example/b.m3u8');
     });

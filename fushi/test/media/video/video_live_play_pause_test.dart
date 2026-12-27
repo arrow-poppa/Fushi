@@ -217,6 +217,27 @@ void main() {
     });
   });
 
+  test('a stream goes on at another address of it, with its headers', () async {
+    attach(headers: const <String, String>{'Referer': 'https://a.example/'});
+    const String renewed = 'http://video.example:8080/renewed.m3u8';
+    await controller.reopenLiveEdgeAt(
+      renewed,
+      httpHeaderFields: const <String, String>{'Referer': 'https://b.example/'},
+    );
+    expect(mpv.calls, <String>['open']);
+    expect(mpv.opened.single.uri, renewed);
+    expect(mpv.opened.single.httpHeaders, <String, String>{
+      'Referer': 'https://b.example/',
+    });
+    expect(controller.mediaUri, renewed);
+    expect(controller.liveEdgeReopenRevision, 1);
+
+    // And that is the address a pause goes back to.
+    mpv.emit(playing: false);
+    await controller.playOrPause();
+    expect(mpv.opened.last.uri, renewed);
+  });
+
   // The play key of a headset or keyboard, the lock screen and the companion
   // remote say play, not toggle.
   group('an explicit play', () {

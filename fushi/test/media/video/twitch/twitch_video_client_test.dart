@@ -7,6 +7,7 @@ import 'package:fushi/src/media/video/video_player_controller.dart';
 import 'package:fushi/src/media/video/video_watch_tracker.dart'
     show shouldPersistStreamPosition;
 import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
+import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi/src/sync/remote_video_client.dart'
     show RemoteVideoLiveTimingHint;
@@ -538,9 +539,12 @@ void main() {
         channel: 'SomeChannel',
         title: 'Live',
         latencyProfile: 'standard',
+        playbackSource: TwitchPlaybackSource.officialPlayer,
         resolve: () async => source(),
       );
       expect(video.info.id, 'twitch:live:somechannel');
+      expect(video.info.id, TwitchVideoClient.liveId(' SomeChannel '));
+      expect(video.playbackSource, TwitchPlaybackSource.officialPlayer);
       expect(video.isLive, isTrue);
       video.close();
     });

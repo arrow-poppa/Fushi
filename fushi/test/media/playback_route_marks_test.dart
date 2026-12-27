@@ -135,7 +135,7 @@ void main() {
     expect(upper.covered, isFalse);
   });
 
-  // 登记者清单（与 [PlaybackRouteMarks] 文档同一份）：视频页、网页视频页、有声书播放页
+  // 登记者清单（与 [PlaybackRouteMarks] 文档同一份）：视频页、网页视频页、Twitch 官方播放器、有声书播放页
   // （歌词模式覆盖层）、音乐播放页、MV / 卡拉 OK 舞台。每个都要在
   // didChangeDependencies 里登记、dispose 里撤。MV 舞台起 media_kit 播放器，不在单测里
   // 起整页，只守源码；有声书 / 音乐播放页另有 widget 测试真起页面断言登记。
@@ -143,6 +143,7 @@ void main() {
     const List<String> registrants = <String>[
       'lib/src/pages/implementations/video_fushi_page.dart',
       'lib/src/pages/implementations/web_video_fushi_page.dart',
+      'lib/src/media/video/twitch/twitch_embed_player_page.dart',
       'lib/src/media/audiobook/lyrics_player/lyrics_player_overlay.dart',
       'lib/src/pages/implementations/music/music_lyrics_page.dart',
       'lib/src/pages/implementations/music/music_mv_page.dart',
@@ -169,6 +170,7 @@ void main() {
     for (final String name in <String>[
       'VideoFushiPage',
       'WebVideoFushiPage',
+      'TwitchEmbedPlayerPage',
       'ReaderLyricsPlayerOverlay',
       'MusicLyricsPage',
       'MusicKaraokeStagePage',

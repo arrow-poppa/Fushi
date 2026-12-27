@@ -6,6 +6,7 @@ library;
 import 'dart:async';
 
 import 'package:fushi/src/media/video/twitch/twitch_inline_preview.dart';
+import 'package:fushi/src/media/video/video_live_mini_player.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -114,10 +115,12 @@ class PreviewEnv {
     Duration settle = const Duration(milliseconds: 300),
     bool loop = false,
     TwitchInlineSourceResolver? resolveSource,
+    VideoLiveMiniPlayerManager? miniPlayer,
   }) => TwitchInlinePreviewHost(
     resolveSource: resolveSource ?? resolve,
     engineFactory: createEngine,
     settle: settle,
     loop: loop,
+    miniPlayer: miniPlayer,
   );
 }

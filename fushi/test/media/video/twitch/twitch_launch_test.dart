@@ -54,6 +54,17 @@ void main() {
     expect(gate.value, isNull);
   });
 
+  test('what opens without asking replaces a launch on its way', () async {
+    final TwitchLaunchGate gate = TwitchLaunchGate();
+    final Completer<int> asked = Completer<int>();
+    final Future<int?> replaced = gate.run('live:a', () => asked.future);
+    gate.supersede();
+    expect(gate.value, isNull);
+    asked.complete(1);
+    expect(await replaced, isNull);
+    expect(await gate.run('live:a', () async => 2), 2);
+  });
+
   test('a launch nobody waits for any more is asked again', () async {
     final TwitchLaunchGate gate = TwitchLaunchGate();
     final Completer<int> left = Completer<int>();

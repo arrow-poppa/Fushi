@@ -501,7 +501,7 @@ extension _VideoEpisode on _VideoFushiPageState {
   }
 
   /// 播放列表条目到了一批：带上已落书各集的进度 / 本机封面（一次批量查库）后换上。
-  void _onYoutubePlaylistChanged() {
+  void _handleYoutubePlaylistChanged() {
     final YoutubePlaylistEpisodes? list = _youtubePlaylist;
     if (!mounted || list == null) return;
     unawaited(_applyYoutubePlaylist(list, list.entries));

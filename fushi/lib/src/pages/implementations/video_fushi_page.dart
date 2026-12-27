@@ -2793,6 +2793,21 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   OffscreenVideoFrameGrabber? _thumbnailGrabber;
   VideoPlayerController? _chapterListenerController;
   VoidCallback? _chapterListener;
+
+  // Listeners whose bodies live in the part files. A method of an extension
+  // gives a new closure every time it is named, which `removeListener` never
+  // finds again: these are the one object that is both added and removed.
+  late final VoidCallback _observeLiveVideoStats = _feedLiveVideoStats;
+  late final VoidCallback _onCaretControllerTick = _handleCaretControllerTick;
+  late final VoidCallback _onDiscNavigationChanged =
+      _handleDiscNavigationChanged;
+  late final VoidCallback _onRemoteDiscBufferingChanged =
+      _handleRemoteDiscBufferingChanged;
+  late final VoidCallback _onLiveChatPrefsChanged = _handleLiveChatPrefsChanged;
+  late final VoidCallback _onPortraitPrefsChanged = _handlePortraitPrefsChanged;
+  late final VoidCallback _onYoutubePlaylistChanged =
+      _handleYoutubePlaylistChanged;
+  late final VoidCallback _onWebNav = _handleWebNav;
   bool _failed = false;
 
   /// 当前失败态是「媒体到点仍没打开」的判定（[_promoteVideoReadyOrDiagnose] /

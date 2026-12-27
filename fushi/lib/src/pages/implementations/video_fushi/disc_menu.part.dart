@@ -343,7 +343,7 @@ extension _VideoDiscMenu on _VideoFushiPageState {
     }
   }
 
-  void _onDiscNavigationChanged() {
+  void _handleDiscNavigationChanged() {
     final VideoPlayerController? controller = _controller;
     if (!mounted ||
         controller == null ||

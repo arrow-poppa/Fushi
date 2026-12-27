@@ -32,7 +32,7 @@ extension _VideoLiveStats on _VideoFushiPageState {
     controller?.positionMsListenable.removeListener(_observeLiveVideoStats);
   }
 
-  void _observeLiveVideoStats() {
+  void _feedLiveVideoStats() {
     final VideoPlayerController? controller = _liveVideoStatsController;
     if (controller == null) return;
     final Object? client = _effectiveRemoteClient;

@@ -388,7 +388,7 @@ extension _VideoLiveChat on _VideoFushiPageState {
   }
 
   /// 偏好仓库通知：「聊天栏显示用户名」变了就重建（设置面板里切换即时生效）。
-  void _onLiveChatPrefsChanged() {
+  void _handleLiveChatPrefsChanged() {
     if (!mounted) return;
     final bool value = appModel.videoLiveChatShowAuthor;
     if (value == _liveChatShowAuthorPref) return;

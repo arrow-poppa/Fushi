@@ -36,7 +36,7 @@ extension _VideoPortrait on _VideoFushiPageState {
   }
 
   /// 偏好仓库通知：只在「竖屏时显示字幕列表」真变了时重建（仓库任何键变都会通知）。
-  void _onPortraitPrefsChanged() {
+  void _handlePortraitPrefsChanged() {
     if (!mounted) return;
     final bool value = appModel.videoPortraitSubtitleList;
     if (value == _portraitSubtitleListPref) return;

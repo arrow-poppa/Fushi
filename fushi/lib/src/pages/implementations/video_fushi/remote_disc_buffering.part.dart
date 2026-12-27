@@ -6,7 +6,7 @@ part of '../video_fushi_page.dart';
 /// controls Stack 里，窗口 / 全屏共用。
 extension _VideoRemoteDiscBuffering on _VideoFushiPageState {
   /// controller 通知时喂一次缓冲态（只在流式原盘会话里挂）。
-  void _onRemoteDiscBufferingChanged() {
+  void _handleRemoteDiscBufferingChanged() {
     final VideoPlayerController? controller = _controller;
     if (!mounted || controller == null || widget.remoteDisc == null) return;
     if (!_videoReadyToShow) return; // 开盘前的建连缓冲不算。

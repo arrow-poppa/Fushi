@@ -104,7 +104,7 @@ extension _VideoSubtitleCaret on _VideoFushiPageState {
   /// 光标会话期间监听播放器：
   /// 1. 外部恢复播放（触屏 / 空格 / 连播）→ 自动退出光标（不再抢暂停）；
   /// 2. 暂停态下 cue 集合变化（X/Y 跳句、Ctrl+←/→、拖进度条）→ 光标重锚到新字幕。
-  void _onCaretControllerTick() {
+  void _handleCaretControllerTick() {
     if (!mounted || !_videoCaretActive) return;
     final VideoPlayerController? controller = _controller;
     if (controller == null) return;

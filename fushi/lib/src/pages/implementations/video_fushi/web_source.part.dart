@@ -1909,7 +1909,7 @@ extension _VideoWebSource on _VideoFushiPageState {
 
   /// 主框架地址变了（[WebVideoSession.mainFrameUrl] 的监听者）：离开观看页就回浏览器
   /// （[webVideoLeavesPlayer]）。
-  void _onWebNav() {
+  void _handleWebNav() {
     final WebVideoSession? session = _webSession;
     if (session == null) return;
     final String url = session.mainFrameUrl.value;

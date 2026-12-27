@@ -540,6 +540,7 @@ final class HlsPlaylistInfo {
       ended = _b(data['ended']),
       supportsDvr = _b(data['supportsDvr']),
       expiresAt = _epoch(data['expiresAtMs']),
+      serverTime = _epoch(((_do(data['serverTimeSecs']) ?? 0) * 1000).round()),
       warnings = _strings(data['warnings']);
   final String kind;
   final List<HlsVariant> variants;
@@ -548,6 +549,10 @@ final class HlsPlaylistInfo {
   final Duration targetDuration, totalDuration;
   final bool isLive, isVod, ended, supportsDvr;
   final DateTime? expiresAt;
+
+  /// Twitch's clock when it wrote this media playlist, UTC. Null when the
+  /// playlist does not say, and for a master playlist.
+  final DateTime? serverTime;
   final List<String> warnings;
   bool get isMaster => kind == 'master';
 }

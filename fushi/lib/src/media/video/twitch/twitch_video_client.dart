@@ -42,6 +42,33 @@ bool isValidTwitchPlaybackSource(
       (String key) => !_kAllowedPlaybackHeaders.contains(key.toLowerCase()),
     );
 
+/// Segments between where libmpv starts and the end of a live playlist (the
+/// `live_start_index` of FFmpeg's HLS demuxer, which Fushi leaves alone).
+const int _kLiveStartSegments = 3;
+
+/// Where a player that opens [media] now starts in the broadcast, or null when
+/// its newest segment has no date.
+RemoteVideoLiveTimingHint? _liveTimingOf(
+  HlsPlaylistInfo media,
+  DateTime fetchedAt,
+) {
+  if (!media.isLive || media.segments.isEmpty) return null;
+  final HlsSegment last = media.segments.last;
+  final DateTime? start = DateTime.tryParse(last.programDateTime ?? '');
+  if (start == null) return null;
+  return RemoteVideoLiveTimingHint(
+    fetchedAt: fetchedAt,
+    serverTime: media.serverTime,
+    edgeTime: start.add(last.duration),
+    startOffset: media.segments.reversed
+        .take(_kLiveStartSegments)
+        .fold(
+          Duration.zero,
+          (Duration total, HlsSegment segment) => total + segment.duration,
+        ),
+  );
+}
+
 /// What a [TwitchVideoClient] plays.
 enum TwitchVideoKind {
   /// A live channel (HLS with a live edge).
@@ -63,6 +90,7 @@ final class TwitchVideoClient
         RemoteVideoStreamVariants,
         RemoteVideoStreamNotice,
         RemoteVideoPlaybackCapabilities,
+        RemoteVideoLiveStreamMetadata,
         RemoteVideoClientConnections,
         VideoLiveChatSource {
   /// [noticeFor] says what the player should tell the viewer about a source it
@@ -164,6 +192,8 @@ final class TwitchVideoClient
   int _generation = 0;
   bool _closed = false;
   bool _variantDvr = false;
+  DateTime? _expiresAt;
+  RemoteVideoLiveTimingHint? _timing;
 
   @override
   String get remoteLibrarySourceId => info.id;
@@ -183,6 +213,10 @@ final class TwitchVideoClient
       isLive && (_variantDvr || _source?.capabilities.supportsDvr == true);
   @override
   bool get supportsAudioOnly => _variants.any((v) => v.audioOnly);
+  @override
+  DateTime? get streamExpiresAt => _expiresAt;
+  @override
+  RemoteVideoLiveTimingHint? get liveTimingHint => _timing;
   @override
   Map<String, String> get httpHeaderFields => _source?.headers ?? const {};
   @override
@@ -254,7 +288,7 @@ final class TwitchVideoClient
     }
     if (index < 0) index = variants.indexWhere((v) => !v.audioOnly);
     final String uri = index < 0 ? source.sourceUri : variants[index].uri;
-    bool dvr = false;
+    HlsPlaylistInfo? inspected;
     if (generation != _generation) throw const TwitchException('cancelled');
     // Master playlists alone cannot establish a DVR window. The native probe
     // cannot send endpoint-specific headers, so skip it when those are needed.
@@ -266,7 +300,7 @@ final class TwitchVideoClient
         final HlsPlaylistInfo media = await probe!(
           uri,
         ).timeout(const Duration(milliseconds: 2500));
-        dvr = media.kind == 'media' && media.isLive && media.supportsDvr;
+        if (media.kind == 'media') inspected = media;
       } on TwitchException catch (error) {
         if (error.code == 'blocked_by_filter' || error.code == 'cancelled') {
           rethrow;
@@ -280,7 +314,15 @@ final class TwitchVideoClient
     _source = source;
     _variants = variants;
     _selected = index;
-    _variantDvr = dvr;
+    _variantDvr =
+        inspected != null && inspected.isLive && inspected.supportsDvr;
+    _timing = inspected == null
+        ? null
+        : _liveTimingOf(inspected, DateTime.now());
+    // The source's expiry covers its own address and what signed it, such as a
+    // token that only the master playlist needs. A variant that was looked at
+    // answers for itself, even when the answer is that it does not say.
+    _expiresAt = inspected == null ? source.expiresAt : inspected.expiresAt;
     return RemoteVideoStreamUrls(
       streamUrl: uri,
       streamIsOriginalContainer: false,
@@ -324,5 +366,7 @@ final class TwitchVideoClient
     _source = null;
     _preferred = null;
     _selected = -1;
+    _expiresAt = null;
+    _timing = null;
   }
 }

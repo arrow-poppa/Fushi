@@ -8,6 +8,8 @@ import 'package:fushi/src/media/video/video_watch_tracker.dart'
     show shouldPersistStreamPosition;
 import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
+import 'package:fushi/src/sync/remote_video_client.dart'
+    show RemoteVideoLiveTimingHint;
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 /// These tests drive the source, not its chat.
@@ -203,6 +205,184 @@ void main() {
       video.close();
     },
   );
+
+  group('what a live channel says about the stream it handed out', () {
+    final DateTime signedUntil = DateTime.utc(2030);
+    final DateTime playlistUntil = DateTime.utc(2030, 1, 2);
+
+    ResolvedPlaybackSource signed({bool variants = true}) =>
+        ResolvedPlaybackSource.fromJson({
+          'sourceUri': 'https://example.org/master.m3u8',
+          'mediaType': 'hls',
+          'recoveryMetadata': {'resolver': 'direct'},
+          'expiresAtMs': signedUntil.millisecondsSinceEpoch,
+          'isLive': true,
+          'capabilities': {'isLive': true, 'hasLiveEdge': true},
+          'qualityVariants': [
+            if (variants)
+              {
+                'label': '720p60',
+                'height': 720,
+                'bandwidth': 3000000,
+                'uri': 'https://example.org/720.m3u8',
+                'isSource': true,
+                'audioOnly': false,
+              },
+          ],
+        });
+
+    /// Fifteen two-second segments under a target duration of six, as Twitch
+    /// writes them. The newest one ends at [edge].
+    HlsPlaylistInfo playlist({
+      required DateTime? edge,
+      DateTime? serverTime,
+      DateTime? expiresAt,
+      bool live = true,
+    }) => HlsPlaylistInfo.fromJson({
+      'kind': 'media',
+      'isLive': live,
+      'targetDurationSecs': 6.0,
+      'liveEdgeHoldbackSecs': 18.0,
+      if (serverTime != null)
+        'serverTimeSecs': serverTime.millisecondsSinceEpoch / 1000,
+      if (expiresAt != null) 'expiresAtMs': expiresAt.millisecondsSinceEpoch,
+      'segments': [
+        for (int i = 15; i > 0; i--)
+          {
+            'uri': 'https://example.org/$i.ts',
+            'durationSecs': 2.0,
+            if (edge != null)
+              'programDateTime': edge
+                  .subtract(Duration(seconds: 2 * i))
+                  .toUtc()
+                  .toIso8601String(),
+          },
+      ],
+    });
+
+    Future<TwitchVideoClient> opened(
+      Future<HlsPlaylistInfo> Function(String) probe, {
+      ResolvedPlaybackSource? resolved,
+    }) async {
+      final TwitchVideoClient video = TwitchVideoClient(
+        chat: _noChat,
+        channel: 'test',
+        title: 'Test',
+        latencyProfile: 'standard',
+        resolve: () async => resolved ?? signed(),
+        probe: probe,
+      );
+      addTearDown(video.close);
+      await video.remoteVideoStreamUrls(video.info.id);
+      return video;
+    }
+
+    test('the delay comes from the playlist, dated by one clock', () async {
+      // The device's clock is years away from the server's here.
+      final DateTime edge = DateTime.utc(2040, 1, 1, 12);
+      final TwitchVideoClient video = await opened(
+        (_) async => playlist(
+          edge: edge,
+          serverTime: edge.add(const Duration(milliseconds: 1500)),
+        ),
+      );
+      final RemoteVideoLiveTimingHint hint = video.liveTimingHint!;
+      expect(hint.edgeTime, edge);
+      // The last three segments, not three target durations.
+      expect(hint.startOffset, const Duration(seconds: 6));
+      expect(hint.startDelay, const Duration(milliseconds: 7500));
+    });
+
+    test('without a server clock the device clock dates the edge', () async {
+      final TwitchVideoClient video = await opened(
+        (_) async =>
+            playlist(edge: DateTime.now().subtract(const Duration(seconds: 4))),
+      );
+      final RemoteVideoLiveTimingHint hint = video.liveTimingHint!;
+      expect(hint.serverTime, isNull);
+      expect(
+        hint.startDelay!.inMilliseconds,
+        inInclusiveRange(9900, 12000),
+        reason: 'four seconds and three segments',
+      );
+    });
+
+    test('a clock that cannot be right gives no delay', () {
+      final DateTime edge = DateTime.utc(2030);
+      Duration? delay(Duration lag) => RemoteVideoLiveTimingHint(
+        fetchedAt: edge.add(lag),
+        edgeTime: edge,
+        startOffset: const Duration(seconds: 6),
+      ).startDelay;
+      expect(delay(const Duration(seconds: -3)), isNull);
+      expect(delay(const Duration(seconds: 121)), isNull);
+      // A little early is the newest segment still being written.
+      expect(delay(const Duration(seconds: -1)), const Duration(seconds: 6));
+      expect(delay(const Duration(seconds: 120)), const Duration(seconds: 126));
+    });
+
+    test('undated segments and a playlist that ended give no hint', () async {
+      expect(
+        (await opened((_) async => playlist(edge: null))).liveTimingHint,
+        isNull,
+      );
+      expect(
+        (await opened(
+          (_) async => playlist(edge: DateTime.now(), live: false),
+        )).liveTimingHint,
+        isNull,
+      );
+    });
+
+    test('the expiry is that of the address being played', () async {
+      // The token only signs the master playlist: a variant in play outlives it.
+      expect(
+        (await opened(
+          (_) async => playlist(edge: null, expiresAt: playlistUntil),
+        )).streamExpiresAt,
+        playlistUntil,
+      );
+      expect(
+        (await opened((_) async => playlist(edge: null))).streamExpiresAt,
+        isNull,
+        reason: 'the variant was looked at and does not say',
+      );
+      expect(
+        (await opened(
+          (_) async => playlist(edge: null, expiresAt: playlistUntil),
+          resolved: signed(variants: false),
+        )).streamExpiresAt,
+        signedUntil,
+        reason: 'the master itself is played',
+      );
+      expect(
+        (await opened(
+          (_) async => throw const TwitchException('timeout'),
+        )).streamExpiresAt,
+        signedUntil,
+        reason: 'the variant could not be looked at',
+      );
+    });
+
+    test('a refresh replaces both and closing drops them', () async {
+      HlsPlaylistInfo answer = playlist(
+        edge: DateTime.now(),
+        expiresAt: playlistUntil,
+      );
+      final TwitchVideoClient video = await opened((_) async => answer);
+      expect(video.liveTimingHint, isNotNull);
+      expect(video.streamExpiresAt, playlistUntil);
+      answer = playlist(edge: null);
+      await video.remoteVideoStreamUrls(video.info.id);
+      expect(video.liveTimingHint, isNull);
+      expect(video.streamExpiresAt, isNull);
+      answer = playlist(edge: DateTime.now(), expiresAt: playlistUntil);
+      await video.remoteVideoStreamUrls(video.info.id);
+      video.close();
+      expect(video.liveTimingHint, isNull);
+      expect(video.streamExpiresAt, isNull);
+    });
+  });
 
   group("videos and clips from Twitch's own streams", () {
     ResolvedPlaybackSource recording({

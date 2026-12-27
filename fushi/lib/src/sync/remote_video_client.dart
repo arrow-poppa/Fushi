@@ -644,3 +644,48 @@ abstract interface class RemoteVideoPlaybackCapabilities {
   bool get supportsAudioOnly;
   String get latencyProfile;
 }
+
+/// How far behind the broadcast a player starts when it opens a live playlist,
+/// as seen when the source last looked at that playlist.
+final class RemoteVideoLiveTimingHint {
+  const RemoteVideoLiveTimingHint({
+    required this.fetchedAt,
+    required this.edgeTime,
+    required this.startOffset,
+    this.serverTime,
+  });
+
+  /// When the playlist arrived, by the device's clock.
+  final DateTime fetchedAt;
+
+  /// When the playlist was written, by the server's clock. The segments are
+  /// dated by the same clock, so a wrong device clock does no harm.
+  final DateTime? serverTime;
+
+  /// Broadcast time of the end of the newest segment.
+  final DateTime edgeTime;
+
+  /// How much of the end of the playlist plays before [edgeTime] is reached:
+  /// a player does not start at the newest segment.
+  final Duration startOffset;
+
+  /// The delay at the start of playback, or null when the clocks disagree too
+  /// much to say.
+  Duration? get startDelay {
+    final Duration edge = (serverTime ?? fetchedAt).difference(edgeTime);
+    if (edge < const Duration(seconds: -2) ||
+        edge > const Duration(seconds: 120)) {
+      return null;
+    }
+    return (edge.isNegative ? Duration.zero : edge) + startOffset;
+  }
+}
+
+/// What a live source knows about the stream it last handed out. Optional: a
+/// player without it reopens the same address and shows no estimate.
+abstract interface class RemoteVideoLiveStreamMetadata {
+  /// When the address being played stops working, or null when it does not say.
+  DateTime? get streamExpiresAt;
+
+  RemoteVideoLiveTimingHint? get liveTimingHint;
+}

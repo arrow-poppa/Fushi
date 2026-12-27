@@ -200,6 +200,27 @@ void main() {
       expect(source.expiresAt!.isUtc, isTrue);
     });
 
+    test('a media playlist carries the server clock when it is known', () {
+      final HlsPlaylistInfo dated = HlsPlaylistInfo.fromJson({
+        'kind': 'media',
+        'serverTimeSecs': 1767225606.54,
+      });
+      expect(dated.serverTime, DateTime.utc(2026, 1, 1, 0, 0, 6, 540));
+      expect(dated.serverTime!.isUtc, isTrue);
+      for (final Object? absent in <Object?>[null, 0, -5, 'soon']) {
+        expect(
+          HlsPlaylistInfo.fromJson({
+            'kind': 'media',
+            'serverTimeSecs': absent,
+          }).serverTime,
+          isNull,
+          reason: '$absent',
+        );
+      }
+      // An older core does not send the field at all.
+      expect(HlsPlaylistInfo.fromJson({'kind': 'media'}).serverTime, isNull);
+    });
+
     test('exceptions keep the code, status and retry hint', () {
       final error = TwitchException.fromEnvelope({
         'error': 'rate_limited',

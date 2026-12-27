@@ -80,6 +80,10 @@ pub struct HlsPlaylistInfo {
     pub live_edge_holdback_secs: f64,
     pub live_edge_start_offset_secs: f64,
     pub expires_at_ms: Option<u64>,
+    /// Twitch's own clock when it wrote this media playlist (epoch seconds). Compared with the
+    /// segments' program date times it gives the live delay without trusting the device's clock.
+    /// `None` for a master playlist, and when the playlist does not say.
+    pub server_time_secs: Option<f64>,
     pub warnings: Vec<String>,
 }
 
@@ -345,6 +349,7 @@ struct MediaParts {
     segments: Vec<HlsSegment>,
     ended: bool,
     playlist_type: Option<String>,
+    server_time_secs: Option<f64>,
 }
 
 fn parse_media(
@@ -357,6 +362,7 @@ fn parse_media(
     let mut media_sequence: u64 = 0;
     let mut ended = false;
     let mut playlist_type: Option<String> = None;
+    let mut server_time_secs: Option<f64> = None;
     let mut segments: Vec<HlsSegment> = Vec::new();
     let mut pending_duration: Option<f64> = None;
     let mut pending_discontinuity = false;
@@ -371,6 +377,10 @@ fn parse_media(
             version = rest.trim().parse::<u32>().ok();
         } else if let Some(rest) = line.strip_prefix("#EXT-X-PLAYLIST-TYPE:") {
             playlist_type = Some(rest.trim().to_ascii_uppercase());
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-TWITCH-INFO:") {
+            server_time_secs = attr(&parse_attributes(rest), "SERVER-TIME")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0);
         } else if *line == "#EXT-X-ENDLIST" {
             ended = true;
         } else if *line == "#EXT-X-DISCONTINUITY" {
@@ -428,6 +438,7 @@ fn parse_media(
         segments,
         ended,
         playlist_type,
+        server_time_secs,
     })
 }
 
@@ -571,6 +582,7 @@ pub fn parse_playlist(text: &str, base: Option<&Url>) -> TwResult<HlsPlaylistInf
             live_edge_holdback_secs: 0.0,
             live_edge_start_offset_secs: 0.0,
             expires_at_ms: expiry,
+            server_time_secs: None,
             warnings,
         });
     }
@@ -618,6 +630,7 @@ pub fn parse_playlist(text: &str, base: Option<&Url>) -> TwResult<HlsPlaylistInf
             0.0
         },
         expires_at_ms: expiry,
+        server_time_secs: media.server_time_secs,
         warnings,
     })
 }
@@ -759,6 +772,49 @@ audio/index.m3u8\n";
         );
         assert_eq!(info.version, Some(3));
         assert_eq!(info.expires_at_ms, Some(2_000_000_000_000));
+    }
+
+    #[test]
+    fn server_time_is_read_from_the_twitch_info_of_a_media_playlist() {
+        let media = |info: &str| {
+            let text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n{info}#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00Z\n#EXTINF:2.000,live\nhttps://a/0.ts\n"
+            );
+            parse_playlist(&text, None).unwrap()
+        };
+        for info in [
+            "#EXT-X-TWITCH-INFO:NODE=\"video-edge\",SERVER-TIME=\"1767225606.54\",FUTURE=\"true\"\n",
+            "#EXT-X-TWITCH-INFO:SERVER-TIME=1767225606.54\n",
+        ] {
+            let parsed = media(info);
+            assert_eq!(parsed.server_time_secs, Some(1_767_225_606.54), "{info}");
+            assert_eq!(parsed.segment_count, 1);
+            assert!(parsed.warnings.is_empty());
+        }
+        for info in [
+            "",
+            "#EXT-X-TWITCH-INFO:NODE=\"video-edge\"\n",
+            "#EXT-X-TWITCH-INFO:SERVER-TIME=\"soon\"\n",
+            "#EXT-X-TWITCH-INFO:SERVER-TIME=\"0\"\n",
+            "#EXT-X-TWITCH-INFO:SERVER-TIME=\"-5\"\n",
+            "#EXT-X-TWITCH-INFO:SERVER-TIME=\"inf\"\n",
+            "#EXT-X-TWITCH-INFO:SERVER-TIME=\"NaN\"\n",
+        ] {
+            assert_eq!(media(info).server_time_secs, None, "{info}");
+        }
+        let json = serde_json::to_value(media("#EXT-X-TWITCH-INFO:SERVER-TIME=\"1.5\"\n")).unwrap();
+        assert_eq!(json["serverTimeSecs"], 1.5);
+    }
+
+    #[test]
+    fn a_master_playlist_has_no_server_time() {
+        let text = TWITCH_STYLE_MASTER.replace(
+            "NODE=\"video-edge\"",
+            "NODE=\"video-edge\",SERVER-TIME=\"1767225606.54\"",
+        );
+        let info = parse_playlist(&text, None).unwrap();
+        assert_eq!(info.kind, "master");
+        assert_eq!(info.server_time_secs, None);
     }
 
     #[test]

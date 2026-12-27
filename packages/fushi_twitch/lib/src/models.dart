@@ -1209,9 +1209,13 @@ final class ThirdPartyEmote {
   /// Made to be drawn over the emote before it instead of beside it.
   final bool zeroWidth;
 
-  /// The service it comes from, such as `7tv`.
+  /// The service it comes from: `7tv`, `bttv` or `ffz`.
   final String provider;
 }
+
+/// The services by how much their names count, least first. One that is not
+/// listed counts less than all of them.
+const List<String> _emoteProviders = ['ffz', 'bttv', '7tv'];
 
 /// The third-party emotes that work in one channel's chat.
 final class ChannelEmotes {
@@ -1228,11 +1232,25 @@ final class ChannelEmotes {
   /// The ones every channel has, and the ones this channel chose.
   final List<ThirdPartyEmote> global, channel;
 
-  /// Both by name. A channel's own emote takes a name over from the global one.
+  /// The emote each name stands for. A channel's own one always takes a name over
+  /// from a global one. Between services 7TV comes before BTTV and BTTV before
+  /// FFZ, in whatever order the lists hold them.
   late final Map<String, ThirdPartyEmote> byName = Map.unmodifiable({
-    for (final emote in global) emote.name: emote,
-    for (final emote in channel) emote.name: emote,
+    ..._winners(global),
+    ..._winners(channel),
   });
+
+  static Map<String, ThirdPartyEmote> _winners(List<ThirdPartyEmote> emotes) {
+    int rank(ThirdPartyEmote emote) => _emoteProviders.indexOf(emote.provider);
+    final winners = <String, ThirdPartyEmote>{};
+    for (final emote in emotes) {
+      final known = winners[emote.name];
+      if (known == null || rank(emote) > rank(known)) {
+        winners[emote.name] = emote;
+      }
+    }
+    return winners;
+  }
 }
 
 final class ChatSessionMetrics {

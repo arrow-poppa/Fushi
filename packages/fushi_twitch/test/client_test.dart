@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:test/test.dart';
@@ -201,6 +202,40 @@ void main() {
         expect(ChannelEmotes.fromJson(data).byName, isEmpty);
       }
       expect(ChannelEmotes().byName, isEmpty);
+    });
+
+    test('a name goes to the channel first, then to 7TV, BTTV and FFZ', () {
+      ThirdPartyEmote emote(String scope, String provider) => ThirdPartyEmote(
+        id: '$scope-$provider',
+        name: 'Clap',
+        url: '',
+        provider: provider,
+      );
+      // Strongest first; each step takes away the winner of the one before.
+      final order = [
+        for (final scope in ['channel', 'global'])
+          for (final provider in ['7tv', 'bttv', 'ffz', 'unknown'])
+            emote(scope, provider),
+      ];
+      List<ThirdPartyEmote> of(String scope, List<ThirdPartyEmote> emotes) => [
+        for (final emote in emotes)
+          if (emote.id.startsWith(scope)) emote,
+      ];
+      for (var from = 0; from < order.length; from++) {
+        final left = order.sublist(from);
+        for (final listed in [
+          left,
+          left.reversed.toList(),
+          [...left]..shuffle(Random(from)),
+        ]) {
+          final emotes = ChannelEmotes(
+            global: of('global', listed),
+            channel: of('channel', listed),
+          );
+          expect(emotes.byName.keys, ['Clap']);
+          expect(emotes.byName['Clap']!.id, left.first.id, reason: '$from');
+        }
+      }
     });
 
     test('playback sources decode capabilities, variants and recovery', () {
@@ -909,7 +944,11 @@ void main() {
       final client = await _newClient(
         twitch,
         _Vault(),
-        options: {'7tvBaseUrl': '${twitch.base}/7tv'},
+        options: {
+          '7tvBaseUrl': '${twitch.base}/7tv',
+          'bttvBaseUrl': '${twitch.base}/bttv',
+          'ffzBaseUrl': '${twitch.base}/ffz',
+        },
       );
       await _signIn(client);
       Map<String, Object?> emote(String id, String name, String host) => {
@@ -936,23 +975,64 @@ void main() {
               ],
             },
           });
+      Map<String, Object?> bttv(String id, String code) => {
+        'id': id,
+        'code': code,
+        'imageType': 'gif',
+        'animated': true,
+      };
+      twitch.mock.routes['GET /bttv/cached/users/twitch/100'] =
+          (seen, response) => _reply(response, 200, {
+            'channelEmotes': [bttv('b1', 'Hat')],
+            'sharedEmotes': [bttv('b2', 'catJAM')],
+          });
+      twitch.mock.routes['GET /ffz/room/id/100'] = (seen, response) =>
+          _reply(response, 200, {
+            'room': {'set': 7},
+            'sets': {
+              '7': {
+                'emoticons': [
+                  for (final (id, name) in [(1, 'catJAM'), (2, 'LUL')])
+                    {
+                      'id': id,
+                      'name': name,
+                      'urls': {'2': 'https://cdn.frankerfacez.com/emote/$id/2'},
+                    },
+                ],
+              },
+            },
+          });
 
-      // The global set is not served: that one stays empty and nothing fails.
+      // The global sets are not served: those stay empty and nothing fails.
       for (var i = 0; i < 2; i++) {
         final emotes = await client.channelEmotes('100');
         expect(emotes.global, isEmpty);
-        expect(emotes.byName.keys, ['Hat']);
+        expect(
+          emotes.byName.map((name, emote) => MapEntry(name, emote.provider)),
+          {'Hat': '7tv', 'catJAM': 'bttv', 'LUL': 'ffz'},
+        );
         final hat = emotes.byName['Hat']!;
         expect(hat.url, 'https://cdn.7tv.app/emote/c1/2x.webp');
         expect(hat.zeroWidth, isTrue);
       }
       expect((await client.channelEmotes('200')).byName, isEmpty);
-      expect(twitch.mock.count('GET /7tv/users/twitch/100'), 1);
-      expect(twitch.mock.count('GET /7tv/emote-sets/global'), 1);
-      final asked = twitch.mock.seen.where(
-        (seen) => seen.uri.path.startsWith('/7tv/'),
+      final asked = [
+        for (final seen in twitch.mock.seen)
+          if (RegExp('^/(7tv|bttv|ffz)/').hasMatch(seen.uri.path)) seen,
+      ];
+      expect(
+        asked.map((seen) => seen.uri.path),
+        unorderedEquals([
+          '/7tv/emote-sets/global',
+          '/bttv/cached/emotes/global',
+          '/ffz/set/global',
+          for (final id in ['100', '200']) ...[
+            '/7tv/users/twitch/$id',
+            '/bttv/cached/users/twitch/$id',
+            '/ffz/room/id/$id',
+          ],
+        ]),
       );
-      expect(asked, hasLength(3));
       for (final seen in asked) {
         for (final name in ['authorization', 'client-id', 'cookie']) {
           expect(seen.headers.containsKey(name), isFalse, reason: name);

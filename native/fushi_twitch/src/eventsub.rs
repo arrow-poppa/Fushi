@@ -499,8 +499,8 @@ where
 
 /// Opens the socket to `url`. `attempt` counts the failures in a row before this one, see
 /// [`dial_order`]. One `connect_timeout_ms` covers all of it: lookup, dialling, TLS and the
-/// WebSocket handshake.
-async fn connect(env: &SessionEnv, url: &str, attempt: u32) -> Result<Ws, Outcome> {
+/// WebSocket handshake. Leaving the channel ends it at once, and what it had opened is dropped.
+async fn connect(env: &mut SessionEnv, url: &str, attempt: u32) -> Result<Ws, Outcome> {
     let parsed = parse_url(url, env.ctx.allow_local(), true)
         .map_err(|error| Outcome::Fatal { code: error.code })?;
     let Some((host, port)) = dial_target(&parsed) else {
@@ -511,23 +511,24 @@ async fn connect(env: &SessionEnv, url: &str, attempt: u32) -> Result<Ws, Outcom
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES));
-    let opened = tokio::time::timeout(
-        Duration::from_millis(env.ctx.cfg.connect_timeout_ms),
-        async {
-            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map_err(WsError::Io)?
-                .collect();
-            let order = dial_order(resolved, attempt);
-            let stream = dial_first(order, DIAL_STAGGER, TcpStream::connect)
-                .await
-                .map_err(WsError::Io)?;
-            // Small frames in both directions; a socket that cannot say so still works.
-            let _ = stream.set_nodelay(true);
-            client_async_tls_with_config(parsed.as_str(), stream, Some(config), None).await
-        },
-    )
-    .await;
+    let opening = async {
+        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(WsError::Io)?
+            .collect();
+        let order = dial_order(resolved, attempt);
+        let stream = dial_first(order, DIAL_STAGGER, TcpStream::connect)
+            .await
+            .map_err(WsError::Io)?;
+        // Small frames in both directions; a socket that cannot say so still works.
+        let _ = stream.set_nodelay(true);
+        client_async_tls_with_config(parsed.as_str(), stream, Some(config), None).await
+    };
+    let limit = Duration::from_millis(env.ctx.cfg.connect_timeout_ms);
+    let opened = tokio::select! {
+        _ = wait_stop(&mut env.stop) => return Err(Outcome::Stopped),
+        opened = tokio::time::timeout(limit, opening) => opened,
+    };
     match opened {
         Ok(Ok((ws, _))) => Ok(ws),
         Err(_) => Err(Outcome::Reconnect {
@@ -1441,7 +1442,7 @@ mod tests {
 
         let (mut env, _stop) = local_env(json!({}));
         let url = format!("ws://{addr}/ws");
-        let mut ws = connect(&env, &url, 0).await.unwrap();
+        let mut ws = connect(&mut env, &url, 0).await.unwrap();
         let (session_id, keepalive_s) = read_welcome(&mut env, &mut ws).await.unwrap();
         assert_eq!(session_id, "AQo");
         assert_eq!(keepalive_s, 15);
@@ -1607,17 +1608,41 @@ mod tests {
                 let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             }
         });
-        let (env, _stop) = local_env(json!({}));
+        let (mut env, _stop) = local_env(json!({}));
         for attempt in 0..3 {
-            let opened = connect(&env, &format!("ws://localhost:{port}/ws"), attempt).await;
+            let opened = connect(&mut env, &format!("ws://localhost:{port}/ws"), attempt).await;
             assert!(opened.is_ok(), "attempt {attempt}");
         }
         server.await.unwrap();
     }
 
     #[tokio::test]
+    async fn leaving_ends_a_socket_that_is_still_opening() {
+        let (mut env, stop) = local_env(json!({"connectTimeoutMs": 10_000}));
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", silent.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = silent.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            // The handshake is never answered, and the viewer leaves while it is waited for.
+            let left = Instant::now();
+            stop.send(true).unwrap();
+            // Open until the client drops it.
+            while stream.read(&mut request).is_ok_and(|received| received > 0) {}
+            left
+        });
+        let opened = connect(&mut env, &url, 0).await;
+        assert!(matches!(opened, Err(Outcome::Stopped)));
+        let left = server.join().unwrap();
+        let took = left.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    #[tokio::test]
     async fn a_failed_connect_keeps_its_reason() {
-        async fn reason(env: &SessionEnv, url: &str) -> &'static str {
+        async fn reason(env: &mut SessionEnv, url: &str) -> &'static str {
             match connect(env, url, 0).await {
                 Err(Outcome::Reconnect {
                     reason,
@@ -1629,12 +1654,12 @@ mod tests {
         }
 
         // Accepted by the system and never answered: one timeout covers the handshake too.
-        let (hurried, _hurried_stop) = local_env(json!({"connectTimeoutMs": 300}));
+        let (mut hurried, _hurried_stop) = local_env(json!({"connectTimeoutMs": 300}));
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}/ws", silent.local_addr().unwrap());
-        assert_eq!(reason(&hurried, &url).await, "connect_timeout");
+        assert_eq!(reason(&mut hurried, &url).await, "connect_timeout");
 
-        let (env, _stop) = local_env(json!({}));
+        let (mut env, _stop) = local_env(json!({}));
         let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}/ws", refusing.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -1648,7 +1673,7 @@ mod tests {
             // Open until the client has read the answer and hangs up.
             while stream.read(&mut request).is_ok_and(|received| received > 0) {}
         });
-        assert_eq!(reason(&env, &url).await, "connect_http_error");
+        assert_eq!(reason(&mut env, &url).await, "connect_http_error");
         server.join().unwrap();
 
         let closed = {
@@ -1656,11 +1681,11 @@ mod tests {
             listener.local_addr().unwrap()
         };
         assert_eq!(
-            reason(&env, &format!("ws://{closed}/ws")).await,
+            reason(&mut env, &format!("ws://{closed}/ws")).await,
             "connect_failed"
         );
         assert_eq!(
-            reason(&env, "ws://192.0.2.1/ws").await,
+            reason(&mut env, "ws://192.0.2.1/ws").await,
             code::INSECURE_URL,
             "an address that is not allowed is never dialled"
         );

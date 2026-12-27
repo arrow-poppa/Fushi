@@ -41,9 +41,10 @@ import 'package:fushi/src/utils/components/glass/fushi_glass_chips.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_scope.dart';
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/fushi_icons.dart';
-import 'package:fushi/src/utils/net/app_http_image.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
+
+import '../helpers/fake_live_chat_emotes.dart';
 
 const _data = [
   (
@@ -134,15 +135,7 @@ Future<void> _cacheSeed(Object key, int width, int height, int index) async {
       Paint()..color = tone(layer * 6.0, 0.36 - layer * 0.12),
     );
   }
-  await _cachePicture(key, recorder.endRecording(), width, height);
-}
-
-Future<void> _cachePicture(
-  Object key,
-  ui.Picture picture,
-  int width,
-  int height,
-) async {
+  final picture = recorder.endRecording();
   final image = await picture.toImage(width, height);
   picture.dispose();
   imageCache.putIfAbsent(
@@ -164,9 +157,13 @@ const _emotes = [
 
 String _emoteUrl(String name) => 'https://preview.invalid/emote/$name';
 
-/// Paints and caches every emote: a face, two of them for the wide one, and flakes
-/// for the one that goes on top.
-Future<void> _seedEmotes() async {
+/// The pictures of [_emotes], once [_paintEmotes] made them.
+final _emoteServer = FakeEmoteServer();
+final _emoteStore = _emoteServer.store();
+
+/// Paints every emote: a face, two of them for the wide one, and flakes for the one
+/// that goes on top.
+Future<void> _paintEmotes() async {
   for (final (index, (name, width, height)) in _emotes.indexed) {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
@@ -189,16 +186,15 @@ Future<void> _seedEmotes() async {
           ..drawArc(Rect.fromLTRB(x - 14, 20, x + 14, 46), 0, 3.14, true, ink);
       }
     }
-    await _cachePicture(
-      AppHttpImage(_emoteUrl(name)),
-      recorder.endRecording(),
-      width,
-      height,
-    );
+    final picture = recorder.endRecording();
+    _emoteServer.emotes[_emoteUrl(name)] = FakeEmote([
+      await picture.toImage(width, height),
+    ]);
+    picture.dispose();
   }
 }
 
-/// The emotes that the core reads from 7TV.
+/// The emotes that the core reads from the other services.
 final _thirdPartyEmotes = TwitchChatEmotes()
   ..byName = {
     for (final (name, width, height) in _emotes.skip(2))
@@ -668,6 +664,7 @@ Widget _portraitLiveScene(
       pane: (insets) => LayoutBuilder(
         builder: (context, box) => VideoLiveChatPanel(
           chat: chat,
+          emoteStore: _emoteStore,
           width: box.maxWidth,
           colorScheme: Theme.of(context).colorScheme,
           safeAreaInsets: EdgeInsets.only(bottom: insets.bottom),
@@ -718,7 +715,7 @@ Future<void> _portraitFonts() async {
 }
 
 /// The network pictures the pumped scene asks for, with the number of the
-/// fixture each one stands for. Emotes are not among them: see [_seedEmotes].
+/// fixture each one stands for. Emotes are not among them: see [_paintEmotes].
 List<(ResizeImage, int)> _networkImages(WidgetTester tester) {
   final images = <(ResizeImage, int)>[];
   for (final image in tester.widgetList<Image>(find.byType(Image))) {
@@ -737,7 +734,7 @@ List<(ResizeImage, int)> _networkImages(WidgetTester tester) {
 /// placeholder in the capture unnoticed.
 Future<void> _pumpSeeded(WidgetTester tester, Widget Function() scene) async {
   // Before the first pass: the chat shows an emote that failed as text.
-  await tester.runAsync(_seedEmotes);
+  if (_emoteServer.emotes.isEmpty) await tester.runAsync(_paintEmotes);
   await tester.pumpWidget(scene());
   await tester.pumpAndSettle();
   final needed = _networkImages(tester);
@@ -752,15 +749,20 @@ Future<void> _pumpSeeded(WidgetTester tester, Widget Function() scene) async {
   await tester.pumpWidget(const SizedBox.shrink());
   await tester.pumpWidget(scene());
   await tester.pumpAndSettle();
-  final emotes = tester
-      .widgetList<LiveChatEmotePicture>(find.byType(LiveChatEmotePicture))
-      .fold(0, (count, picture) => count + 1 + picture.emote.overlays.length);
-  expect(
-    find.byType(RawImage),
-    findsNWidgets(_networkImages(tester).length + emotes),
-  );
+  expect(find.byType(RawImage), findsNWidgets(_networkImages(tester).length));
   for (final raw in tester.widgetList<RawImage>(find.byType(RawImage))) {
     expect(raw.image, isNotNull);
+  }
+  for (final element in find.byType(LiveChatEmotePicture).evaluate()) {
+    final emote = (element.widget as LiveChatEmotePicture).emote;
+    expect(
+      find.descendant(
+        of: find.byElementPredicate((e) => identical(e, element)),
+        matching: find.byType(CustomPaint),
+      ),
+      paintsExactlyCountTimes(#drawImageRect, 1 + emote.overlays.length),
+      reason: emote.name,
+    );
   }
 }
 

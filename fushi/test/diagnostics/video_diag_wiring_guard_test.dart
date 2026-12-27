@@ -221,6 +221,20 @@ void main() {
         );
       }
     });
+
+    test('so does the emote store, wherever it decodes a frame', () {
+      final String src = code(
+        'lib/src/media/video/video_live_chat_emote_store.dart',
+      );
+      const String count = 'VideoChatLoad.emoteFrames++;';
+      final int counted = count.allMatches(src).length;
+      expect(counted, '.getNextFrame()'.allMatches(src).length);
+      expect(counted, greaterThan(0));
+      expect(
+        'if (VideoDiagLog.instance.enabled) $count'.allMatches(src),
+        hasLength(counted),
+      );
+    });
   });
 
   group('视频页（video_fushi_page.dart）', () {

@@ -8,8 +8,9 @@ void main() {
         panels: 1,
         updates: 7,
         rows: 40,
+        emoteFrames: 5,
       ).describeSince(null),
-      'chat=1 chat-updates=- chat-rows=-',
+      'chat=1 chat-updates=- chat-rows=- chat-emote-frames=-',
     );
   });
 
@@ -19,10 +20,16 @@ void main() {
         panels: 0,
         updates: 30,
         rows: 500,
+        emoteFrames: 65,
       ).describeSince(
-        const VideoChatLoadReading(panels: 1, updates: 7, rows: 40),
+        const VideoChatLoadReading(
+          panels: 1,
+          updates: 7,
+          rows: 40,
+          emoteFrames: 5,
+        ),
       ),
-      'chat=0 chat-updates=23 chat-rows=460',
+      'chat=0 chat-updates=23 chat-rows=460 chat-emote-frames=60',
     );
   });
 }

@@ -9,6 +9,7 @@ import 'package:fushi/src/media/video/live_chat_name_color.dart';
 import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_emote.dart';
+import 'package:fushi/src/media/video/video_live_chat_emote_store.dart';
 import 'package:fushi/src/media/video/video_sidebar_gamepad_host.dart';
 import 'package:fushi/src/media/video/video_subtitle_jump_panel.dart'
     show VideoSubtitleJumpPanel, formatCueTimestamp;
@@ -30,11 +31,6 @@ const int kVideoLiveChatCurrentWindowMs = 5000;
 /// 列表离底部（最新消息）超过这么远就算用户在往回翻：停止跟随、冻结列表。
 const double _kFollowBreakPx = 48;
 
-/// How long new messages keep an emote as text after its picture failed to load.
-/// Long enough not to ask for a missing one with every message, short enough that
-/// a gap in the connection is not felt for the rest of the stream.
-const Duration _kEmoteRetryAfter = Duration(minutes: 1);
-
 /// The clock time of a live message, `HH:MM` on a 24 hour clock in the device's
 /// time zone.
 String liveChatClockTime(DateTime at) {
@@ -48,6 +44,7 @@ typedef _MessageSpan = ({
   List<LiveChatRun> runs,
   Color accent,
   double textSize,
+  int decodeHeight,
   InlineSpan span,
 });
 
@@ -120,12 +117,16 @@ class VideoLiveChatPanel extends StatefulWidget {
     this.fontSize = 14,
     this.fontFamily,
     this.gamepadController,
+    this.emoteStore,
     super.key,
   });
 
   final VideoSidebarGamepadController? gamepadController;
 
   final VideoLiveChatController chat;
+
+  /// Where the pictures of emotes come from; null = [LiveChatEmoteStore.shared].
+  final LiveChatEmoteStore? emoteStore;
   final void Function(LiveChatEntry, int, int, Rect)? onSelection;
 
   /// Optional compact header widget placed above the chat stream (used by
@@ -258,8 +259,11 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   /// new widgets.
   final Map<String, _MessageSpan> _spans = <String, _MessageSpan>{};
 
-  /// When the picture at each address failed to load.
-  final Map<String, DateTime> _failedEmotes = <String, DateTime>{};
+  LiveChatEmoteStore get _emotes =>
+      widget.emoteStore ?? LiveChatEmoteStore.shared;
+
+  /// The size emotes are decoded at, from the last build.
+  late int _emoteDecodeHeight;
 
   bool _following = true;
   int? _frozenAtMs;
@@ -566,6 +570,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       colorScheme: cs,
       realtime: widget.chat.realtime,
     );
+    _emoteDecodeHeight = liveChatEmoteDecodeHeightOf(context, widget.fontSize);
     return Material(
       type: MaterialType.transparency,
       child: Container(
@@ -719,38 +724,53 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       fontFamily: widget.fontFamily,
       height: 1.35,
     );
-    final Widget list = NotificationListener<ScrollNotification>(
-      onNotification: _onScroll,
-      child: FushiEntranceScope(
-        replayKey: widget.chat.videoId,
-        child: ListView.builder(
-          key: const ValueKey<String>('video-live-chat-list'),
-          controller: _scroll,
-          // 最新的在最下面：倒序列表的 0 号是最新一条，「停在底部」就是 offset 0。
-          reverse: true,
-          padding: EdgeInsets.only(bottom: _listBottomInset),
-          itemCount: shown,
-          itemBuilder: fushiStaggeredItemBuilder((BuildContext context, int i) {
-            final LiveChatEntry m = messages[shown - 1 - i];
-            _rowIds[i] = m.id;
-            return MetaData(
-              behavior: HitTestBehavior.translucent,
-              metaData: VideoSidebarRowHitTag(owner: this, index: i),
-              child: _buildRow(
-                context,
-                cs,
-                m,
-                textStyle,
-                current:
-                    !widget.chat.realtime && videoLiveChatIsCurrent(m, pos),
-                gamepadSelected:
-                    _gamepadSelecting &&
-                    (_gamepadSelectedId == null
-                        ? i == 0
-                        : m.id == _gamepadSelectedId),
-              ),
-            );
-          }),
+    // Where each message is now. Every new message moves all rows by one: the list
+    // finds them again by their key and only builds the new one from nothing.
+    late final Map<Key, int> indexOf = <Key, int>{
+      for (int i = 0; i < shown; i++)
+        ValueKey<String>(messages[shown - 1 - i].id): i,
+    };
+    // The boundary keeps what moves in here from painting the video beside it again.
+    final Widget list = RepaintBoundary(
+      child: NotificationListener<ScrollNotification>(
+        onNotification: _onScroll,
+        child: FushiEntranceScope(
+          replayKey: widget.chat.videoId,
+          child: ListView.builder(
+            key: const ValueKey<String>('video-live-chat-list'),
+            controller: _scroll,
+            // 最新的在最下面：倒序列表的 0 号是最新一条，「停在底部」就是 offset 0。
+            reverse: true,
+            padding: EdgeInsets.only(bottom: _listBottomInset),
+            itemCount: shown,
+            findChildIndexCallback: (Key key) => indexOf[key],
+            itemBuilder: (BuildContext context, int i) {
+              final LiveChatEntry m = messages[shown - 1 - i];
+              _rowIds[i] = m.id;
+              return FushiStaggeredEntrance(
+                // The list only looks at the key of the outermost widget.
+                key: ValueKey<String>(m.id),
+                index: i,
+                child: MetaData(
+                  behavior: HitTestBehavior.translucent,
+                  metaData: VideoSidebarRowHitTag(owner: this, index: i),
+                  child: _buildRow(
+                    context,
+                    cs,
+                    m,
+                    textStyle,
+                    current:
+                        !widget.chat.realtime && videoLiveChatIsCurrent(m, pos),
+                    gamepadSelected:
+                        _gamepadSelecting &&
+                        (_gamepadSelectedId == null
+                            ? i == 0
+                            : m.id == _gamepadSelectedId),
+                  ),
+                ),
+              );
+            },
+          ),
         ),
       ),
     );
@@ -1169,11 +1189,13 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   /// The [runs] of message [id]: emotes as pictures, the rest as text.
   InlineSpan _messageSpan(String id, List<LiveChatRun> runs, Color accent) {
     final double textSize = widget.fontSize;
+    final int decodeHeight = _emoteDecodeHeight;
     final _MessageSpan? kept = _spans[id];
     if (kept != null &&
         identical(kept.runs, runs) &&
         kept.accent == accent &&
-        kept.textSize == textSize) {
+        kept.textSize == textSize &&
+        kept.decodeHeight == decodeHeight) {
       return kept.span;
     }
     final TextStyle marked = TextStyle(
@@ -1183,32 +1205,35 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     final InlineSpan span = TextSpan(
       children: <InlineSpan>[
         for (final LiveChatRun run in runs)
-          if (run.emote case final LiveChatEmote emote when _canShow(emote))
+          if (run.emote case final LiveChatEmote emote
+              when !_emotes.hasFailed(emote.url))
             liveChatEmoteSpan(
               emote,
               source: run.text,
               textSize: textSize,
+              decodeHeight: decodeHeight,
+              store: _emotes,
               onFailed: _onEmoteFailed,
             )
           else
             TextSpan(text: run.text, style: run.emphasized ? marked : null),
       ],
     );
-    _spans[id] = (runs: runs, accent: accent, textSize: textSize, span: span);
+    _spans[id] = (
+      runs: runs,
+      accent: accent,
+      textSize: textSize,
+      decodeHeight: decodeHeight,
+      span: span,
+    );
     return span;
   }
 
-  bool _canShow(LiveChatEmote emote) {
-    final DateTime? failedAt = _failedEmotes[emote.url];
-    return failedAt == null ||
-        DateTime.now().difference(failedAt) >= _kEmoteRetryAfter;
-  }
-
-  /// Shows the emote at [url] by its name in the messages that have it.
+  /// Shows the emote at [url] by its name in the messages that have it. Later ones
+  /// ask for it again once the store does.
   void _onEmoteFailed(String url) {
     if (!mounted) return;
     setState(() {
-      _failedEmotes[url] = DateTime.now();
       _spans.removeWhere(
         (String _, _MessageSpan kept) =>
             kept.runs.any((LiveChatRun run) => run.emote?.url == url),

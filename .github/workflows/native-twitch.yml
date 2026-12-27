@@ -12,11 +12,13 @@ on:
       - 'fushi/test/design_preview/twitch_feed_preview.dart'
       - 'fushi/lib/src/lookup/latin_word_lookup.dart'
       - 'fushi/lib/src/media/video/*live_chat*.dart'
+      - 'fushi/lib/src/media/video/subtitle_transcript_text.dart'
       - 'fushi/lib/src/pages/implementations/video_fushi/live_chat.part.dart'
       - 'fushi/lib/src/media/video/video_live_stats*.dart'
       - 'fushi/lib/src/media/video/video_portrait_live_overlay.dart'
       - 'fushi/lib/src/pages/implementations/video_fushi/live_stats.part.dart'
       - 'fushi/test/media/video/video_live_*_test.dart'
+      - 'fushi/test/media/video/subtitle_transcript_text_test.dart'
       - 'fushi/test/media/video/video_portrait_live_overlay_test.dart'
       - '.github/workflows/native-twitch.yml'
 
@@ -276,7 +278,8 @@ jobs:
         run: >
           dart analyze lib/src/media/video/twitch lib/src/lookup/latin_word_lookup.dart
           lib/src/media/video/subtitle_transcript_text.dart lib/src/media/video/live_chat_lookup.dart
-          lib/src/media/video/video_live_chat_{controller,panel,replay}.dart
+          lib/src/media/video/video_live_chat_{controller,emote,panel,replay}.dart
+          lib/src/media/video/video_background_media_session.dart
           lib/src/media/video/{mpv_cache_snapshot,video_player_controller,video_watch_tracker}.dart lib/src/sync/remote_video_client.dart
           lib/src/media/video/{video_live_stats,video_live_stats_overlay,video_portrait_live_overlay}.dart
           lib/src/pages/implementations/video_fushi_page.dart lib/src/pages/implementations/video_library_shell.dart
@@ -286,16 +289,17 @@ jobs:
           lib/src/settings/settings_schema_services.dart lib/main.dart test/media/video/twitch test/design_preview/twitch_feed_preview.dart
           lib/src/pages/shared/default_subtab_preferences.dart lib/src/settings/settings_schema_navigation.dart
           lib/src/pages/implementations/home_page.dart test/pages/video_library_shell_twitch_test.dart
-          test/media/video/video_live_{stats,stats_overlay,stats_sampling,play_pause}_test.dart
-          test/media/video/video_portrait_live_overlay_test.dart
+          test/media/video/video_live_{chat_emotes,stats,stats_overlay,stats_sampling,play_pause}_test.dart
+          test/media/video/{subtitle_transcript_text,video_background_media_session,video_portrait_live_overlay}_test.dart
       - name: Test multilingual lookup, moderation, replay and shell
         working-directory: fushi
         run: >
           flutter test --no-pub --reporter expanded test/media/video/twitch
           test/lookup/{latin_word_lookup,hyphenated_compound_lookup}_test.dart
           test/media/video/{strm_stream_launch,subtitle_lookup_term,subtitle_transcript_text,video_live_chat_panel,youtube_live_chat_replay}_test.dart
-          test/media/video/video_live_{stats,stats_overlay,stats_sampling,play_pause}_test.dart
-          test/media/video/video_portrait_live_overlay_test.dart test/diagnostics/video_diag_wiring_guard_test.dart
+          test/media/video/video_live_{chat_emotes,stats,stats_overlay,stats_sampling,play_pause}_test.dart
+          test/media/video/{video_background_media_session,video_portrait_live_overlay}_test.dart
+          test/diagnostics/video_diag_wiring_guard_test.dart
           test/pages/{video_play_pause_tap_arena_guard,video_mobile_controls_guard,video_controls_size_parity_static}_test.dart
           test/pages/video_library_shell_test.dart test/pages/video_library_shell_twitch_test.dart
           test/pages/default_subtab_shells_test.dart test/models/default_subtab_preferences_test.dart

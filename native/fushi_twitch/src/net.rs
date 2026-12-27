@@ -4,6 +4,7 @@ use crate::config::{Ctx, Shared};
 use crate::error::{TwError, TwResult, code};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 use url::{Host, Url};
@@ -28,6 +29,37 @@ pub fn url_allowed(url: &Url, allow_local: bool) -> bool {
         "http" | "ws" => allow_local && is_local_host(url),
         _ => false,
     }
+}
+
+/// An address literal that only means something on this machine or its network.
+fn is_private_host(url: &Url) -> bool {
+    let private_v4 = |ip: Ipv4Addr| {
+        ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+    };
+    match url.host() {
+        Some(Host::Domain(_)) => is_local_host(url),
+        Some(Host::Ipv4(ip)) => private_v4(ip),
+        Some(Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => private_v4(ip),
+            None => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
+        },
+        None => false,
+    }
+}
+
+/// [`url_allowed`] for a target the user did not configure but a server named: it must not send
+/// a request into the user's own network either. A server that is already there may point at
+/// itself. Only address literals are seen here, not what a name resolves to.
+pub fn redirect_allowed(from: Option<&Url>, to: &Url, allow_local: bool) -> bool {
+    url_allowed(to, allow_local)
+        && (allow_local
+            || !is_private_host(to)
+            || from.is_some_and(|from| from.host() == to.host()))
 }
 
 /// Parses and validates a URL. `websocket` selects the `ws`/`wss` family.
@@ -233,6 +265,44 @@ mod tests {
         assert!(!url_allowed(&creds, true));
         let file = Url::parse("file:///etc/passwd").unwrap();
         assert!(!url_allowed(&file, true));
+    }
+
+    #[test]
+    fn a_redirect_never_leads_into_the_private_network() {
+        let public = Url::parse("https://api.example.com/a").unwrap();
+        let allowed = |from: &Url, to: &str, allow_local: bool| {
+            redirect_allowed(Some(from), &Url::parse(to).unwrap(), allow_local)
+        };
+        for to in [
+            "https://other.example.com/b",
+            "https://93.184.216.34/b",
+            "https://[2606:4700::1111]/b",
+        ] {
+            assert!(allowed(&public, to, false), "{to}");
+        }
+        for to in [
+            "http://other.example.com/b",
+            "https://user@other.example.com/b",
+            "https://localhost/b",
+            "https://127.0.0.1/b",
+            "https://10.0.0.8/b",
+            "https://172.16.0.1/b",
+            "https://192.168.1.1/b",
+            "https://169.254.169.254/latest",
+            "https://0.0.0.0/b",
+            "https://[::1]/b",
+            "https://[fe80::1]/b",
+            "https://[fd00::1]/b",
+            "https://[::ffff:10.0.0.8]/b",
+        ] {
+            assert!(!allowed(&public, to, false), "{to}");
+            assert!(!redirect_allowed(None, &Url::parse(to).unwrap(), false));
+        }
+        // An endpoint the user runs at home may still redirect to itself, and to nothing else.
+        let home = Url::parse("https://192.168.1.5/a").unwrap();
+        assert!(allowed(&home, "https://192.168.1.5/b", false));
+        assert!(!allowed(&home, "https://192.168.1.1/b", false));
+        assert!(allowed(&public, "http://127.0.0.1:8080/b", true));
     }
 
     #[test]

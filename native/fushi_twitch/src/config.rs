@@ -4,9 +4,10 @@
 //! deterministic localhost tests, but plain `http`/`ws` is accepted only for loopback
 //! hosts and only after `allowLocalOverrides` is set explicitly.
 
+use crate::emotes::DEFAULT_SEVENTV_BASE_URL;
 use crate::error::{TwError, TwResult, code};
 use crate::gql::{DEFAULT_GQL_URL, DEFAULT_USHER_BASE_URL};
-use crate::net::{parse_url, url_allowed};
+use crate::net::{parse_url, redirect_allowed};
 use crate::util::{get_bool, get_str, get_u64};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +33,8 @@ pub struct Config {
     /// are named there, never here; a base only differs for the loopback test servers.
     pub gql_url: String,
     pub usher_base_url: String,
+    /// The public 7TV API (see `emotes.rs`).
+    pub seventv_base_url: String,
     pub allow_local_overrides: bool,
     pub connect_timeout_ms: u64,
     pub request_timeout_ms: u64,
@@ -55,6 +58,7 @@ impl Default for Config {
             eventsub_ws_url: DEFAULT_EVENTSUB_WS_URL.to_string(),
             gql_url: DEFAULT_GQL_URL.to_string(),
             usher_base_url: DEFAULT_USHER_BASE_URL.to_string(),
+            seventv_base_url: DEFAULT_SEVENTV_BASE_URL.to_string(),
             allow_local_overrides: false,
             connect_timeout_ms: 8_000,
             request_timeout_ms: 20_000,
@@ -119,6 +123,9 @@ impl Config {
         if let Some(url) = get_str(patch, "usherBaseUrl") {
             next.usher_base_url = normalized_base(&url, allow, false)?;
         }
+        if let Some(url) = get_str(patch, "7tvBaseUrl") {
+            next.seventv_base_url = normalized_base(&url, allow, false)?;
+        }
         if !allow {
             // Turning the override off must not leave a plain-http endpoint behind.
             for (current, websocket) in [
@@ -127,6 +134,7 @@ impl Config {
                 (&next.eventsub_ws_url, true),
                 (&next.gql_url, false),
                 (&next.usher_base_url, false),
+                (&next.seventv_base_url, false),
             ] {
                 parse_url(current, false, websocket)?;
             }
@@ -230,7 +238,11 @@ pub fn build_client(cfg: &Config, allow_local: Arc<AtomicBool>) -> TwResult<reqw
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 3 {
                 attempt.error("too many redirects")
-            } else if url_allowed(attempt.url(), allow_local.load(Ordering::Relaxed)) {
+            } else if redirect_allowed(
+                attempt.previous().last(),
+                attempt.url(),
+                allow_local.load(Ordering::Relaxed),
+            ) {
                 attempt.follow()
             } else {
                 attempt.error("redirect target not allowed")
@@ -293,6 +305,7 @@ mod tests {
         assert_eq!(cfg.eventsub_ws_url, "wss://eventsub.wss.twitch.tv/ws");
         assert_eq!(cfg.gql_url, DEFAULT_GQL_URL);
         assert_eq!(cfg.usher_base_url, DEFAULT_USHER_BASE_URL);
+        assert_eq!(cfg.seventv_base_url, "https://7tv.io/v3");
         assert!(
             DEFAULT_GQL_URL.starts_with("https://")
                 && DEFAULT_USHER_BASE_URL.starts_with("https://")
@@ -315,6 +328,7 @@ mod tests {
         for plain in [
             json!({"gqlUrl": "http://127.0.0.1:9/x"}),
             json!({"usherBaseUrl": "http://127.0.0.1:9/x"}),
+            json!({"7tvBaseUrl": "http://127.0.0.1:9/x"}),
         ] {
             assert_eq!(
                 cfg.apply(&plain).unwrap_err().code,

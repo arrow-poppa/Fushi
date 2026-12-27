@@ -78,6 +78,7 @@ pub mod chat;
 pub mod codec;
 pub mod config;
 pub mod dart_port;
+pub mod emotes;
 pub mod error;
 pub mod eventsub;
 pub mod filter;
@@ -97,6 +98,7 @@ use auth::AuthManager;
 use chat::{EventHub, run_virtual};
 use codec::PollAuthDelta;
 use config::{Ctx, Shared};
+use emotes::EmoteService;
 use error::{TwError, TwResult, code};
 use eventsub::ChatController;
 use filter::RequestFilter;
@@ -486,6 +488,7 @@ fn is_cancellable(op: &str) -> bool {
             | "hls_fetch"
             | "resolve"
             | "endpoint_health"
+            | "chat_emotes"
     )
 }
 
@@ -499,6 +502,7 @@ pub struct Core {
     hub: Arc<EventHub>,
     resolvers: Arc<ResolverHub>,
     chat: ChatController,
+    emotes: EmoteService,
     /// The wakeup gate of the `DartPort` event transport. The hub and the auth manager ring it
     /// whenever a poll would have something to deliver; `ftw_attach_port` gives it a port.
     notifier: Arc<EventNotifier>,
@@ -531,6 +535,7 @@ impl Core {
             gql::DirectPlayback::new(shared.clone(), filter.clone()).with_account(auth.clone()),
         ));
         let chat = ChatController::new(shared.clone(), helix.clone(), hub.clone());
+        let emotes = EmoteService::new(fetcher.clone(), filter.clone());
         Ok(Self {
             shared,
             auth,
@@ -540,6 +545,7 @@ impl Core {
             hub,
             resolvers,
             chat,
+            emotes,
             notifier,
         })
     }
@@ -734,6 +740,7 @@ impl Core {
             // ---- chat
             "chat_join" => self.chat.join(req).await,
             "chat_leave" => Ok(self.chat.leave().await),
+            "chat_emotes" => self.emotes.load(ctx, req, mono_ms()).await,
             "chat_metrics" => Ok(self.chat.metrics()),
             "chat_synthetic" => self.chat.inject_synthetic(req),
             "chat_load_test" => {
@@ -2112,6 +2119,57 @@ mod tests {
         assert_eq!(
             worker.call(json!({"op": "follow", "generation": 0}))["error"],
             "unsupported_by_helix_api"
+        );
+    }
+
+    #[test]
+    fn chat_emotes_come_without_a_session_and_never_carry_one() {
+        use crate::test_server::{Mock, Recorded, Reply};
+
+        let mock = Mock::start(|request: &Recorded| match request.path() {
+            "/v3/emote-sets/global" => Reply::json(
+                200,
+                &json!({"emotes": [{"id": "g1", "name": "Clap", "flags": 0, "data": {
+                    "flags": 0, "animated": true,
+                    "host": {"url": "//cdn.7tv.app/emote/g1", "files": [
+                        {"name": "2x.avif", "format": "AVIF", "width": 64, "height": 64},
+                        {"name": "2x.webp", "format": "WEBP", "width": 64, "height": 64}
+                    ]}
+                }}]}),
+            ),
+            // The service says "not found" for a channel that does not use it.
+            _ => Reply::json(404, &json!({"error": "user not found"})),
+        });
+        let worker = Handle::open();
+        let _ = worker.call(json!({
+            "op": "configure", "clientId": "abc123", "allowLocalOverrides": true,
+            "7tvBaseUrl": format!("{}/v3", mock.base()),
+        }));
+        let ask = |id: &str| {
+            worker.call(json!({"op": "chat_emotes", "broadcasterId": id, "generation": 0}))
+        };
+        let expected = json!({
+            "global": [{"id": "g1", "name": "Clap", "width": 64, "height": 64,
+                        "url": "https://cdn.7tv.app/emote/g1/2x.webp",
+                        "animated": true, "zeroWidth": false, "provider": "7tv"}],
+            "channel": [],
+        });
+        assert_eq!(ask("42")["data"], expected);
+        assert_eq!(ask("42")["data"], expected);
+        assert_eq!(mock.count(), 2, "the second answer is the kept one");
+        for request in mock.requests() {
+            assert_eq!(request.method, "GET");
+            assert!(!request.target.contains('?'), "{}", request.target);
+            for name in ["authorization", "client-id", "cookie", "referer"] {
+                assert_eq!(request.header(name), None, "{name} was sent");
+            }
+        }
+
+        assert_eq!(ask("4/2")["error"], "invalid_request");
+        // Abandoned with the generation like every other read.
+        assert_eq!(
+            worker.call(json!({"op": "chat_emotes", "broadcasterId": "42"}))["error"],
+            "cancelled"
         );
     }
 

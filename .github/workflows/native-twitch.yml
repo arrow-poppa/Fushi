@@ -23,6 +23,17 @@ on:
       - 'fushi/lib/src/diagnostics/video_chat_load.dart'
       - 'fushi/lib/src/utils/net/app_http_image.dart'
       - 'fushi/test/media/video/video_portrait_live_overlay_test.dart'
+      - 'fushi/lib/src/media/video/video_live_mini_player*.dart'
+      - 'fushi/lib/src/media/playback_route_marks.dart'
+      - 'fushi/lib/src/anki/source_review_navigation.dart'
+      - 'fushi/lib/src/platform/mobile/android_picture_in_picture.dart'
+      - 'fushi/lib/src/pages/implementations/video_fushi/live_handoff.part.dart'
+      - 'fushi/lib/src/pages/implementations/video_fushi/lookup_favorite.part.dart'
+      - 'fushi/lib/src/pages/implementations/video_fushi/mini_window.part.dart'
+      - 'fushi/lib/src/pages/implementations/video_fushi/portrait.part.dart'
+      - 'fushi/test/media/video/fake_live_stream.dart'
+      - 'fushi/test/pages/video_live_handoff_wiring_test.dart'
+      - 'fushi/test/platform/android_picture_in_picture*_test.dart'
       - '.github/workflows/native-twitch.yml'
 
 permissions:
@@ -296,6 +307,13 @@ jobs:
           test/media/video/video_live_{chat_emote_store,chat_emotes,stats,stats_overlay,stats_sampling,play_pause}_test.dart
           test/media/video/{subtitle_transcript_text,video_background_media_session,video_portrait_live_overlay}_test.dart
           test/helpers/fake_live_chat_emotes.dart test/diagnostics/video_chat_load_test.dart test/utils/net/app_image_file_service_retry_test.dart
+          lib/src/media/video/{video_live_mini_player,video_live_mini_player_host}.dart
+          lib/src/media/playback_route_marks.dart lib/src/anki/source_review_navigation.dart
+          lib/src/platform/mobile/android_picture_in_picture.dart lib/src/floating_ball/app_floating_ball_host.dart
+          test/media/video/fake_live_stream.dart test/media/video/video_live_{mini_player,mini_player_host}_test.dart
+          test/media/playback_route_marks_test.dart test/anki/source_review_navigation_test.dart
+          test/platform/android_picture_in_picture{,_controls}_test.dart
+          test/pages/{video_live_handoff_wiring,video_lookup_resume_static,video_mini_window_wiring_guard}_test.dart
       - name: Test multilingual lookup, moderation, replay and shell
         working-directory: fushi
         run: >
@@ -311,6 +329,20 @@ jobs:
           test/ai/app_model_ai_fallback_test.dart
           test/media/{media_cover_write_guard,cover_write_sink_bug_2496_guard}_test.dart
           test/media/video/{online/anime_source_library,media_server/media_server_library,scraper/cover_scraper_service}_test.dart
+      # Leaving a live stream: the floating mini-player, Android's picture-in-picture, the lookup that
+      # does not pause, and the source guards of the player page those three touch.
+      - name: Test the live mini-player, picture-in-picture and lookup pause
+        if: ${{ !cancelled() }}
+        working-directory: fushi
+        run: >
+          flutter test --no-pub --reporter expanded
+          test/media/video/video_live_{mini_player,mini_player_host}_test.dart
+          test/media/playback_route_marks_test.dart test/anki/source_review_navigation_test.dart
+          test/platform/android_picture_in_picture{,_controls}_test.dart
+          test/pages/{video_live_handoff_wiring,video_lookup_resume_static,video_mini_window_wiring_guard}_test.dart
+          test/pages/video_{background_play_guard,background_resume_guard,exit_never_awaits_persist_guard,resume_decode_refresh_guard}_test.dart
+          test/media/video/video_{lifecycle_static,escape_dismiss_guard,remote_playback_release_guard,subtitle_caret}_test.dart
+          test/second_screen/companion_lookup_pause_wiring_test.dart
       - name: Test the Twitch section in a build that has Twitch
         if: ${{ !cancelled() }}
         working-directory: fushi

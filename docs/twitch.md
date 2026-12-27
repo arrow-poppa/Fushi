@@ -193,6 +193,18 @@ A live channel always has a chat, in both players and signed in or not. Before e
 
 The controller learns about a session in exactly one way: it subscribes to the client's batch, session and resync streams before it joins and replays what arrived while the join was in flight. The client keeps no "latest session event" to read afterwards, because a join always starts a new session.
 
+The chat server has several addresses, and a network can fail to reach one of them. The core (`connect` in `eventsub.rs`) looks them up once and dials them 250 ms apart, IPv6 and IPv4 in turns; the first connection wins and the others are dropped. Each failed attempt starts one address further on, and one `connectTimeoutMs` covers the lookup, the dialing, TLS and the handshake. For the same reason the optional read of the media playlist at the start of a live stream ends inside the core after 2.5 seconds (`timeoutMs` of `hls_fetch`): commands run one after the other, and a proxy that hangs would hold up the chat's.
+
+#### Leaving a live stream
+
+* **Lookup.** A live stream keeps playing while the dictionary is open, on the page and on the second screen; the chat stays held in place as before. Everything else still pauses (`VideoFushiPage.shouldPauseVideoForLookup`).
+* **Back (phones and tablets).** The stream goes on in a floating card (`VideoLiveMiniPlayerHost`, above every page). `live_handoff.part.dart` takes the page's listeners and callbacks off the player and gives player, source and chat to `VideoLiveMiniPlayerManager`; **Expand**, or the same channel tapped again with an unchanged video source, gives them to a new page. Nothing is resolved or opened again. A stream that is still loading, being reloaded, failed or over is closed by Back as before.
+* **One stream at a time.** Every playing page marks its route (`playbackRouteMarks`), and a new mark closes the card, as does a link from outside (`ExternalMediaNavigation`). While the card is there the feed plays no previews and the Clips tab shows still pictures. The chat stays joined, but nothing of it is laid out or animated.
+* **An address that ran out.** The manager asks for a new one when the viewer presses play, or when the old one does not open again; if the new one does not open either, the card offers **Retry**.
+* **Leaving the app (Android).** A playing video opens the system's picture-in-picture, from its page or from the card, unless *background play* is on, which keeps only the sound. `shouldAutoEnterAndroidPiP` decides, and `AndroidPictureInPicture.setAutoEnter` tells the system ahead of time: through `setAutoEnterEnabled` from Android 12 on, through `onUserLeaveHint` before that. Portrait live also has a picture-in-picture button.
+
+A phone has to confirm what CI cannot: that the picture does not stall between page and card, and how picture-in-picture opens and closes on Android 8 to 11 and on 12 or later.
+
 CI exercises the native dictionary, Flutter widgets, worker recovery and existing YouTube regressions. These checks cannot establish availability of any user's endpoint, OAuth registration, real-world playback quality or physical Android behavior.
 
 ## 6. Phased Implementation Sequence

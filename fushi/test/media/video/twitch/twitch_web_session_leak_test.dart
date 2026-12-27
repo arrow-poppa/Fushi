@@ -356,7 +356,8 @@ void main() {
         final TwitchPlaybackPlan plan = await planTwitchPlayback(
           source: TwitchPlaybackSource.twitch,
           asksProxiesFirst: false,
-          resolve: () async => throw failure,
+          resolve: () async =>
+              Error.throwWithStackTrace(failure, StackTrace.current),
         );
 
         final TwitchOfficialEmbedPlaybackPlan embed =

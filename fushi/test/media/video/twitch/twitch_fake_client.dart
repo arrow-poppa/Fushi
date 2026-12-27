@@ -106,7 +106,9 @@ final class FakeHubClient extends Fake implements TwitchClient {
     final String? code = failInitialize;
     if (code != null) throw TwitchException(code);
     final Object? failure = failStart;
-    if (failure != null) throw failure;
+    if (failure != null) {
+      Error.throwWithStackTrace(failure, StackTrace.current);
+    }
     _auth = _restored;
   }
 
@@ -171,7 +173,9 @@ final class FakeHubClient extends Fake implements TwitchClient {
     _record('web_session_link');
     receivedWebToken = token;
     final Object? failure = failWebLink;
-    if (failure != null) throw failure;
+    if (failure != null) {
+      Error.throwWithStackTrace(failure, StackTrace.current);
+    }
     return linkedWebSession = TwitchWebSession(
       userId: _auth.userId,
       login: _auth.login,

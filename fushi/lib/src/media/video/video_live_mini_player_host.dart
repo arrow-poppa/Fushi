@@ -195,6 +195,10 @@ class _VideoLiveMiniPlayerOverlayState extends State<VideoLiveMiniPlayerOverlay>
   StreamSubscription<bool>? _pictureInPictureSub;
   bool _inPictureInPicture = false;
 
+  /// Whether this device has the system's window. Not asked before there is a
+  /// stream to show in it.
+  bool _pipSupported = false;
+
   bool _leftForeground = false;
   bool _pausedForBackground = false;
   VideoBackgroundMediaSession? _backgroundAudio;
@@ -249,10 +253,20 @@ class _VideoLiveMiniPlayerOverlayState extends State<VideoLiveMiniPlayerOverlay>
     _session = session;
     _controlsRevealed = false;
     if (session == null) return;
+    _pipSupported = AndroidPictureInPicture.isKnownSupported;
+    if (!_pipSupported) unawaited(_probePictureInPicture());
     session.controller.addListener(_onPlayerTick);
     _playback = _readPlayback(session.controller);
     // Shown once by themselves, so that the way back and out can be seen.
     _revealControls();
+  }
+
+  /// The stream can be here before anybody has asked the system: its page was
+  /// left too soon for that, or never asked.
+  Future<void> _probePictureInPicture() async {
+    final bool supported = await AndroidPictureInPicture.isSupported();
+    if (!mounted || _session == null || supported == _pipSupported) return;
+    setState(() => _pipSupported = supported);
   }
 
   static ({bool playing, bool buffering}) _readPlayback(
@@ -543,7 +557,7 @@ class _VideoLiveMiniPlayerOverlayState extends State<VideoLiveMiniPlayerOverlay>
           playPauseLabel: t.video_bottom_play_pause,
           onPlayPause: widget.manager.togglePlayback,
           autoEnter: (_) => shouldAutoEnterAndroidPiP(
-            supported: AndroidPictureInPicture.isKnownSupported,
+            supported: _pipSupported,
             webMode: false,
             playing: controller.isPlaying,
             backgroundPlay: widget.backgroundPlay(),

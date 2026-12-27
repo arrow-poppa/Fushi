@@ -1,5 +1,7 @@
 // The small window itself: where it goes, what its buttons do, and what becomes
 // of it in Android's picture-in-picture and in the background.
+import 'dart:async';
+
 import 'package:audio_session/audio_session.dart' show AudioInterruptionEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -445,6 +447,31 @@ void main() {
       manager.close();
       await _settle(tester);
       expect(armed(), <bool>[true, false, true, false]);
+    });
+
+    testPlayer('a stream that comes before the system was asked asks it', (
+      WidgetTester tester,
+    ) async {
+      final Completer<bool> answer = Completer<bool>();
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        FushiChannels.pictureInPicture,
+        (MethodCall call) async {
+          calls.add(call);
+          return call.method == 'isSupported' ? await answer.future : null;
+        },
+      );
+      await pumpApp(tester);
+      await _settle(tester);
+      expect(calls, isEmpty, reason: 'nothing plays yet');
+
+      manager.start(stream.session);
+      await _settle(tester);
+      expect(calls.map((MethodCall call) => call.method), <String>[
+        'isSupported',
+      ]);
+      answer.complete(true);
+      await _settle(tester);
+      expect(armed(), <bool>[true]);
     });
 
     testPlayer('it stays closed for who only wants the sound', (

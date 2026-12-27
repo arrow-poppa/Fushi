@@ -133,6 +133,9 @@ extension _VideoControlsTheme on _VideoFushiPageState {
       // 只唤醒/收起控制条，不改播放态。theme 在 [_setAsbConfig] 的 setState 后重建，
       // 改完立即生效。
       playAndPauseOnTap: _asbConfig.tapTogglesPlayback,
+      // 单击画面与播放键走同一入口：直播暂停后再播放要回到直播边缘
+      // （[VideoPlayerController.playOrPause]），fork 默认的 player.playOrPause() 会绕过它。
+      onPlayOrPause: () => unawaited(controller.playOrPause()),
       // Windows 触屏（Surface 等）：手指不会 hover，桌面控制条原本只能靠鼠标悬停唤出，
       // 单击又被上面的 playAndPauseOnTap 吃成暂停——触屏用户只能双击进全屏「顺带」看到
       // 控制条。按指针类型分流：touch / stylus 单击走移动端口径（切换控制条显隐、

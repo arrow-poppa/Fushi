@@ -689,3 +689,10 @@ abstract interface class RemoteVideoLiveStreamMetadata {
 
   RemoteVideoLiveTimingHint? get liveTimingHint;
 }
+
+/// Whether an address that stops working at [expiresAt] is too old to be opened
+/// again: it ran out, or is about to while the player still reads its first
+/// playlist. An address that does not say is taken to be good.
+bool liveAddressIsExpiring(DateTime? expiresAt, {required DateTime now}) =>
+    expiresAt != null &&
+    expiresAt.difference(now) <= const Duration(seconds: 60);

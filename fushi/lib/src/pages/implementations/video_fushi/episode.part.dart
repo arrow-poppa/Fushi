@@ -82,6 +82,25 @@ extension _VideoEpisode on _VideoFushiPageState {
     _showOsd(t.video_media_server_route_switched, icon: FushiIcons.swap);
   }
 
+  /// 直播暂停后再播放之前（[VideoPlayerController.onResumeLive]）：在播地址已过期或
+  /// 即将过期时按当前画质重新取流，返回 true（取流失败同样算已接手，失败页由取流那条
+  /// 路自己给）；地址还能用就返回 false，由控制器原地重开、直接回到直播边缘。
+  Future<bool> _renewExpiringLiveAddress() async {
+    final Object? client = _effectiveRemoteClient;
+    if (client is! RemoteVideoLiveStreamMetadata ||
+        !liveAddressIsExpiring(client.streamExpiresAt, now: DateTime.now())) {
+      return false;
+    }
+    await _renewLiveAddress();
+    return true;
+  }
+
+  /// 重新取一次直播地址并从直播边缘起播；画质选择留在视频源里，不受影响。
+  Future<void> _renewLiveAddress() => _reloadRemoteEpisodeInSession(
+    generation: _remotePlaybackGeneration,
+    positionMs: 0,
+  );
+
   /// 「播完」的收尾：上报停止，满足条件时进自动连播倒计时。
   void _finishPlaybackCompleted(int? positionMs) {
     if (positionMs != null) {

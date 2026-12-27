@@ -148,10 +148,24 @@ void main() {
       greaterThanOrEqualTo(10),
       reason: 'all top/bottom control buttons should share one icon size',
     );
+    final int playStart = source.indexOf('Widget _applePlayPauseButton(');
+    expect(playStart, greaterThanOrEqualTo(0));
+    final String applePlay = source.substring(
+      playStart,
+      source.indexOf('\n  }\n', playStart),
+    );
+    expect(applePlay, contains('final double size = _videoPlayPauseIconSize;'));
     expect(
-      'iconSize: _videoPlayPauseIconSize'.allMatches(source).length,
+      'iconSize: size,'.allMatches(applePlay).length,
       2,
       reason: 'desktop and mobile play buttons should use the same size',
+    );
+    final int m3ePlayStart = source.indexOf('Widget _m3ePlayPauseButton(');
+    expect(m3ePlayStart, greaterThanOrEqualTo(0));
+    expect(
+      source.substring(m3ePlayStart, source.indexOf('\n  }\n', m3ePlayStart)),
+      contains('final double extent = _m3eButtonExtent;'),
+      reason: 'the MD3 play button is one widget for desktop and mobile',
     );
     expect(source, isNot(contains('iconSize: 32')));
     expect(source, isNot(contains('iconSize: 36')));

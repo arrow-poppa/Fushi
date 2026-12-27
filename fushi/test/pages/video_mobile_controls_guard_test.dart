@@ -196,7 +196,15 @@ void main() {
       reason: 'shared bottom bar should collapse into one VideoControlBar',
     );
     expect(bar.contains('PositionIndicator'), isTrue);
-    expect(src.contains('PlayOrPauseButton'), isTrue);
+    expect(src.contains('_applePlayPauseButton(controller'), isTrue);
+    expect(src.contains('_m3ePlayPauseButton(controller'), isTrue);
+    expect(
+      src.contains('PlayOrPauseButton('),
+      isFalse,
+      reason:
+          "media_kit's own button toggles the player directly and would resume "
+          'a live stream in the past',
+    );
     expect(
       src.contains('_buildVolumeButton(controller'),
       isTrue,

@@ -1114,3 +1114,27 @@ Guard: `fushi/test/utils/components/glass/fushi_glass_presence_test.dart`
   apply normally.
 
 Guard: `fushi/test/media/video/video_texture_reparent_and_resize_test.dart`.
+
+## Live resume: host-owned play / pause for a click on the picture (`onPlayOrPause`)
+
+`lib/media_kit_video_controls/src/controls/material_desktop.dart`, the desktop
+theme data class (`MaterialDesktopVideoControlsThemeData`) and the `onAction`
+handler of the controls' `MaterialDesktopTapRouter`.
+
+A paused live stream resumes at the live edge in Fushi. That lives in
+`VideoPlayerController.playOrPause()`, which every button and shortcut of the
+host already calls; a click on the picture went to `player.playOrPause()`
+directly and would have resumed the stale buffer.
+
+The patch adds an optional `final VoidCallback? onPlayOrPause;` to the theme
+data (constructor and `copyWith` included). The play / pause action of the tap
+router calls it when set and `controller(context).player.playOrPause()`
+otherwise, so without a callback the behaviour is identical to upstream. Which
+clicks count as play / pause is unchanged.
+
+Fushi sets it in `_desktopControlsTheme`
+(`fushi/lib/src/pages/implementations/video_fushi/controls_theme.part.dart`).
+
+Guards: `fushi/test/pages/video_play_pause_tap_arena_guard_test.dart` (the
+upstream fallback) and `fushi/test/media/video/video_live_play_pause_test.dart`
+(the wiring).

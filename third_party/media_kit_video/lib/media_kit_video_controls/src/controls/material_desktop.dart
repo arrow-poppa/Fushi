@@ -333,6 +333,12 @@ class MaterialDesktopVideoControlsThemeData {
   /// identical to pub.dev. See third_party/media_kit_video/PATCHES.md.
   final void Function(double? fraction)? onHoverPosition;
 
+  /// Fushi patch (live resume): replaces `player.playOrPause()` for a click on
+  /// the picture ([playAndPauseOnTap]), so that the host's own play / pause runs
+  /// there too. Null (upstream default) = the player is toggled directly. See
+  /// PATCHES.md.
+  final VoidCallback? onPlayOrPause;
+
   /// Fushi patch (M3 Expressive chrome): host-painted seek-bar track. Null
   /// (upstream default) = upstream track. Gestures stay in the fork. See
   /// PATCHES.md.
@@ -416,6 +422,7 @@ class MaterialDesktopVideoControlsThemeData {
     this.onSeekDispatched,
     this.seekOnDrag = true,
     this.onHoverPosition,
+    this.onPlayOrPause,
     this.seekBarTrackBuilder,
     this.controlsFadeBuilder,
   });
@@ -482,6 +489,7 @@ class MaterialDesktopVideoControlsThemeData {
     void Function(Future<void> seek)? onSeekDispatched,
     bool? seekOnDrag,
     void Function(double? fraction)? onHoverPosition,
+    VoidCallback? onPlayOrPause,
     VideoSeekBarTrackBuilder? seekBarTrackBuilder,
     VideoControlsFadeBuilder? controlsFadeBuilder,
   }) {
@@ -567,6 +575,7 @@ class MaterialDesktopVideoControlsThemeData {
       onSeekDispatched: onSeekDispatched ?? this.onSeekDispatched,
       seekOnDrag: seekOnDrag ?? this.seekOnDrag,
       onHoverPosition: onHoverPosition ?? this.onHoverPosition,
+      onPlayOrPause: onPlayOrPause ?? this.onPlayOrPause,
       seekBarTrackBuilder: seekBarTrackBuilder ?? this.seekBarTrackBuilder,
       controlsFadeBuilder: controlsFadeBuilder ?? this.controlsFadeBuilder,
     );
@@ -1008,7 +1017,13 @@ class _MaterialDesktopVideoControlsState
                     // (if-chain, not a switch: this package's language
                     // version predates implicit case break.)
                     if (action == DesktopControlsTapAction.playOrPause) {
-                      controller(context).player.playOrPause();
+                      // Fushi patch (live resume): see [onPlayOrPause].
+                      final onPlayOrPause = _theme(context).onPlayOrPause;
+                      if (onPlayOrPause != null) {
+                        onPlayOrPause();
+                      } else {
+                        controller(context).player.playOrPause();
+                      }
                     } else if (action ==
                         DesktopControlsTapAction.hideControls) {
                       onExit();

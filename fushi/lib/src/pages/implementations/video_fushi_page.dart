@@ -7786,6 +7786,9 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     controller.onPlaybackError = _handlePlaybackError;
     // 反馈 s3sOy3sD1J：分离音轨被拒（YouTube 403）→ 回退到自带音轨的流或明确提示无声。
     controller.onExternalAudioTrackFailed = _handleExternalAudioTrackFailed;
+    // 直播暂停后再播放 = 回到直播边缘：地址过期、或原地重开没打开时由页面重新取流。
+    controller.onResumeLive = _renewExpiringLiveAddress;
+    controller.onLiveReopenFailed = () => unawaited(_renewLiveAddress());
     controller.onCuesReplaced = (List<AudioCue> cues) {
       // 换上了一份新字幕（换集 / 重载 / 换源）：按此刻的「视频 + 字幕源」重读手改
       // 覆盖。字幕源指针常在 setCues 之后才写，那次写入会再触发一次，序号只认最后一次。
@@ -12068,21 +12071,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
           message: t.video_bottom_play_pause,
           child: _appleChrome
               ? _applePlayPauseButton(controller, desktop: desktop)
-              : _m3eChrome
-              ? _m3ePlayPauseButton(controller, slot: slot)
-              : desktop
-              ? MaterialDesktopPlayOrPauseButton(
-                  iconSize: _videoPlayPauseIconSize,
-                )
-              : Listener(
-                  // TODO-1059：media_kit 自带的播放/暂停按钮走它自己的 onPressed，无宿主
-                  // 续命路径。Listener 的 onPointerDown 在每次按下续命控制条，且不吞手势
-                  // （Listener 不参与手势 arena、不消费点击），按钮的播放/暂停照常触发。
-                  onPointerDown: (_) => _pokeControlsVisible(),
-                  child: MaterialPlayOrPauseButton(
-                    iconSize: _videoPlayPauseIconSize,
-                  ),
-                ),
+              : _m3ePlayPauseButton(controller, slot: slot),
         );
       case VideoControlItem.previousCue:
         return FushiTooltip(

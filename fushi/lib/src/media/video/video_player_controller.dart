@@ -1220,6 +1220,34 @@ class VideoPlayerController extends ChangeNotifier
   DateTime? get streamOpenedAt => _streamOpenedAt;
   DateTime? _streamOpenedAt;
 
+  /// Asked before a paused live stream is reopened. A page that has to fetch a
+  /// new address first (the one in play ran out) does so and returns true, also
+  /// when that failed: the resume is then its business. False, or no hook,
+  /// means the address in play is still good.
+  Future<bool> Function()? onResumeLive;
+
+  /// The address [reopenLiveEdge] went back to did not play, so a new one is
+  /// needed. Called at most once per reopen, and never again until the viewer
+  /// resumes the new stream, so it cannot loop.
+  VoidCallback? onLiveReopenFailed;
+
+  /// Goes up with every [reopenLiveEdge]. Together with the load token it says
+  /// whether something read from libmpv still belongs to what is playing.
+  int get liveEdgeReopenRevision => _liveEdgeReopenRevision;
+  int _liveEdgeReopenRevision = 0;
+
+  /// The load whose live stream is being resumed right now, or null.
+  int? _liveResumeLoadToken;
+
+  /// When the viewer last paused a live stream with [playOrPause].
+  DateTime? _livePausedAt;
+
+  /// The last [reopenLiveEdge] whose outcome [_recoverLiveReopen] still judges.
+  DateTime? _lastLiveReopenAt;
+
+  /// Nothing of the reopened address has played yet.
+  bool _liveReopenUnconfirmed = false;
+
   @override
   AudioCue? get currentCue => _currentCue;
 
@@ -3805,6 +3833,7 @@ class VideoPlayerController extends ChangeNotifier
     // 换片同样要复位：上一片的「已打开」不能给新片背书，否则新片 open 失败时旧
     // 证据仍让三个位置写入点放行、把 0 写进新片的进度。
     _mediaOpened = false;
+    _forgetLiveReopen();
     // 上一片的镜像轨随 loadfile 消失；新片 open 之前不能 `sub-add`（#2014）。
     _luaSubtitleMirrorFileReady = false;
     _luaSubtitleMirrorTrackId = null;
@@ -4102,6 +4131,10 @@ class VideoPlayerController extends ChangeNotifier
       // `_isCurrentLoad(player, loadToken)` 双判据——换集复用同一 Player 时单靠
       // identity 区分不出「旧片的迟到错误」和「新片的真错误」，会把正在正常加载的
       // 新一集打成失败。本文件其余 8 处原生下发都用双判据，同理。
+      //
+      // 唯一的判决是 [_onLiveReopenError]（回到直播边缘后地址打不开）：它不靠 loadToken，
+      // 而是只在 [reopenLiveEdge] 之后、尚未播出任何内容时成立，且 [load] 一开头就清掉
+      // 这份资格，所以上一片的迟到错误判不到新片头上。
       _errorSub = player.stream.error.listen((String message) {
         if (!identical(_player, player)) return; // 旧 Player 的迟到错误不算数。
         // BUG-3767：音频设备打不开 → 进入恢复。恢复尝试自己按双判据校验，且只在 mpv
@@ -4114,6 +4147,7 @@ class VideoPlayerController extends ChangeNotifier
           _externalAudioTrackFailed = true;
           onExternalAudioTrackFailed?.call();
         }
+        _onLiveReopenError(message);
         onPlaybackError?.call(
           redactAacsRelayUrls(redactAppNativeProxySecrets(message)),
         );
@@ -4539,6 +4573,11 @@ class VideoPlayerController extends ChangeNotifier
       // 媒体是否真的活着，只有持续观测能回答（直播流要等 position 推进，慢容器要
       // 等 duration 解析）。放在读位置之前，让本拍的位置写入已能看到正确的判据。
       _markMediaOpenedIfEvident(p);
+      if (_liveReopenUnconfirmed &&
+          _streamOpenedAt != null &&
+          p.state.position > Duration.zero) {
+        _liveReopenUnconfirmed = false;
+      }
       updateCueForPosition(p.state.position.inMilliseconds);
       // TODO-1119：同一 tick 里顺带做黑闪采样（内部自节流到 >=1s、仅 Windows 挂了
       // 回调时才真正读属性），不新起定时器。
@@ -4736,10 +4775,12 @@ class VideoPlayerController extends ChangeNotifier
       // BUG-3507：一次全部发出、经 `getPropertyAsync` 等回包。同步 `getProperty`
       // 在 UI 线程上排 mpv 内核锁，内核一忙一轮 17 个属性就把事件循环堵 0.4–0.6 s，
       // 视频纹理新帧排不上合成 = 画面冻住（音频在 mpv 自己的线程上照常）。
+      final int reopenRevision = _liveEdgeReopenRevision;
       final List<Object?> values = await Future.wait<Object?>(
         wanted.map((String name) => _readMpvPropertyAsync(native, name)),
       );
       if (!_isCurrentLoad(player, loadToken)) return;
+      if (reopenRevision != _liveEdgeReopenRevision) return;
       final Map<String, Object?> raw = <String, Object?>{};
       for (int i = 0; i < wanted.length; i++) {
         final Object? value = values[i];
@@ -4856,6 +4897,7 @@ class VideoPlayerController extends ChangeNotifier
     // 终点落在片尾之后（或贴着片尾、位置回调没来得及越过）时，媒体播完就是这段播完。
     _endPlayRange(RangePlaybackEnd.reachedEnd);
     if (isBlurayNavigationSession) return;
+    if (_recoverLiveReopen(ended: true)) return;
     if (_completedFiredForLoad) return;
     _completedFiredForLoad = true;
     _onCompleted?.call();
@@ -5939,6 +5981,23 @@ class VideoPlayerController extends ChangeNotifier
     _attachPlaybackStreams(player, loadToken);
   }
 
+  /// 测试用：把 [debugAttachPlaybackStreamsForTesting] 装上的播放器当作已打开 [uri] 的
+  /// 那次 load（生产里由 [load] 记下）。
+  @visibleForTesting
+  void debugSetOpenedMediaForTesting(
+    String uri, {
+    Map<String, String> httpHeaders = const <String, String>{},
+  }) {
+    _mediaUri = uri;
+    _mediaHttpHeaders = httpHeaders;
+    _mediaOpened = true;
+  }
+
+  /// 测试可见：libmpv 的一条错误到达 [_onLiveReopenError]（订阅只在 [load] 里挂）。
+  @visibleForTesting
+  void debugLiveReopenErrorForTesting(String message) =>
+      _onLiveReopenError(message);
+
   /// 测试用：走数据根迁移 / 删视频前的同一条句柄释放（[_releaseMediaHandles]）。
   @visibleForTesting
   Future<void> debugReleaseMediaHandlesForTesting() => _releaseMediaHandles();
@@ -6166,10 +6225,132 @@ class VideoPlayerController extends ChangeNotifier
     await _player?.pause();
   }
 
+  /// The play/pause button, shortcut and tap. A live stream resumes at the live
+  /// edge ([_resumeLive]); everything else goes on where it stopped.
   Future<void> playOrPause() async {
     final Player? player = _player;
+    if (player != null && _resumesAtLiveEdge) {
+      if (!player.state.playing) return _resumeLive(player);
+      _livePausedAt = DateTime.now();
+      return pause();
+    }
     _notePlaybackIntent(player == null ? null : !player.state.playing);
     await player?.playOrPause();
+  }
+
+  /// Whether what is open is a live stream that libmpv can be sent back to the
+  /// edge of. A stream that never opened is left to its load.
+  bool get _resumesAtLiveEdge =>
+      !_webBackend &&
+      _mediaOpened &&
+      _mediaUri != null &&
+      mediaCapabilities?.isLive == true &&
+      mediaCapabilities?.hasLiveEdge == true;
+
+  /// A pause shorter than this resumes in place: there is nothing to catch up
+  /// with, and a double click on the picture (full screen) pauses and resumes
+  /// on its way.
+  static const Duration _liveResumeInPlaceWindow = Duration(milliseconds: 500);
+
+  Future<void> _resumeLive(Player player) async {
+    final int loadToken = _loadToken;
+    if (_liveResumeLoadToken == loadToken) return; // 连点：上一次还没回到直播。
+    final DateTime? pausedAt = _livePausedAt;
+    _livePausedAt = null;
+    if (pausedAt != null &&
+        DateTime.now().difference(pausedAt) < _liveResumeInPlaceWindow) {
+      return play();
+    }
+    _liveResumeLoadToken = loadToken;
+    try {
+      final Future<bool> Function()? hook = onResumeLive;
+      if (hook != null && await hook()) return;
+      if (!_isCurrentLoad(player, loadToken)) return; // 等待期间换片/销毁。
+      await reopenLiveEdge();
+    } finally {
+      if (_liveResumeLoadToken == loadToken) _liveResumeLoadToken = null;
+    }
+  }
+
+  /// Opens the address in play once more, which is how a live stream gets back
+  /// to its edge: libmpv drops what it had cached and reads the playlist anew.
+  /// Page, chat and tracks stay as they are, and the source is not asked for a
+  /// new session.
+  Future<void> reopenLiveEdge() async {
+    final Player? player = _player;
+    final String? mediaUri = _mediaUri;
+    if (player == null || mediaUri == null || _webBackend) return play();
+    final int loadToken = _loadToken;
+    _notePlaybackIntent(true);
+    _liveEdgeReopenRevision++;
+    // 重开后位置从头计：旧时间轴上的在途 seek、恢复守护与统计基线都作废（同 [load]）。
+    _clearSeekTargetSnap();
+    _setPendingSeekLanding(null);
+    _restoreTargetMs = null;
+    _restoreGuardTicksLeft = 0;
+    _completedFiredForLoad = false;
+    _blackFlickerDetector.resetWindows();
+    _lastFlickerSampleAt = null;
+    _publishMpvStats(null);
+    _streamOpenedAt = null;
+    final DateTime openedAt = DateTime.now();
+    _lastLiveReopenAt = openedAt;
+    _liveReopenUnconfirmed = true;
+    await player.open(
+      Media(
+        nativePlaybackUri(mediaUri),
+        httpHeaders: _mediaHttpHeaders.isEmpty ? null : _mediaHttpHeaders,
+      ),
+      play: true,
+    );
+    if (!_isCurrentLoad(player, loadToken)) return; // open 后换片/销毁。
+    _streamOpenedAt = openedAt;
+    if (_mediaHttpHeaders.isEmpty) return;
+    await applyHttpHeaderFieldsToPlayer(player, _mediaHttpHeaders);
+  }
+
+  void _forgetLiveReopen() {
+    _lastLiveReopenAt = null;
+    _liveReopenUnconfirmed = false;
+    _livePausedAt = null;
+  }
+
+  /// Whether a reopened live stream failed: it broke off before anything
+  /// played, or ended so soon after that the server had dropped the address.
+  @visibleForTesting
+  static bool liveReopenFailed({
+    required bool unconfirmed,
+    required bool ended,
+    required Duration sinceReopen,
+  }) => unconfirmed || (ended && sinceReopen <= const Duration(seconds: 10));
+
+  /// Asks for a new address when the reopened one failed. True means that the
+  /// failure is dealt with and nothing else should react to it.
+  bool _recoverLiveReopen({required bool ended}) {
+    final DateTime? reopenedAt = _lastLiveReopenAt;
+    final VoidCallback? recover = onLiveReopenFailed;
+    if (reopenedAt == null || recover == null) return false;
+    if (!liveReopenFailed(
+      unconfirmed: _liveReopenUnconfirmed,
+      ended: ended,
+      sinceReopen: DateTime.now().difference(reopenedAt),
+    )) {
+      return false;
+    }
+    _forgetLiveReopen();
+    recover();
+    return true;
+  }
+
+  /// A refused address (403, 404) never reaches `completed`: libmpv only logs
+  /// it. The same stream carries errors of healthy playback, so only the two
+  /// that end an open count, and only while nothing has played.
+  void _onLiveReopenError(String message) {
+    if (!message.startsWith('Failed to open ') &&
+        !message.startsWith('Failed to recognize file format')) {
+      return;
+    }
+    _recoverLiveReopen(ended: false);
   }
 
   Future<void> _mpvCommand(List<String> command) async {
@@ -7679,6 +7860,8 @@ class VideoPlayerController extends ChangeNotifier
     _errorSub = null;
     onPlaybackError = null;
     onExternalAudioTrackFailed = null;
+    onResumeLive = null;
+    onLiveReopenFailed = null;
     // TODO-1212：注销文件句柄释放登记（迁移路径不再触达已销毁的本控制器）。
     final MediaHandleReleaseCallback? registration = _mediaHandleRegistration;
     if (registration != null) {
@@ -7766,6 +7949,7 @@ class VideoPlayerController extends ChangeNotifier
     _player = null;
     _videoController = null;
     _mediaOpened = false; // 与 [dispose] 一致：Player 没了，旧证据作废。
+    _forgetLiveReopen();
     _streamOpenedAt = null;
     _publishMpvStats(null);
     _resetBufferingIndicatorState();

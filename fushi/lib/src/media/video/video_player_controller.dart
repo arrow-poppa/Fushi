@@ -1198,6 +1198,28 @@ class VideoPlayerController extends ChangeNotifier
   /// The chat panel counts at the last periodic line, their baseline.
   VideoChatLoadReading? _lastChatLoad;
 
+  /// libmpv's numbers once a second, for the live stats card. Null until the
+  /// first ones of what is playing now arrive.
+  ///
+  /// Listening is what turns the sampling on: with nobody listening libmpv is
+  /// not asked for anything, so keep no listener while the card is closed.
+  final ValueNotifier<VideoMpvStatsSnapshot?> mpvStatsSnapshot =
+      ValueNotifier<VideoMpvStatsSnapshot?>(null);
+  bool _mpvStatsDisposed = false;
+
+  void _publishMpvStats(VideoMpvStatsSnapshot? stats) {
+    if (!_mpvStatsDisposed) mpvStatsSnapshot.value = stats;
+  }
+
+  /// Takes the next sample on the next tick instead of up to a second later, so
+  /// that a card just opened does not start empty.
+  void requestImmediateMpvStatsSample() => _lastFlickerSampleAt = null;
+
+  /// When the player was told to open what it is playing now, or null while
+  /// nothing is open. It changes with every address, quality and live edge.
+  DateTime? get streamOpenedAt => _streamOpenedAt;
+  DateTime? _streamOpenedAt;
+
   @override
   AudioCue? get currentCue => _currentCue;
 
@@ -3929,6 +3951,8 @@ class VideoPlayerController extends ChangeNotifier
     // 生命周期只提示一次，换集不再重复弹）。
     _blackFlickerDetector.resetWindows();
     _lastFlickerSampleAt = null;
+    _publishMpvStats(null);
+    _streamOpenedAt = null;
     _lastPresentStats = null;
     _lastChatLoad = null;
     _flickerHwdecActive = null;
@@ -4247,6 +4271,7 @@ class VideoPlayerController extends ChangeNotifier
     if (!_isCurrentLoad(player, loadToken)) return; // 设速率后换片/销毁。
 
     _setDiscLoadStage('open');
+    final DateTime openedAt = DateTime.now();
     await player.open(
       Media(
         sourceUri,
@@ -4255,6 +4280,7 @@ class VideoPlayerController extends ChangeNotifier
       play: openBlurayMenu,
     );
     if (!_isCurrentLoad(player, loadToken)) return; // open 后换片/销毁。
+    _streamOpenedAt = openedAt;
     if (openBlurayMenu) _discNavigationOpened = true;
     _setDiscLoadStage('opened');
     unawaited(_closeAacsSessionsExcept(aacsSession));
@@ -4621,13 +4647,14 @@ class VideoPlayerController extends ChangeNotifier
   }
 
   /// TODO-1119 / 2026-09-22：libmpv 属性周期采样入口（每 125ms tick 调一次，内部
-  /// 自节流到 >=1s）。两个消费者**共用同一次读取**，避免各起一套定时器把 FFI 往返
-  /// 放大一倍：
+  /// 自节流到 >=1s）。三个消费者**共用同一次读取**，避免各起一套定时器把 FFI 往返
+  /// 成倍放大：
   ///
   ///  * 黑闪判据（[onSuspectedBlackFlicker]，页面只在 Windows 挂，触发一次即止）；
-  ///  * 诊断时间轴（[VideoDiagLog] 开着时，每秒一行 mpv `stats.lua` 风格的快照）。
+  ///  * 诊断时间轴（[VideoDiagLog] 开着时，每秒一行 mpv `stats.lua` 风格的快照）；
+  ///  * 直播统计卡片（有人监听 [mpvStatsSnapshot] 时）。
   ///
-  /// 两者都不需要时一个属性都不读——诊断关闭的默认路径与本次改动前完全等价。
+  /// 三者都不需要时一个属性都不读——诊断与卡片都关闭的默认路径零开销。
   void _maybeSampleBlackFlicker(Player player, int loadToken) {
     final bool wantFlicker =
         onSuspectedBlackFlicker != null && !_blackFlickerDetector.hasFired;
@@ -4638,7 +4665,9 @@ class VideoPlayerController extends ChangeNotifier
       VideoDiagCategory.mpvStats,
       VideoDiagLevel.warn,
     );
-    if (!wantFlicker && !wantDiag) return;
+    final bool wantOverlay =
+        !_mpvStatsDisposed && mpvStatsSnapshot.hasListeners;
+    if (!wantFlicker && !wantDiag && !wantOverlay) return;
     if (_flickerSampleInFlight) return;
     final DateTime now = DateTime.now();
     final DateTime? last = _lastFlickerSampleAt;
@@ -4655,6 +4684,7 @@ class VideoPlayerController extends ChangeNotifier
         windowMs,
         wantFlicker: wantFlicker,
         wantDiag: wantDiag,
+        wantOverlay: wantOverlay,
       ),
     );
   }
@@ -4673,6 +4703,7 @@ class VideoPlayerController extends ChangeNotifier
     int windowMs, {
     required bool wantFlicker,
     required bool wantDiag,
+    required bool wantOverlay,
   }) async {
     try {
       final dynamic native = player.platform;
@@ -4694,11 +4725,12 @@ class VideoPlayerController extends ChangeNotifier
         }
       }
       final bool flickerAllowed = wantFlicker && _flickerHwdecActive != false;
-      if (!flickerAllowed && !wantDiag) return; // 软解 + 未开诊断：无事可做。
+      // 软解 + 未开诊断 / 统计卡片：无事可做。
+      if (!flickerAllowed && !wantDiag && !wantOverlay) return;
 
-      // 诊断开着时读全量快照，否则只读判据要的两个计数器——别让诊断的啰嗦程度渗进
-      // 默认路径。
-      final List<String> wanted = wantDiag
+      // 诊断或统计卡片开着时读全量快照，否则只读判据要的两个计数器——别让它们的
+      // 啰嗦程度渗进默认路径。
+      final List<String> wanted = wantDiag || wantOverlay
           ? VideoMpvStatsSnapshot.properties
           : const <String>['vo-delayed-frame-count', 'frame-drop-count'];
       // BUG-3507：一次全部发出、经 `getPropertyAsync` 等回包。同步 `getProperty`
@@ -4715,6 +4747,7 @@ class VideoPlayerController extends ChangeNotifier
       }
       final VideoMpvStatsSnapshot snapshot =
           VideoMpvStatsSnapshot.fromProperties(raw);
+      if (wantOverlay) _publishMpvStats(snapshot);
 
       if (wantDiag) {
         // 静态部分（vo / hwdec / 分辨率 / 像素格式 / 容器帧率）只在变化时打一行：它
@@ -7681,6 +7714,8 @@ class VideoPlayerController extends ChangeNotifier
     bufferingIndicatorVisible.dispose();
     _positionMsNotifierDisposed = true;
     _positionMsNotifier.dispose();
+    _mpvStatsDisposed = true;
+    mpvStatsSnapshot.dispose();
     _videoPath = null;
     _chapters = const <VideoChapter>[];
     super.dispose();
@@ -7731,6 +7766,8 @@ class VideoPlayerController extends ChangeNotifier
     _player = null;
     _videoController = null;
     _mediaOpened = false; // 与 [dispose] 一致：Player 没了，旧证据作废。
+    _streamOpenedAt = null;
+    _publishMpvStats(null);
     _resetBufferingIndicatorState();
     unawaited(_errorSub?.cancel()); // 错误订阅与 Player 同作用域。
     _errorSub = null;

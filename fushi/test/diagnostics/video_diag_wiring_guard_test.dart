@@ -133,14 +133,24 @@ void main() {
       );
     });
 
-    test('周期采样在两个消费者都不需要时短路（默认路径零开销）', () {
+    test('周期采样在三个消费者都不需要时短路（默认路径零开销）', () {
       final int idx = src.indexOf('void _maybeSampleBlackFlicker(');
       expect(idx, greaterThan(0));
       final String body = src.substring(idx, src.indexOf('\n  }', idx));
       expect(
         body,
-        contains('if (!wantFlicker && !wantDiag) return;'),
-        reason: '诊断关闭且无黑闪判据时，一个 mpv 属性都不该读',
+        contains('if (!wantFlicker && !wantDiag && !wantOverlay) return;'),
+        reason: '诊断与统计卡片都关闭且无黑闪判据时，一个 mpv 属性都不该读',
+      );
+      // The card asks by listening, so a closed card costs nothing.
+      expect(
+        body,
+        contains(
+          RegExp(
+            r'wantOverlay =\s*'
+            r'!_mpvStatsDisposed && mpvStatsSnapshot\.hasListeners;',
+          ),
+        ),
       );
       expect(body, contains('videoDiagEnabledFor('));
       expect(

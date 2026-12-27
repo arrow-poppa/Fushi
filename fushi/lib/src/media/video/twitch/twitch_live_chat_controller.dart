@@ -94,6 +94,10 @@ final class TwitchChatWindow {
 
   int get pendingCount => _pending.length;
 
+  bool _has(String id) =>
+      _visible.any((TwitchChatEntry e) => e.id == id) ||
+      _pending.any((TwitchChatEntry e) => e.id == id);
+
   void _append(TwitchChatEntry entry) {
     _visible.add(entry);
     _units += entry.text.length;
@@ -141,6 +145,9 @@ final class TwitchChatWindow {
     for (final ChatItem item in items) {
       switch (item) {
         case ChatMessageItem(:final message):
+          // The panel tells messages apart by their id. The core drops a repeated
+          // delivery, but not one message that arrives as two deliveries.
+          if (_has(message.id)) continue;
           final TwitchChatEntry entry = TwitchChatEntry(
             message,
             positionMs,

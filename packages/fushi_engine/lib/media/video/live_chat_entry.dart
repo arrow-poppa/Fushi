@@ -11,6 +11,7 @@ class LiveChatEntry {
     this.paidAmount,
   });
 
+  /// 在同一份聊天里唯一：聊天栏按它认行，来源负责去重。
   final String id;
   final int offsetMs;
   final String author;

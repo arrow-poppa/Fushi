@@ -493,6 +493,36 @@ void main() {
     expect(marks(), [false, true]);
   });
 
+  test('a message that is delivered twice is there once', () {
+    final window = TwitchChatWindow();
+    bool say(String id, {bool frozen = false}) => window.apply(
+      [
+        ChatItem.fromJson({
+          'kind': 'message',
+          'id': id,
+          'text': id,
+          'userId': id,
+        }),
+      ],
+      frozen: frozen,
+      positionMs: 0,
+    );
+    expect(say('a'), isTrue);
+    expect(say('a'), isFalse);
+    expect(say('a', frozen: true), isFalse);
+    say('b', frozen: true);
+    say('b', frozen: true);
+    expect(window.pendingCount, 1);
+    window
+      ..resume()
+      // What follows a loss is the next new message.
+      ..markGap();
+    say('b');
+    say('c');
+    expect(window.messages.map((e) => e.id), ['a', 'b', 'c']);
+    expect(window.messages.map((e) => e.followsGap), [false, false, true]);
+  });
+
   testWidgets('a live line is "name: message" and looks up the message only', (
     tester,
   ) async {

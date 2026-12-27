@@ -31,8 +31,12 @@ on:
       - 'fushi/lib/src/pages/implementations/video_fushi/lookup_favorite.part.dart'
       - 'fushi/lib/src/pages/implementations/video_fushi/mini_window.part.dart'
       - 'fushi/lib/src/pages/implementations/video_fushi/portrait.part.dart'
+      - 'fushi/lib/src/pages/implementations/dictionary_page_mixin.dart'
+      - 'fushi/lib/src/media/video/video_orientation_policy.dart'
       - 'fushi/test/media/video/fake_live_stream.dart'
       - 'fushi/test/pages/video_live_handoff_wiring_test.dart'
+      - 'fushi/test/pages/portrait_live_lookup_popup_test.dart'
+      - 'fushi/test/media/video/video_orientation_policy_test.dart'
       - 'fushi/test/platform/android_picture_in_picture*_test.dart'
       - '.github/workflows/native-twitch.yml'
 
@@ -314,6 +318,9 @@ jobs:
           test/media/playback_route_marks_test.dart test/anki/source_review_navigation_test.dart
           test/platform/android_picture_in_picture{,_controls}_test.dart
           test/pages/{video_live_handoff_wiring,video_lookup_resume_static,video_mini_window_wiring_guard}_test.dart
+          lib/src/media/video/video_orientation_policy.dart lib/src/pages/implementations/dictionary_page_mixin.dart
+          lib/src/models/{app_model,preference_keys,preferences_repository}.dart
+          test/media/video/video_orientation_policy_test.dart test/pages/portrait_live_lookup_popup_test.dart
       - name: Test multilingual lookup, moderation, replay and shell
         working-directory: fushi
         run: >
@@ -343,6 +350,17 @@ jobs:
           test/pages/video_{background_play_guard,background_resume_guard,exit_never_awaits_persist_guard,resume_decode_refresh_guard}_test.dart
           test/media/video/video_{lifecycle_static,escape_dismiss_guard,remote_playback_release_guard,subtitle_caret}_test.dart
           test/second_screen/companion_lookup_pause_wiring_test.dart
+      # The live layout's own sizes: the lookup card next to the chat, and what they must not break in
+      # the study layout and in the other lookup hosts.
+      - name: Test the portrait live layout and its lookup card
+        if: ${{ !cancelled() }}
+        working-directory: fushi
+        run: >
+          flutter test --no-pub --reporter expanded
+          test/media/video/video_{orientation_policy,portrait_layout,portrait_live_chat}_test.dart
+          test/pages/{portrait_live_lookup_popup,lookup_popup_resize_host_wiring_guard,resolve_popup_rect_dedup}_test.dart
+          test/pages/{video_edge_drag_hud_guard,video_lookup_popup_overlay,dictionary_popup_layer}_test.dart
+          test/models/preference_keys_guard_test.dart
       - name: Test the Twitch section in a build that has Twitch
         if: ${{ !cancelled() }}
         working-directory: fushi

@@ -312,4 +312,95 @@ void main() {
       );
     });
   });
+
+  group('lookup card next to a live chat', () {
+    VideoLiveLookupHeights heights({
+      Size screen = const Size(390, 844),
+      double videoBottom = 244,
+      double remembered = 0,
+    }) => VideoLiveLookupHeights(
+      screen: screen,
+      videoBottom: videoBottom,
+      remembered: remembered,
+    );
+
+    test('only a live chat alone leaves the dock to the user', () {
+      bool forced({
+        bool portrait = true,
+        required bool live,
+        required bool dock,
+      }) => videoPortraitForcesLookupDock(
+        portrait: portrait,
+        liveLayout: live,
+        dockPreferred: dock,
+      );
+      expect(forced(live: false, dock: false), isTrue);
+      expect(forced(live: false, dock: true), isTrue);
+      expect(forced(live: true, dock: false), isFalse);
+      expect(forced(live: true, dock: true), isTrue);
+      expect(forced(portrait: false, live: true, dock: true), isFalse);
+      expect(forced(portrait: false, live: false, dock: true), isFalse);
+    });
+
+    test('any height between the least one and the video is kept as it is', () {
+      expect(heights().at(VideoLiveLookupRest.remembered), 422);
+      expect(heights(remembered: 333).at(VideoLiveLookupRest.remembered), 333);
+      expect(heights().clamp(451.5), 451.5);
+      expect(heights().clamp(20), kVideoLiveLookupMinHeight);
+      expect(heights().clamp(5000), 600);
+      expect(
+        heights(remembered: 5000).at(VideoLiveLookupRest.remembered),
+        600,
+        reason: 'kept on a taller screen',
+      );
+      expect(heights().at(VideoLiveLookupRest.full), 600);
+    });
+
+    test('a tap goes up to the video and back to the kept height', () {
+      final VideoLiveLookupHeights kept = heights(remembered: 333);
+      expect(
+        kept.afterTap(VideoLiveLookupRest.remembered),
+        VideoLiveLookupRest.full,
+      );
+      expect(
+        kept.afterTap(VideoLiveLookupRest.full),
+        VideoLiveLookupRest.remembered,
+      );
+
+      // Nothing kept: half the screen and the video.
+      expect(
+        heights().afterTap(VideoLiveLookupRest.remembered),
+        VideoLiveLookupRest.full,
+      );
+      expect(heights().at(heights().afterTap(VideoLiveLookupRest.full)), 422);
+
+      // Left all the way up: a tap still does something.
+      final VideoLiveLookupHeights top = heights(remembered: 600);
+      final VideoLiveLookupRest down = top.afterTap(
+        VideoLiveLookupRest.remembered,
+      );
+      expect(top.at(down), 422);
+      expect(top.at(top.afterTap(down)), 600);
+      expect(top.at(top.afterTap(top.afterTap(down))), 422);
+    });
+
+    test('a screen without room for the least height gives what it has', () {
+      for (final (Size screen, double videoBottom) in <(Size, double)>[
+        (const Size(360, 260), 117),
+        (const Size(360, 120), 120),
+        (const Size(360, 100), 180),
+      ]) {
+        final VideoLiveLookupHeights tight = heights(
+          screen: screen,
+          videoBottom: videoBottom,
+          remembered: 400,
+        );
+        for (final VideoLiveLookupRest rest in VideoLiveLookupRest.values) {
+          expect(tight.at(rest), inInclusiveRange(0, tight.full));
+          expect(tight.at(tight.afterTap(rest)), isNonNegative);
+        }
+        expect(tight.clamp(0), tight.full);
+      }
+    });
+  });
 }

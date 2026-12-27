@@ -8049,6 +8049,13 @@ class AppModel
   Future<void> setVideoPortraitSubtitleList(bool value) =>
       prefsRepo.setVideoPortraitSubtitleList(value);
 
+  /// The height of the lookup card docked next to the portrait live chat; see
+  /// [PreferencesRepository.videoPortraitLookupHeight].
+  double get videoPortraitLookupHeight => prefsRepo.videoPortraitLookupHeight;
+
+  Future<void> setVideoPortraitLookupHeight(double value) =>
+      prefsRepo.setVideoPortraitLookupHeight(value);
+
   /// YouTube 直播回放带聊天回放时开始播放就打开聊天栏，默认关（拍板台 zTedU_pOQF）。
   bool get videoLiveChatAutoOpen => prefsRepo.videoLiveChatAutoOpen;
 

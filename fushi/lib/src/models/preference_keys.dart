@@ -1390,6 +1390,9 @@ const Set<String> kKnownPreferenceKeys = <String>{
   // String（[VideoPlaylistOrder] 的 storageValue）：合集自动连播的选集顺序——
   // `sequential` 顺序（默认）/ `shuffle` 随机（拍板台 QHbRRctQdW）。
   'video_playlist_order',
+  // double（默认 0 = 半屏）：竖屏直播聊天旁、底部停靠的查词卡高度（逻辑像素），见
+  // PreferencesRepository.videoPortraitLookupHeight。
+  'video_portrait_lookup_height',
   // bool（默认 true，拍板台 P9AS-fvjJh）：手机竖屏看横版视频时用「视频在上、当前句 +
   // 字幕列表在下」的学习版式；关掉 = 竖屏也是画面铺满、字幕压在画面上。
   'video_portrait_subtitle_list',

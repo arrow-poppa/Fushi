@@ -125,16 +125,17 @@ mixin DictionaryPageMixin {
 
   /// 宿主此刻要求查词弹窗强制底部停靠（不看「底部停靠」开关）。视频页竖屏时覆写为
   /// true：屏幕只有手机宽，跟随选区的小窗会挡住当前那句字幕，改成从底部升起的半屏卡
-  /// （拍板台 P9AS-fvjJh 设计图 C）。
+  /// （拍板台 P9AS-fvjJh 设计图 C）。竖屏只有直播聊天、没有字幕可挡时听开关：关着就是
+  /// 普通的跟随选区小窗（自带右下角把手）。
   bool get lookupHostForcesBottomDock => false;
 
   /// 强制停靠时卡片的高度（逻辑像素，已含界面缩放）；只在 [lookupHostForcesBottomDock]
   /// 为 true 时读。
   double lookupHostDockedHeight(Size screen) => screen.height / 2;
 
-  /// 强制停靠时卡片顶部最多能升到哪（距屏顶的预留）；视频页竖屏传视频条下沿，卡片
-  /// 拉满也不盖住画面。
-  double lookupHostDockTopReserve(Size screen) => 0;
+  /// 弹窗顶部最多能升到哪（距屏顶的预留），停靠与跟随选区都守；视频页竖屏传视频条
+  /// 下沿，卡片拉满、小窗贴着选区上方弹出都不盖住画面。
+  double lookupHostTopReserve(Size screen) => 0;
 
   /// 本页查词弹窗实际是否底部停靠（[lookupHostModule] 自己的开关，或宿主强制）。
   bool get _popupBottomDocked =>
@@ -557,8 +558,8 @@ mixin DictionaryPageMixin {
     final Rect layerSelection = selectionRect.shift(
       -rootOverlayScreenOrigin(context),
     );
-    // 宿主强制停靠（视频页竖屏）：高度与顶部预留都由宿主定，不吃偏好尺寸与内容自适应
-    // ——卡片收起是半屏、拉满是到视频下沿，用户拖的是宿主那份状态。
+    // 宿主强制停靠（视频页竖屏）：高度由宿主定，不吃偏好尺寸与内容自适应——卡片收起
+    // 是半屏、拉满是到视频下沿，用户拖的是宿主那份状态。顶部预留不分停靠与否。
     final bool forcedDock = lookupHostForcesBottomDock;
     final Rect anchored = resolvePopupRect(
       selectionRect: layerSelection,
@@ -570,7 +571,7 @@ mixin DictionaryPageMixin {
       maxHeight: forcedDock
           ? lookupHostDockedHeight(screen)
           : effectiveMaxHeight,
-      topReserve: forcedDock ? lookupHostDockTopReserve(screen) : 0.0,
+      topReserve: lookupHostTopReserve(screen),
     );
     // Phase B 拖拽尺寸（2026-07-15）：被拖的那张卡（选区匹配）冻结左上角，从右下生长，
     // 消除「词靠右缘时贴词定位把左缘左移」的 bug（同 base_source_page）。dock 模式不冻结。

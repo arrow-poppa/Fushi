@@ -3540,6 +3540,18 @@ class PreferencesRepository extends ChangeNotifier
     notifyListeners();
   }
 
+  /// The height, in logical pixels, of the lookup card docked next to the live
+  /// chat in portrait. 0 (the default) follows the screen: half of it. The page
+  /// fits a stored height to the screen it is shown on.
+  double get videoPortraitLookupHeight =>
+      (getPref('video_portrait_lookup_height', defaultValue: 0) as num)
+          .toDouble();
+
+  Future<void> setVideoPortraitLookupHeight(double value) async {
+    await setPref('video_portrait_lookup_height', value);
+    notifyListeners();
+  }
+
   /// 拍板台 zTedU_pOQF：YouTube 直播回放带聊天回放时，开始播放就打开聊天栏（默认关）。
   bool get videoLiveChatAutoOpen =>
       getPref('video_live_chat_auto_open', defaultValue: false) as bool;

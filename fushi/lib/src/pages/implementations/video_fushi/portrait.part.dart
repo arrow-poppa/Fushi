@@ -470,12 +470,12 @@ extension _VideoPortrait on _VideoFushiPageState {
     );
   }
 
-  /// 竖屏（任何竖屏版式）时查词卡强制从底部升起。
+  /// 手机 / 平板正竖着（任何竖屏版式）：查词卡从底部升起、不盖住视频条。
   ///
   /// 这个判据在根 Overlay 浮层栈的 layout 回调里被读（mixin 的停靠判断），不能借本页
   /// `context` 查 MediaQuery（浮层可能比本页 element 活得久、且不在本页 build 里）——
   /// 直接看平台视图的物理尺寸。
-  bool get _portraitLookupDock {
+  bool get _portraitScreen {
     if (!mounted || !isMobilePlatform) return false;
     final Size? size =
         WidgetsBinding.instance.platformDispatcher.implicitView?.physicalSize;
@@ -487,11 +487,26 @@ extension _VideoPortrait on _VideoFushiPageState {
   double _portraitLookupTopReserve(Size screen) =>
       _portraitVideoBottom.clamp(0, screen.height).toDouble();
 
-  /// 竖屏查词卡高度：拖动中跟手，否则收起半屏 / 拉满到视频下沿。
+  /// 直播聊天旁停靠的查词卡的几档高度。
+  VideoLiveLookupHeights _liveLookupHeights(Size screen) =>
+      VideoLiveLookupHeights(
+        screen: screen,
+        videoBottom: _portraitLookupTopReserve(screen),
+        remembered: appModel.videoPortraitLookupHeight,
+      );
+
+  /// 竖屏查词卡高度：拖动中跟手，否则收起半屏 / 拉满到视频下沿；直播聊天旁是用户拖到
+  /// 的那个高度。
   double _portraitLookupSheetHeight(Size screen) {
+    final double? dragging = _portraitLookupDragHeight;
+    if (_portraitLiveLayout) {
+      final VideoLiveLookupHeights heights = _liveLookupHeights(screen);
+      return dragging == null
+          ? heights.at(_liveLookupRest)
+          : heights.clamp(dragging);
+    }
     final double reserve = _portraitLookupTopReserve(screen);
     final double full = math.max(0, screen.height - reserve);
-    final double? dragging = _portraitLookupDragHeight;
     if (dragging != null) return dragging.clamp(0, full).toDouble();
     return videoPortraitLookupSheetHeight(
       screen: screen,
@@ -500,11 +515,27 @@ extension _VideoPortrait on _VideoFushiPageState {
     );
   }
 
+  /// Moves the card docked next to the live chat to [rest], and with [height]
+  /// remembers that height for the next lookups (0 = half the screen again).
+  void _restLiveLookup(VideoLiveLookupRest rest, {double? height}) {
+    if (height != null) {
+      unawaited(appModel.setVideoPortraitLookupHeight(height));
+    }
+    _rebuild(() {
+      _liveLookupRest = rest;
+      _portraitLookupDragHeight = null;
+    });
+  }
+
   /// 竖屏查词卡顶上的拖动条（根 Overlay 浮层栈里、卡片上沿之上）：上拉拉满到视频下沿，
   /// 下拉收回半屏；点一下在两档间切换。卡片本体是原生 WebView，拖动条必须是卡片外的
   /// Flutter 层才收得到手势。
+  ///
+  /// 直播聊天旁（[_portraitLiveLayout]）松手停在哪就是哪、并记住；点一下在这个高度与
+  /// 拉满之间切换；双击回到半屏。双击只在这里接：别处的单击不必等双击判完。
   Widget _buildPortraitLookupDragHandle(Size screen, ColorScheme cs) {
     final double height = _portraitLookupSheetHeight(screen);
+    final bool live = _portraitLiveLayout;
     // 与 resolvePopupRect 停靠分支同一几何（纵向留白 6），拖动条贴在卡片上沿外侧。
     final Rect dock = dockedPopupRect(
       screen: screen,
@@ -523,10 +554,17 @@ extension _VideoPortrait on _VideoFushiPageState {
         child: GestureDetector(
           key: const ValueKey<String>('video-portrait-lookup-handle'),
           behavior: HitTestBehavior.opaque,
-          onTap: () => _rebuild(() {
-            _portraitLookupExpanded = !_portraitLookupExpanded;
-            _portraitLookupDragHeight = null;
-          }),
+          onTap: live
+              ? () => _restLiveLookup(
+                  _liveLookupHeights(screen).afterTap(_liveLookupRest),
+                )
+              : () => _rebuild(() {
+                  _portraitLookupExpanded = !_portraitLookupExpanded;
+                  _portraitLookupDragHeight = null;
+                }),
+          onDoubleTap: live
+              ? () => _restLiveLookup(VideoLiveLookupRest.remembered, height: 0)
+              : null,
           onVerticalDragStart: (DragStartDetails _) =>
               _rebuild(() => _portraitLookupDragHeight = height),
           onVerticalDragUpdate: (DragUpdateDetails details) => _rebuild(
@@ -534,6 +572,13 @@ extension _VideoPortrait on _VideoFushiPageState {
                 (_portraitLookupDragHeight ?? height) - details.delta.dy,
           ),
           onVerticalDragEnd: (DragEndDetails details) {
+            if (live) {
+              _restLiveLookup(
+                VideoLiveLookupRest.remembered,
+                height: _portraitLookupSheetHeight(screen),
+              );
+              return;
+            }
             final double reserve = _portraitLookupTopReserve(screen);
             final double full = screen.height - reserve;
             final double half = screen.height / 2;

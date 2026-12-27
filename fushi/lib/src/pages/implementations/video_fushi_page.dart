@@ -3191,6 +3191,14 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   /// 竖屏查词卡拖动条拖动中的实时高度；null = 没在拖。
   double? _portraitLookupDragHeight;
 
+  /// Which height the card docked next to the live chat rests at. It has its own
+  /// heights, one of which the user sets: [VideoLiveLookupHeights].
+  VideoLiveLookupRest _liveLookupRest = VideoLiveLookupRest.remembered;
+
+  /// Whether the layout on screen is the portrait one of video and live chat
+  /// alone, as last built. The lookup overlay reads it outside of a build.
+  bool _portraitLiveLayout = false;
+
   /// 竖屏学习版式视频条下沿到屏顶的距离（版式 build 时记下；普通布局为 0）。查词卡
   /// 停靠几何在根 Overlay 的 layout 回调里读它，不在那里借本页 context 重算。
   double _portraitVideoBottom = 0;
@@ -13789,17 +13797,22 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
   }
 
   // 竖屏查词卡（拍板台 P9AS-fvjJh 设计图 C）：竖屏时查词卡从底部升起，收起半屏、
-  // 拉满到视频下沿，几何由 portrait.part.dart 给。
+  // 拉满到视频下沿，几何由 portrait.part.dart 给。旁边只有直播聊天时停不停靠听用户
+  // 自己的「底部停靠」开关。
   @override
-  bool get lookupHostForcesBottomDock => _portraitLookupDock;
+  bool get lookupHostForcesBottomDock => videoPortraitForcesLookupDock(
+    portrait: _portraitScreen,
+    liveLayout: _portraitLiveLayout,
+    dockPreferred: appModel.popupBottomDockedFor(lookupHostModule),
+  );
 
   @override
   double lookupHostDockedHeight(Size screen) =>
       _portraitLookupSheetHeight(screen);
 
   @override
-  double lookupHostDockTopReserve(Size screen) =>
-      _portraitLookupTopReserve(screen);
+  double lookupHostTopReserve(Size screen) =>
+      _portraitScreen ? _portraitLookupTopReserve(screen) : 0;
 
   /// TODO-158/BUG-219: 视频页持有「沉浸隐藏系统栏」所有权（移动端）。在 [initState]
   /// 显式设、在 [didChangeAppLifecycleState] 的 `resumed` 重申，让系统栏在视频期间

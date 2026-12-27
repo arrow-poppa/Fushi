@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show Size;
 
 import 'package:flutter/services.dart' show DeviceOrientation;
@@ -207,6 +208,73 @@ double videoPortraitLookupSheetHeight({
   final double half = screen.height / 2;
   final double height = expanded ? full : (half < full ? half : full);
   return height < 0 ? 0 : height;
+}
+
+/// Whether the lookup card of a [portrait] screen is docked at the bottom by the
+/// page itself, whatever the dock switch says. It is where there is a subtitle
+/// to keep clear of; next to a live chat alone ([liveLayout]) the user's own
+/// switch ([dockPreferred]) decides between that and a floating card.
+bool videoPortraitForcesLookupDock({
+  required bool portrait,
+  required bool liveLayout,
+  required bool dockPreferred,
+}) => portrait && (!liveLayout || dockPreferred);
+
+/// The least height a lookup card docked next to a live chat can be given.
+const double kVideoLiveLookupMinHeight = 160;
+
+/// Which height a lookup card docked next to a live chat rests at.
+enum VideoLiveLookupRest {
+  /// The one the user gave it, or half the screen as long as they gave none.
+  remembered,
+
+  /// All the way up to the video.
+  full,
+
+  /// Half the screen, when the remembered height is [full] already.
+  half,
+}
+
+/// The heights of a lookup card docked next to a live chat, on a [screen] whose
+/// video ends at [videoBottom]. [remembered] is the height the user left it at;
+/// 0 when they never did.
+final class VideoLiveLookupHeights {
+  VideoLiveLookupHeights({
+    required Size screen,
+    required double videoBottom,
+    required double remembered,
+  }) : full = math.max(0, screen.height - videoBottom),
+       _halfScreen = screen.height / 2,
+       _remembered = remembered;
+
+  /// The room there is: the card never covers the video.
+  final double full;
+  final double _halfScreen;
+  final double _remembered;
+
+  double get half => math.min(_halfScreen, full);
+
+  /// [height] as the card can have it. On a screen without room for the least
+  /// height, all the room there is.
+  double clamp(double height) =>
+      height.clamp(math.min(kVideoLiveLookupMinHeight, full), full).toDouble();
+
+  double at(VideoLiveLookupRest rest) => switch (rest) {
+    VideoLiveLookupRest.remembered =>
+      _remembered > 0 ? clamp(_remembered) : half,
+    VideoLiveLookupRest.full => full,
+    VideoLiveLookupRest.half => half,
+  };
+
+  bool _isFull(VideoLiveLookupRest rest) => at(rest) >= full - 1;
+
+  /// A tap on the handle takes the card up to the video, and from there back to
+  /// the remembered height, or to half the screen when that is no different.
+  VideoLiveLookupRest afterTap(VideoLiveLookupRest rest) => !_isFull(rest)
+      ? VideoLiveLookupRest.full
+      : _isFull(VideoLiveLookupRest.remembered)
+      ? VideoLiveLookupRest.half
+      : VideoLiveLookupRest.remembered;
 }
 
 /// 平板竖屏左右分栏时右侧页签面板的宽度。

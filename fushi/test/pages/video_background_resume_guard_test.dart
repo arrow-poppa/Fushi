@@ -17,6 +17,9 @@ const Map<String, String> kVideoConstructionSites = <String, String>{
   // and releases the native player as soon as the app leaves the foreground.
   'lib/src/media/video/twitch/twitch_inline_preview.dart':
       'Twitch feed preview',
+  // The overlay follows the app lifecycle itself, as the page does.
+  'lib/src/media/video/video_live_mini_player_host.dart':
+      'Live mini-player overlay',
 };
 
 /// 没有页面级生命周期接管、直接用 media_kit 自带那套的 [Video] 构造点：必须显式写成

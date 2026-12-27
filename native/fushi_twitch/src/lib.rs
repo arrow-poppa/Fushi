@@ -1815,7 +1815,8 @@ mod tests {
             .call(json!({"op": "configure", "clientId": "abc123", "allowLocalOverrides": true}));
         assert!(configured["data"].is_object(), "{configured}");
         let started = std::time::Instant::now();
-        let outcome = worker.call(json!({"op": "hls_fetch", "url": url, "timeoutMs": 600}));
+        let outcome =
+            worker.call(json!({"op": "hls_fetch", "url": url, "timeoutMs": 600, "generation": 0}));
         assert_eq!(outcome["error"], "timeout", "{outcome}");
         let waited = started.elapsed();
         assert!(waited >= ms(500), "{waited:?}");

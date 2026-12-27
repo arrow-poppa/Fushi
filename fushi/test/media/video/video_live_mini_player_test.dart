@@ -2,6 +2,7 @@
 // that it changes hands without being stopped or opened again.
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show DebugPrintCallback;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/anki/source_review_navigation.dart';

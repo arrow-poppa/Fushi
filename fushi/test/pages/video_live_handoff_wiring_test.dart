@@ -136,7 +136,10 @@ void main() {
   });
 
   test('back hands the stream over before it would end it', () {
-    final String back = methodBody(page, 'void _handleBackOrExit()');
+    final String back = methodBody(
+      page,
+      'Future<void> _handleBackOrExit() async',
+    );
     final List<int> order = <int>[
       for (final String step in <String>[
         'if (_dismissTopForegroundLayer()) return;',

@@ -365,7 +365,10 @@ void main() {
       expect(stream.reopenedOn, <NavigatorState>[navigator.currentState!]);
       expect(manager.isActive, isFalse);
       expect(stream.mpv.calls, isEmpty);
-      expect(_card.evaluate(), isEmpty);
+      expect(
+        find.descendant(of: _overlay, matching: find.byType(PhysicalModel)),
+        findsNothing,
+      );
     });
 
     testPlayer('end the stream', (WidgetTester tester) async {

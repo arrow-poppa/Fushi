@@ -4,7 +4,8 @@ import 'package:fushi/src/stats/study_cover_tracker.dart';
 
 /// 「播放页」路由登记：播放页把自己所在的路由登记进来，别的页面据此判断自己是不是被
 /// **播放页**盖住了（不是任意整页路由）。登记者（新增播放页照此加一个 [PlaybackRouteMark]）：
-/// - 视频：`VideoFushiPage`、`WebVideoFushiPage`；
+/// - 视频：`VideoFushiPage`、`WebVideoFushiPage`，以及 Twitch 官方播放器
+///   `TwitchEmbedPlayerPage`；
 /// - 有声书播放页：`ReaderLyricsPlayerOverlay`（歌词模式覆盖层，登记它所在的阅读器路由，
 ///   只在歌词模式挂着时算）；
 /// - 音乐播放页：`MusicLyricsPage`，以及 MV / 卡拉 OK 舞台 `MusicKaraokeStagePage`。
@@ -14,8 +15,14 @@ import 'package:fushi/src/stats/study_cover_tracker.dart';
 ///
 /// 起因 BUG-4084：浏览器开着 Netflix 首页时从别处打开视频，浏览页被视频页盖住，首页
 /// 预告片照样自动播。浏览页只在被播放页盖住时让网页停下（盖上设置页、标签网格等不停）。
+///
+/// 直播悬浮播放器（`VideoLiveMiniPlayerManager`）用同一份登记判「别的东西开始播了」：
+/// 它起来之后新登记的任何播放页都会让它让位。
 class PlaybackRouteMarks extends ChangeNotifier {
   final Set<Route<dynamic>> _routes = <Route<dynamic>>{};
+
+  /// 此刻登记着的播放页路由（快照）。
+  Set<Route<dynamic>> get marked => Set<Route<dynamic>>.of(_routes);
 
   /// [route] 是不是登记过的播放页路由。
   bool isPlayback(Route<dynamic> route) => _routes.contains(route);

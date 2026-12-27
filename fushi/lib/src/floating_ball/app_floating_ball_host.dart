@@ -502,7 +502,9 @@ class _AppFloatingBallHostState extends ConsumerState<AppFloatingBallHost>
       _pictureInPictureSub = AndroidPictureInPicture.modeChanges.listen((
         bool active,
       ) {
-        _inPictureInPicture = active;
+        // 小窗里整个 app 缩成一块画面，球会盖在上面：视频页靠场景藏球，悬浮的直播
+        // 小窗没有自己的场景，所以在这里统一藏。
+        setState(() => _inPictureInPicture = active);
         _pushSystemBallYield();
       });
     }
@@ -2047,6 +2049,7 @@ class _AppFloatingBallHostState extends ConsumerState<AppFloatingBallHost>
     _noteInAppBallHasButtons(buttons.isNotEmpty);
     if (!prefs.floatingBallInApp ||
         scene.hidesBall ||
+        _inPictureInPicture ||
         _capturing ||
         // 反馈截图走原生窗口快照（含 WebView）时球会被一起拍进去，先藏。
         feedbackWindowCaptureActive.value ||

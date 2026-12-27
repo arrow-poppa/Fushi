@@ -9,7 +9,8 @@
 ///   a failure at any point falls back to the thumbnail (for a clip, to the
 ///   official embed). A dead stream never leaves a black frame.
 /// * Pausing (another tab, a route on top, the app in the background) releases
-///   the native player at once.
+///   the native player at once. So does a live stream in the mini-player: the
+///   app decodes one video at a time.
 /// * The host never notifies during a build and never after it is disposed:
 ///   listeners hear about a change in a microtask.
 /// * Tests substitute [TwitchPreviewEngine], so no widget test loads libmpv.
@@ -19,6 +20,7 @@ import 'dart:async';
 
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
+import 'package:fushi/src/media/video/video_live_mini_player.dart';
 import 'package:fushi/src/media/video/video_mpv_config.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
@@ -147,8 +149,13 @@ class TwitchInlinePreviewHost extends ChangeNotifier {
     this.settle = const Duration(milliseconds: 320),
     this.loop = false,
     this.fit = BoxFit.cover,
+    VideoLiveMiniPlayerManager? miniPlayer,
   }) : _resolveSource = resolveSource,
-       _engineFactory = engineFactory ?? TwitchMediaKitPreviewEngine.new;
+       _engineFactory = engineFactory ?? TwitchMediaKitPreviewEngine.new,
+       _miniPlayer = miniPlayer ?? VideoLiveMiniPlayerManager.instance {
+    _miniPlayer.addListener(_onMiniPlayerChanged);
+    _suppressed = _miniPlayer.isActive;
+  }
 
   TwitchInlineSourceResolver? _resolveSource;
 
@@ -175,11 +182,13 @@ class TwitchInlinePreviewHost extends ChangeNotifier {
   final Duration settle;
   final bool loop;
   final BoxFit fit;
+  final VideoLiveMiniPlayerManager _miniPlayer;
 
   String? _wanted;
   String? _session;
   TwitchPreviewPhase _phase = TwitchPreviewPhase.idle;
   bool _paused = false;
+  bool _suppressed = false;
   bool _muted = true;
   bool _disposed = false;
   bool _notifyQueued = false;
@@ -192,6 +201,10 @@ class TwitchInlinePreviewHost extends ChangeNotifier {
   /// Whether this host can play anything natively at all.
   bool get canPlay => resolveSource != null;
   bool get muted => _muted;
+
+  /// Whether nothing plays here, in no player at all, because a live stream
+  /// plays in the mini-player.
+  bool get suppressed => _suppressed;
 
   TwitchPreviewPhase phaseOf(String key) =>
       key == _session ? _phase : TwitchPreviewPhase.idle;
@@ -216,6 +229,13 @@ class TwitchInlinePreviewHost extends ChangeNotifier {
     _reconcile();
   }
 
+  void _onMiniPlayerChanged() {
+    if (_disposed || _suppressed == _miniPlayer.isActive) return;
+    _suppressed = _miniPlayer.isActive;
+    _reconcile();
+    _changed();
+  }
+
   void setMuted(bool muted) {
     if (_muted == muted) return;
     _muted = muted;
@@ -228,7 +248,7 @@ class TwitchInlinePreviewHost extends ChangeNotifier {
 
   void _reconcile() {
     if (_disposed) return;
-    final String? target = _paused || !canPlay ? null : _wanted;
+    final String? target = _paused || _suppressed || !canPlay ? null : _wanted;
     if (target == _session) return;
     _release();
     _session = target;
@@ -324,6 +344,7 @@ class TwitchInlinePreviewHost extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _miniPlayer.removeListener(_onMiniPlayerChanged);
     _release();
     super.dispose();
   }

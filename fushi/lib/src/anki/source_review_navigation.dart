@@ -25,6 +25,8 @@ class ExternalMediaNavigation {
       (_isSourceReview?.call() ?? true) ? _returnToReading : null;
   Future<void> _navigation = Future<void>.value();
   Future<bool>? _closing;
+  Object? _detachedOwner;
+  void Function()? _closeDetached;
   String? get activeVideoUid => _videoUid?.call();
   String? get activeRemoteVideoId => _remoteVideoId?.call();
 
@@ -67,13 +69,30 @@ class ExternalMediaNavigation {
     _ownsRoute = null;
   }
 
+  /// Registers a player that has no page of its own (the live mini-player).
+  /// [closeActive] ends it with the active page. It is not that page: it takes
+  /// neither its place nor its identity, and it never keeps a link from opening.
+  void registerDetached(Object owner, void Function() close) {
+    _detachedOwner = owner;
+    _closeDetached = close;
+  }
+
+  void unregisterDetached(Object owner) {
+    if (!identical(_detachedOwner, owner)) return;
+    _detachedOwner = null;
+    _closeDetached = null;
+  }
+
   Future<bool> closeActive() async {
     final Future<bool>? pending = _closing;
     if (pending != null) return pending;
     final Future<bool> closing = _close?.call() ?? Future<bool>.value(true);
     _closing = closing;
     try {
-      return await closing;
+      final bool closed = await closing;
+      // A page that stays keeps the whole navigation from happening.
+      if (closed) _closeDetached?.call();
+      return closed;
     } finally {
       if (identical(_closing, closing)) _closing = null;
     }

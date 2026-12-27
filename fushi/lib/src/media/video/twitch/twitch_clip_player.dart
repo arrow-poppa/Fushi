@@ -62,7 +62,9 @@ class TwitchClipPlayerSurface extends StatelessWidget {
           );
         }
         final bool needsEmbed =
-            !host.canPlay || host.phaseOf(clip.id) == TwitchPreviewPhase.failed;
+            !host.suppressed &&
+            (!host.canPlay ||
+                host.phaseOf(clip.id) == TwitchPreviewPhase.failed);
         if (!needsEmbed) return thumbnail;
         final Uri? embedUri = twitchOfficialClipEmbedUri(
           clip.id,

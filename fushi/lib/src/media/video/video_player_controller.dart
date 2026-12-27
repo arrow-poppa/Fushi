@@ -518,6 +518,9 @@ class VideoPlayerController extends ChangeNotifier
   String? _mediaUri;
   Map<String, String> _mediaHttpHeaders = const <String, String>{};
 
+  /// The network address in play, as its source gave it; null for a local file.
+  String? get mediaUri => _mediaUri;
+
   /// 当前图形轨的逐句时间表；不在图形模式 / 两条来源都还没有句子时为空。
   List<AudioCue> get graphicSubtitleTimingCues =>
       _graphicSubtitleActive ? _graphicTimingCues : const <AudioCue>[];
@@ -6324,6 +6327,18 @@ class VideoPlayerController extends ChangeNotifier
     _streamOpenedAt = openedAt;
     if (_mediaHttpHeaders.isEmpty) return;
     await applyHttpHeaderFieldsToPlayer(player, _mediaHttpHeaders);
+  }
+
+  /// Goes on with the same live stream at a new address of it, [mediaUri], from
+  /// the live edge: what [reopenLiveEdge] does when the address in play no
+  /// longer works. For whoever plays a stream without a page to load it on.
+  Future<void> reopenLiveEdgeAt(
+    String mediaUri, {
+    Map<String, String> httpHeaderFields = const <String, String>{},
+  }) {
+    _mediaUri = mediaUri;
+    _mediaHttpHeaders = httpHeaderFields;
+    return reopenLiveEdge();
   }
 
   void _forgetLiveReopen() {

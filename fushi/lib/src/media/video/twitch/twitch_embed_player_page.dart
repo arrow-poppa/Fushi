@@ -16,6 +16,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:fushi/src/media/playback_route_marks.dart';
 import 'package:fushi/src/media/video/live_chat_lookup.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart'
@@ -239,6 +240,9 @@ class TwitchEmbedPlayerPage extends StatefulWidget {
 }
 
 class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
+  /// Lets whatever else plays see that this page does now.
+  final PlaybackRouteMark _playbackRouteMark = PlaybackRouteMark();
+
   /// The least height a chat stacked under the player is worth: a header, a few
   /// lines and the composer.
   static const double _minStackedChatHeight = 200;
@@ -266,6 +270,12 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _playbackRouteMark.attach(ModalRoute.of(context));
+  }
+
+  @override
   void didUpdateWidget(TwitchEmbedPlayerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.lookupClosed, widget.lookupClosed)) {
@@ -279,6 +289,7 @@ class _TwitchEmbedPlayerPageState extends State<TwitchEmbedPlayerPage> {
 
   @override
   void dispose() {
+    _playbackRouteMark.dispose();
     widget.lookupClosed?.removeListener(_onLookupClosed);
     widget.chat?.freeze(_chatHitTester, false);
     if (widget.ownsChat) {

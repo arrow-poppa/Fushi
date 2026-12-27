@@ -261,6 +261,7 @@ import 'package:fushi_engine/media/video/video_book_repository.dart';
 import 'package:fushi/src/pages/implementations/dictionary_popup_webview.dart';
 import 'package:fushi/src/pages/implementations/video_fushi_page.dart';
 import 'package:fushi/src/media/video/external_video_ingest.dart';
+import 'package:fushi/src/media/video/video_live_mini_player_host.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
@@ -3871,6 +3872,9 @@ class _FushiReaderAppState extends ConsumerState<FushiReaderApp>
                                       ),
                                     ),
                                   ),
+                                  // 离开视频页后继续播的直播小窗；没有在播时为空。
+                                  // 在悬浮球之下：球要始终点得到。
+                                  const VideoLiveMiniPlayerHost(),
                                   const AppFloatingBallHost(),
                                   const FloatingLyricLookupHost(),
                                   // galgame Hook 浮窗（native 窗口）跟随 app 主题。

@@ -47,7 +47,12 @@ bool _showsOverlay(Size screen, {required bool realtimeChat}) {
 
 /// The overlay over a stand-in video in the portrait layout. Returns the names
 /// of what was tapped, `video` for a tap that reached the player.
-Future<List<String>> _pump(WidgetTester tester, Size screen) async {
+Future<List<String>> _pump(
+  WidgetTester tester,
+  Size screen, {
+  bool stats = false,
+  String status = 'LIVE 12K viewers',
+}) async {
   tester.view.physicalSize = screen;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -84,11 +89,11 @@ Future<List<String>> _pump(WidgetTester tester, Size screen) async {
                       action('quality', Icons.high_quality),
                       action('settings', Icons.tune),
                     ],
+                    bottomActions: <VideoPortraitLiveAction>[
+                      if (stats) action('stats', Icons.info),
+                    ],
                     fullscreen: action('fullscreen', Icons.fullscreen),
-                    status: const Text(
-                      'LIVE 12K viewers',
-                      key: ValueKey<String>('status'),
-                    ),
+                    status: Text(status, key: const ValueKey<String>('status')),
                   ),
                 ],
               ),
@@ -146,6 +151,37 @@ void main() {
       expect(fullscreen.bottom, closeTo(strip.bottom - 4, 1));
       expect(status.left, closeTo(strip.left + 12, 1));
       expect(status.center.dy, closeTo(fullscreen.center.dy, 1));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final Size screen in _phones) {
+    testWidgets('the stats button sits beside rotation at ${screen.width}', (
+      WidgetTester tester,
+    ) async {
+      final List<String> taps = await _pump(
+        tester,
+        screen,
+        stats: true,
+        status: 'LIVE 1.2M viewers ' * 5,
+      );
+      final Rect strip = tester.getRect(_find('video'));
+      final Rect stats = tester.getRect(_find('stats'));
+      final Rect fullscreen = tester.getRect(_find('fullscreen'));
+      expect(stats.width, greaterThanOrEqualTo(48));
+      expect(stats.height, greaterThanOrEqualTo(48));
+      expect(stats.right, closeTo(fullscreen.left, 1));
+      expect(stats.center.dy, closeTo(fullscreen.center.dy, 1));
+      expect(fullscreen.right, closeTo(strip.right - 4, 1));
+      // However long the status is, it ends before the buttons.
+      expect(
+        tester.getRect(_find('status')).right,
+        lessThanOrEqualTo(stats.left),
+      );
+      await tester.tap(_find('stats'));
+      await tester.tap(_find('fullscreen'));
+      await tester.pumpAndSettle();
+      expect(taps, <String>['stats', 'fullscreen']);
       expect(tester.takeException(), isNull);
     });
   }

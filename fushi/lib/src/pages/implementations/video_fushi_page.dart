@@ -377,6 +377,8 @@ import 'package:fushi_twitch/fushi_twitch.dart'
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_chat_replay.dart';
+import 'package:fushi/src/media/video/video_live_stats.dart';
+import 'package:fushi/src/media/video/video_live_stats_overlay.dart';
 import 'package:fushi/src/media/video/video_resource_check.dart';
 import 'package:fushi/src/media/video/video_long_press_speed_badge.dart';
 import 'package:fushi/src/media/video/video_long_press_session_detector.dart';
@@ -558,6 +560,7 @@ import 'package:fushi/src/media/video/video_volume_overlays.dart';
 import 'package:fushi/src/media/video/video_speed_pref.dart';
 import 'package:fushi/src/media/video/video_volume_pref.dart';
 import 'package:fushi/src/diagnostics/video_diag_log.dart';
+import 'package:fushi/src/diagnostics/video_diag_stats.dart';
 import 'package:fushi/src/diagnostics/video_frame_timing_probe.dart';
 import 'package:fushi/src/lookup/lookup_match_measure.dart';
 import 'package:fushi/src/models/app_model.dart';
@@ -695,6 +698,7 @@ part 'video_fushi/controller_lookup.part.dart';
 part 'video_fushi/study_stats.part.dart';
 part 'video_fushi/portrait.part.dart';
 part 'video_fushi/live_chat.part.dart';
+part 'video_fushi/live_stats.part.dart';
 
 /// 一次「当前主字幕是不是对齐产物」检查：起跑时的代次 + 结果（见
 /// `_startPrimarySubtitleAlignmentCheck`）。
@@ -2937,6 +2941,15 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
 
   /// 聊天栏字符命中句柄（查词浮层 barrier 用，同 [_subtitleListHitTester]）。
   final VideoLiveChatHitTester _liveChatHitTester = VideoLiveChatHitTester();
+
+  /// Whether the user has the live statistics up (see live_stats.part.dart). A
+  /// notifier for the same reason as [_subtitleListVisible]; turning the screen
+  /// keeps it.
+  final ValueNotifier<bool> _liveVideoStatsVisible = ValueNotifier<bool>(false);
+  final VideoLiveStatsTracker _liveVideoStatsTracker = VideoLiveStatsTracker();
+
+  /// The player [_liveVideoStatsTracker] follows; null while nothing is live.
+  VideoPlayerController? _liveVideoStatsController;
 
   /// 聊天栏上正在查的词（消息 id + 字位区间）；只在查词浮层开着时显示。
   ({String messageId, int start, int count})? _liveChatLookupHighlight;
@@ -7892,6 +7905,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
       controller.addListener(_onRemoteDiscBufferingChanged);
     }
     _attachControllerChapterListener(controller);
+    _attachLiveVideoStats(controller);
     // 「跳转回退」旁听进度条落点（jump_history.part.dart）。
     _attachVideoJumpHistory(controller);
     // 标题先推给响应式 notifier，让全屏路由顶栏（不随页面 setState 重建）也跟上（BUG-120）。
@@ -8930,6 +8944,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     );
     _controller?.removeListener(_syncRemotePlaybackPausedState);
     _detachControllerChapterListener();
+    _detachLiveVideoStats();
     _controller?.setOnCompleted(null);
     unawaited(_clearWindowAspectRatioLock());
     // TODO-057: 退出播放器还原屏幕亮度——把进页快照写回（iOS 系统级亮度），未
@@ -8984,6 +8999,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
     _subtitleSearchRequests.dispose();
     _episodeListVisible.dispose();
     _liveChatVisible.dispose();
+    _liveVideoStatsVisible.dispose();
     _liveChatProbeSeq++;
     _liveChat?.dispose();
     _liveChat = null;
@@ -12434,11 +12450,19 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
             jumpContext: jumpContext,
           );
           final Widget? webHosting = _webHostingTopBarButton(desktop: desktop);
-          if (!_videoJumpToolbarShown && webHosting == null) return group;
+          final Widget? liveStats = _liveVideoStatsTopBarButton(
+            desktop: desktop,
+          );
+          if (!_videoJumpToolbarShown &&
+              webHosting == null &&
+              liveStats == null) {
+            return group;
+          }
           return Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               if (webHosting != null) webHosting,
+              if (liveStats != null) liveStats,
               if (_videoJumpToolbarShown)
                 _videoJumpHistoryTopBarGroup(jumpContext, desktop: desktop),
               Flexible(child: group),
@@ -15597,6 +15621,8 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
       // TODO-1158/1159：HLS master（多档码率）或 YouTube 流（懒解析多档）才给画质入口。
       if (_hasQualityMenu)
         item(Icons.high_quality, t.video_quality, _showQualityMenu),
+      if (_hasLiveVideoStats)
+        item(_liveVideoStatsIcon, TwitchText.liveStats, _toggleLiveVideoStats),
       const PopupMenuDivider(),
       // 截图 / 片段导出要 libmpv 帧或本地文件：网页档（硬件 DRM 画面）不给。
       if (!controller.isWebBackend) ...<PopupMenuEntry<VoidCallback>>[

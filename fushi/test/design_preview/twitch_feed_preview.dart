@@ -25,6 +25,8 @@ import 'package:fushi/src/media/video/video_apple_chrome.dart';
 import 'package:fushi/src/media/video/video_chrome_colors.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
+import 'package:fushi/src/media/video/video_live_stats.dart';
+import 'package:fushi/src/media/video/video_live_stats_overlay.dart';
 import 'package:fushi/src/media/video/video_orientation_policy.dart';
 import 'package:fushi/src/media/video/video_portrait_layout.dart';
 import 'package:fushi/src/media/video/video_portrait_live_overlay.dart';
@@ -517,6 +519,7 @@ Widget _portraitLiveScene(
   Key key,
   _PreviewChat chat, {
   required bool glass,
+  required bool stats,
 }) => _previewApp(
   brightness,
   key,
@@ -528,12 +531,35 @@ Widget _portraitLiveScene(
         fit: StackFit.expand,
         children: [
           TwitchThumbnail(source: (_, _) => _url(0, false)),
+          if (stats)
+            const VideoLiveStatsOverlay(
+              margin: VideoPortraitLiveOverlay.cardMargin,
+              view: VideoLiveStatsView(
+                quality: '1080p60 (source)',
+                width: 1920,
+                height: 1080,
+                framesPerSecond: 60,
+                bitrate: 6240000,
+                averageBitrate: 6110000,
+                bufferedSeconds: 4.2,
+                latencySeconds: 7.8,
+                decoderDroppedFrames: 0,
+                bufferEmpties: 1,
+                minutesWatched: 12,
+              ),
+            ),
           VideoPortraitLiveOverlay(
             apple: videoAppleChrome(context),
             back: _stripButton('Back', Icons.arrow_back),
             actions: [
               _stripButton('Quality', FushiIcons.highQuality),
               _stripButton('Player settings', Icons.tune),
+            ],
+            bottomActions: [
+              _stripButton(
+                TwitchText.liveStats,
+                FushiIcons.resolve(FushiIcons.info, filled: stats),
+              ),
             ],
             fullscreen: _stripButton('Fullscreen', FushiIcons.fullscreen),
             status: Row(
@@ -1028,10 +1054,12 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
   group('Twitch portrait live chat', () {
     setUpAll(_portraitFonts);
 
-    for (final (name, brightness, glass) in [
-      ('dark', Brightness.dark, false),
-      ('apple-dark', Brightness.dark, true),
-      ('light', Brightness.light, false),
+    for (final (name, brightness, glass, stats) in [
+      ('dark', Brightness.dark, false, false),
+      ('apple-dark', Brightness.dark, true, false),
+      ('light', Brightness.light, false, false),
+      ('dark-stats', Brightness.dark, false, true),
+      ('apple-dark-stats', Brightness.dark, true, true),
     ]) {
       testWidgets(name, (tester) async {
         tester.view.devicePixelRatio = 2;
@@ -1044,10 +1072,17 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
         const key = ValueKey('portrait-live-chat-capture');
         await _pumpSeeded(
           tester,
-          () => _portraitLiveScene(brightness, key, chat, glass: glass),
+          () => _portraitLiveScene(
+            brightness,
+            key,
+            chat,
+            glass: glass,
+            stats: stats,
+          ),
         );
         expect(find.text('LIVE'), findsOneWidget);
         expect(find.text('32K viewers'), findsOneWidget);
+        expect(find.text('HLS Latency'), stats ? findsOneWidget : findsNothing);
         expect(find.text(t.video_live_chat_input_hint), findsOneWidget);
         expect(find.textContaining('20:25', findRichText: true), findsWidgets);
         // More messages than fit, so no gap is left above the oldest one.

@@ -108,17 +108,22 @@ extension _VideoPortrait on _VideoFushiPageState {
       _portraitLiveChatOnlyNow &&
       _portraitLayoutKind(context) != VideoPortraitLayoutKind.none;
 
+  /// Whether the live layout draws its own controls on the video strip, which
+  /// it does where the player has no bars.
+  bool _showsPortraitLiveOverlay(BuildContext context) =>
+      _liveChat != null &&
+      videoPortraitShowsLiveOverlay(
+        kind: _portraitLayoutKind(context),
+        liveChatOnly: _portraitLiveChatOnlyNow,
+        playerDrawsBars: !_controlsDensity.showCenterTransport,
+      );
+
   /// The live layout's own controls on the video strip, shown and hidden with
   /// the player's controls like the centre play button beside them.
   Widget _buildPortraitLiveOverlay(VideoPlayerController controller) {
     final VideoControlsDensitySpec density = _controlsDensity;
     final VideoLiveChatController? chat = _liveChat;
-    if (chat == null ||
-        !videoPortraitShowsLiveOverlay(
-          kind: _portraitLayoutKind(context),
-          liveChatOnly: _portraitLiveChatOnlyNow,
-          playerDrawsBars: !density.showCenterTransport,
-        )) {
+    if (chat == null || !_showsPortraitLiveOverlay(context)) {
       return const SizedBox.shrink();
     }
     final int? viewers = chat.viewerCount;
@@ -156,37 +161,56 @@ extension _VideoPortrait on _VideoFushiPageState {
               duration: _videoControlsTransitionDuration,
               child: child!,
             ),
-        child: VideoPortraitLiveOverlay(
-          key: const ValueKey<String>('video-portrait-live-overlay'),
-          apple: _appleChrome,
-          status: status,
-          back: (
-            key: const ValueKey<String>('video-portrait-live-back'),
-            icon: _videoControlItemIcon(VideoControlItem.back),
-            tooltip: _videoControlItemTooltip(VideoControlItem.back),
-            onPressed: () => unawaited(_handleBackOrExit()),
-          ),
-          actions: <VideoPortraitLiveAction>[
-            if (_hasQualityMenu)
-              (
-                key: const ValueKey<String>('video-portrait-live-quality'),
-                icon: FushiIcons.highQuality,
-                tooltip: t.video_quality,
-                onPressed: _showQualityMenu,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _liveVideoStatsVisible,
+          builder: (BuildContext context, bool _, Widget? _) =>
+              VideoPortraitLiveOverlay(
+                key: const ValueKey<String>('video-portrait-live-overlay'),
+                apple: _appleChrome,
+                status: status,
+                back: (
+                  key: const ValueKey<String>('video-portrait-live-back'),
+                  icon: _videoControlItemIcon(VideoControlItem.back),
+                  tooltip: _videoControlItemTooltip(VideoControlItem.back),
+                  onPressed: () => unawaited(_handleBackOrExit()),
+                ),
+                actions: <VideoPortraitLiveAction>[
+                  if (_hasQualityMenu)
+                    (
+                      key: const ValueKey<String>(
+                        'video-portrait-live-quality',
+                      ),
+                      icon: FushiIcons.highQuality,
+                      tooltip: t.video_quality,
+                      onPressed: _showQualityMenu,
+                    ),
+                  (
+                    key: const ValueKey<String>('video-portrait-live-settings'),
+                    icon: _videoControlButtonIcon(VideoControlButton.settings),
+                    tooltip: _videoControlButtonTooltip(
+                      VideoControlButton.settings,
+                    ),
+                    onPressed: _showPlayerSettings,
+                  ),
+                ],
+                bottomActions: <VideoPortraitLiveAction>[
+                  if (_hasLiveVideoStats)
+                    (
+                      key: const ValueKey<String>('video-portrait-live-stats'),
+                      icon: _liveVideoStatsIcon,
+                      tooltip: TwitchText.liveStats,
+                      onPressed: _toggleLiveVideoStats,
+                    ),
+                ],
+                fullscreen: (
+                  key: const ValueKey<String>('video-portrait-live-fullscreen'),
+                  icon: _videoControlItemIcon(VideoControlItem.fullscreen),
+                  tooltip: _videoControlItemTooltip(
+                    VideoControlItem.fullscreen,
+                  ),
+                  onPressed: _openLandscapeFromLiveOverlay,
+                ),
               ),
-            (
-              key: const ValueKey<String>('video-portrait-live-settings'),
-              icon: _videoControlButtonIcon(VideoControlButton.settings),
-              tooltip: _videoControlButtonTooltip(VideoControlButton.settings),
-              onPressed: _showPlayerSettings,
-            ),
-          ],
-          fullscreen: (
-            key: const ValueKey<String>('video-portrait-live-fullscreen'),
-            icon: _videoControlItemIcon(VideoControlItem.fullscreen),
-            tooltip: _videoControlItemTooltip(VideoControlItem.fullscreen),
-            onPressed: _openLandscapeFromLiveOverlay,
-          ),
         ),
       ),
     );

@@ -206,6 +206,7 @@ abstract final class TwitchText {
   }
 
   static String viewers(String count) => '$count viewers';
+  static const String liveStats = 'Video stats';
   static String watchChannel(String name, String count) =>
       'Watch $name, $count viewers';
   static String openChannel(String name) => 'Open $name channel';

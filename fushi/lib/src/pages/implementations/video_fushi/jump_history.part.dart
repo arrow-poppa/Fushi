@@ -206,11 +206,12 @@ extension _VideoJumpBack on _VideoFushiPageState {
     }
   }
 
-  /// 顶栏「跳转记录」那组按钮与「⋯」菜单行要跟着重建的状态源。
+  /// 顶栏「跳转记录」那组按钮、直播统计开关与「⋯」菜单行要跟着重建的状态源。
   Listenable get _videoJumpToolbarListenable => Listenable.merge(<Listenable>[
     _videoJumpHistoryRevision,
     _videoJumpPrefs,
     _videoJumpAutoHide,
+    _liveVideoStatsVisible,
     _miniSurface,
     _immersiveLocked,
   ]);

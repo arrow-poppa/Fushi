@@ -152,6 +152,7 @@ extension _VideoAppleChrome on _VideoFushiPageState {
       builder: (BuildContext jumpContext, Widget? _) {
         final VideoBarEntry? jumpMenu = _videoJumpHistoryMenuEntry(jumpContext);
         final Widget? webHosting = _webHostingButton(desktop: desktop);
+        final Widget? liveStats = _liveVideoStatsButton(desktop: desktop);
         final List<VideoBarEntry> entries = <VideoBarEntry>[
           // 有条件出现的条目钉死（不参与收起）、带身份键：插在前面时后面的按钮
           // 不错位继承状态。
@@ -159,6 +160,11 @@ extension _VideoAppleChrome on _VideoFushiPageState {
             VideoBarEntry(
               slotKey: const ValueKey<String>('video_web_hosting_top_bar'),
               child: webHosting,
+            ),
+          if (liveStats != null)
+            VideoBarEntry(
+              slotKey: const ValueKey<String>('video_live_stats_top_bar'),
+              child: liveStats,
             ),
           for (final ({Key key, Widget button}) b in _videoJumpHistoryButtons(
             jumpContext,

@@ -14,8 +14,9 @@ typedef VideoPortraitLiveAction = ({
 
 /// The corners of the video strip in the live-only portrait layout: back at the
 /// top start, playback actions at the top end, the live status at the bottom
-/// start and rotation at the bottom end. Play / pause stays in the centre, drawn
-/// by the player's compact chrome, so nothing here covers it.
+/// start, and at the bottom end rotation with what goes beside it. Play / pause
+/// stays in the centre, drawn by the player's compact chrome, so nothing here
+/// covers it.
 ///
 /// The page shows and hides the whole overlay with the player's controls. Only
 /// the buttons take taps: a tap anywhere else reaches the player underneath.
@@ -26,6 +27,7 @@ class VideoPortraitLiveOverlay extends StatelessWidget {
     required this.fullscreen,
     required this.status,
     required this.apple,
+    this.bottomActions = const <VideoPortraitLiveAction>[],
     super.key,
   });
 
@@ -35,6 +37,9 @@ class VideoPortraitLiveOverlay extends StatelessWidget {
   final List<VideoPortraitLiveAction> actions;
   final VideoPortraitLiveAction fullscreen;
 
+  /// Bottom end before [fullscreen], in order.
+  final List<VideoPortraitLiveAction> bottomActions;
+
   /// The live badge and the viewer count. Not a button.
   final Widget status;
 
@@ -43,6 +48,11 @@ class VideoPortraitLiveOverlay extends StatelessWidget {
 
   /// Tap target of every button.
   static const double targetSize = 48;
+
+  /// What a card on the picture keeps free to show beside the back button and
+  /// above the live status.
+  static const EdgeInsetsDirectional cardMargin =
+      EdgeInsetsDirectional.fromSTEB(targetSize + 8, 8, 8, targetSize - 4);
 
   static const double _scrimHeight = 64;
 
@@ -126,7 +136,7 @@ class VideoPortraitLiveOverlay extends StatelessWidget {
               ),
               PositionedDirectional(
                 start: 12,
-                end: targetSize + 8,
+                end: targetSize * (bottomActions.length + 1) + 8,
                 bottom: 4,
                 height: targetSize,
                 // Text takes hits of its own, which would keep a tap here from
@@ -141,7 +151,14 @@ class VideoPortraitLiveOverlay extends StatelessWidget {
               PositionedDirectional(
                 bottom: 4,
                 end: 4,
-                child: _button(fullscreen),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    for (final VideoPortraitLiveAction action in bottomActions)
+                      _button(action),
+                    _button(fullscreen),
+                  ],
+                ),
               ),
             ],
           ),

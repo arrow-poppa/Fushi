@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:fushi/src/media/video/video_apple_chrome.dart';
 import 'package:fushi/src/media/video/video_chrome_colors.dart';
@@ -49,10 +51,19 @@ class VideoPortraitLiveOverlay extends StatelessWidget {
   /// Tap target of every button.
   static const double targetSize = 48;
 
-  /// What a card on the picture keeps free to show beside the back button and
-  /// above the live status.
-  static const EdgeInsetsDirectional cardMargin =
-      EdgeInsetsDirectional.fromSTEB(targetSize + 8, 8, 8, targetSize - 4);
+  /// What a card on the picture keeps free to touch none of the corners: the
+  /// back button at the start, the wider of the two button rows at the end, and
+  /// the live status below. [topActions] and [bottomActions] are how many
+  /// buttons go into [actions] and [VideoPortraitLiveOverlay.bottomActions].
+  static EdgeInsetsDirectional cardMarginFor({
+    required int topActions,
+    required int bottomActions,
+  }) => EdgeInsetsDirectional.fromSTEB(
+    targetSize + 8,
+    8,
+    targetSize * math.max(topActions, bottomActions + 1) + 8,
+    targetSize - 4,
+  );
 
   static const double _scrimHeight = 64;
 

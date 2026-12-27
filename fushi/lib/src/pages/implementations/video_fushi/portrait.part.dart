@@ -118,6 +118,36 @@ extension _VideoPortrait on _VideoFushiPageState {
         playerDrawsBars: !_controlsDensity.showCenterTransport,
       );
 
+  /// The buttons of the live layout at the top end of the strip.
+  List<VideoPortraitLiveAction> get _portraitLiveTopActions =>
+      <VideoPortraitLiveAction>[
+        if (_hasQualityMenu)
+          (
+            key: const ValueKey<String>('video-portrait-live-quality'),
+            icon: FushiIcons.highQuality,
+            tooltip: t.video_quality,
+            onPressed: _showQualityMenu,
+          ),
+        (
+          key: const ValueKey<String>('video-portrait-live-settings'),
+          icon: _videoControlButtonIcon(VideoControlButton.settings),
+          tooltip: _videoControlButtonTooltip(VideoControlButton.settings),
+          onPressed: _showPlayerSettings,
+        ),
+      ];
+
+  /// The buttons of the live layout beside rotation, at the bottom end.
+  List<VideoPortraitLiveAction> get _portraitLiveBottomActions =>
+      <VideoPortraitLiveAction>[
+        if (_hasLiveVideoStats)
+          (
+            key: const ValueKey<String>('video-portrait-live-stats'),
+            icon: _liveVideoStatsIcon,
+            tooltip: TwitchText.liveStats,
+            onPressed: _toggleLiveVideoStats,
+          ),
+      ];
+
   /// The live layout's own controls on the video strip, shown and hidden with
   /// the player's controls like the centre play button beside them.
   Widget _buildPortraitLiveOverlay(VideoPlayerController controller) {
@@ -174,34 +204,8 @@ extension _VideoPortrait on _VideoFushiPageState {
                   tooltip: _videoControlItemTooltip(VideoControlItem.back),
                   onPressed: () => unawaited(_handleBackOrExit()),
                 ),
-                actions: <VideoPortraitLiveAction>[
-                  if (_hasQualityMenu)
-                    (
-                      key: const ValueKey<String>(
-                        'video-portrait-live-quality',
-                      ),
-                      icon: FushiIcons.highQuality,
-                      tooltip: t.video_quality,
-                      onPressed: _showQualityMenu,
-                    ),
-                  (
-                    key: const ValueKey<String>('video-portrait-live-settings'),
-                    icon: _videoControlButtonIcon(VideoControlButton.settings),
-                    tooltip: _videoControlButtonTooltip(
-                      VideoControlButton.settings,
-                    ),
-                    onPressed: _showPlayerSettings,
-                  ),
-                ],
-                bottomActions: <VideoPortraitLiveAction>[
-                  if (_hasLiveVideoStats)
-                    (
-                      key: const ValueKey<String>('video-portrait-live-stats'),
-                      icon: _liveVideoStatsIcon,
-                      tooltip: TwitchText.liveStats,
-                      onPressed: _toggleLiveVideoStats,
-                    ),
-                ],
+                actions: _portraitLiveTopActions,
+                bottomActions: _portraitLiveBottomActions,
                 fullscreen: (
                   key: const ValueKey<String>('video-portrait-live-fullscreen'),
                   icon: _videoControlItemIcon(VideoControlItem.fullscreen),

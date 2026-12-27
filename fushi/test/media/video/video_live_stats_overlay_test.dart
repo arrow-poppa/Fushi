@@ -84,7 +84,10 @@ void main() {
         (
           'portrait strip',
           const Size(360, 202.5),
-          VideoPortraitLiveOverlay.cardMargin,
+          VideoPortraitLiveOverlay.cardMarginFor(
+            topActions: 2,
+            bottomActions: 1,
+          ),
         ),
         ('landscape phone', const Size(640, 360), const EdgeInsets.all(8)),
       ]) {

@@ -128,7 +128,10 @@ extension _VideoLiveStats on _VideoFushiPageState {
           } else if (besideCorners) {
             child = _liveVideoStatsCard(
               controller,
-              VideoPortraitLiveOverlay.cardMargin,
+              VideoPortraitLiveOverlay.cardMarginFor(
+                topActions: _portraitLiveTopActions.length,
+                bottomActions: _portraitLiveBottomActions.length,
+              ),
             );
           } else {
             child = Padding(

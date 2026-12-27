@@ -532,9 +532,13 @@ Widget _portraitLiveScene(
         children: [
           TwitchThumbnail(source: (_, _) => _url(0, false)),
           if (stats)
-            const VideoLiveStatsOverlay(
-              margin: VideoPortraitLiveOverlay.cardMargin,
-              view: VideoLiveStatsView(
+            VideoLiveStatsOverlay(
+              // Two buttons at the top end, the stats button at the bottom end.
+              margin: VideoPortraitLiveOverlay.cardMarginFor(
+                topActions: 2,
+                bottomActions: 1,
+              ),
+              view: const VideoLiveStatsView(
                 quality: '1080p60 (source)',
                 width: 1920,
                 height: 1080,

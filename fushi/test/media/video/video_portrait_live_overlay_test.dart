@@ -1,6 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:fushi/src/media/video/video_controls_density.dart';
+import 'package:fushi/src/media/video/video_live_stats.dart';
+import 'package:fushi/src/media/video/video_live_stats_overlay.dart';
 import 'package:fushi/src/media/video/video_orientation_policy.dart';
 import 'package:fushi/src/media/video/video_portrait_layout.dart';
 import 'package:fushi/src/media/video/video_portrait_live_overlay.dart';
@@ -51,6 +53,8 @@ Future<List<String>> _pump(
   WidgetTester tester,
   Size screen, {
   bool stats = false,
+  bool card = false,
+  bool quality = true,
   String status = 'LIVE 12K viewers',
 }) async {
   tester.view.physicalSize = screen;
@@ -63,6 +67,13 @@ Future<List<String>> _pump(
     tooltip: name,
     onPressed: () => taps.add(name),
   );
+  final List<VideoPortraitLiveAction> actions = <VideoPortraitLiveAction>[
+    if (quality) action('quality', Icons.high_quality),
+    action('settings', Icons.tune),
+  ];
+  final List<VideoPortraitLiveAction> bottomActions = <VideoPortraitLiveAction>[
+    if (stats) action('stats', Icons.info),
+  ];
   await tester.pumpWidget(
     MaterialApp(
       home: Builder(
@@ -82,16 +93,32 @@ Future<List<String>> _pump(
                     onTap: () => taps.add('video'),
                     child: const ColoredBox(color: Colors.black),
                   ),
+                  if (card)
+                    VideoLiveStatsOverlay(
+                      margin: VideoPortraitLiveOverlay.cardMarginFor(
+                        topActions: actions.length,
+                        bottomActions: bottomActions.length,
+                      ),
+                      view: const VideoLiveStatsView(
+                        quality: '1080p60 (source)',
+                        width: 1920,
+                        height: 1080,
+                        framesPerSecond: 60,
+                        bitrate: 6240000,
+                        averageBitrate: 6110000,
+                        bufferedSeconds: 4.2,
+                        latencySeconds: 7.8,
+                        decoderDroppedFrames: 10,
+                        outputDroppedFrames: 2,
+                        bufferEmpties: 1,
+                        minutesWatched: 12,
+                      ),
+                    ),
                   VideoPortraitLiveOverlay(
                     apple: false,
                     back: action('back', Icons.arrow_back),
-                    actions: <VideoPortraitLiveAction>[
-                      action('quality', Icons.high_quality),
-                      action('settings', Icons.tune),
-                    ],
-                    bottomActions: <VideoPortraitLiveAction>[
-                      if (stats) action('stats', Icons.info),
-                    ],
+                    actions: actions,
+                    bottomActions: bottomActions,
                     fullscreen: action('fullscreen', Icons.fullscreen),
                     status: Text(status, key: const ValueKey<String>('status')),
                   ),
@@ -184,6 +211,41 @@ void main() {
       expect(taps, <String>['stats', 'fullscreen']);
       expect(tester.takeException(), isNull);
     });
+  }
+
+  for (final Size screen in _phones) {
+    for (final bool quality in <bool>[true, false]) {
+      testWidgets('the stats card touches no corner at ${screen.width}, '
+          'quality button: $quality', (WidgetTester tester) async {
+        await _pump(tester, screen, stats: true, card: true, quality: quality);
+        final Rect card = tester.getRect(
+          find.descendant(
+            of: find.byType(VideoLiveStatsOverlay),
+            matching: find.byType(DecoratedBox),
+          ),
+        );
+        final Rect strip = tester.getRect(_find('video'));
+        expect(strip.contains(card.topLeft), isTrue);
+        expect(strip.contains(card.bottomRight), isTrue);
+        for (final String corner in <String>[
+          'back',
+          if (quality) 'quality',
+          'settings',
+          'status',
+          'stats',
+          'fullscreen',
+        ]) {
+          expect(
+            card.overlaps(tester.getRect(_find(corner))),
+            isFalse,
+            reason: corner,
+          );
+        }
+        // Scaled down to fit, but still a card to read.
+        expect(card.width, greaterThan(screen.width / 3));
+        expect(tester.takeException(), isNull);
+      });
+    }
   }
 
   testWidgets('only the buttons take taps from the player', (

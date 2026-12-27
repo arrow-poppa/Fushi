@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/utils/net/app_http_image.dart';
+import 'package:http/http.dart' as http;
 
 /// BUG-2450：磁盘缓存图片的文件服务层对 5xx / 连接错误退避重试。走真实 loopback HttpServer（`HttpOverrides` 置空，与
 /// app_http_image_proxy_test 同款装配）。
@@ -34,7 +35,15 @@ void main() {
       request.response.statusCode = status;
       request.response.headers.set('content-type', 'image/png');
       request.response.headers.set('cache-control', 'no-store');
-      if (status == 200) request.response.add(base64Decode(png));
+      if (status == 200) {
+        final Uint8List bytes = base64Decode(png);
+        // Otherwise the length is only known once the body has arrived.
+        if (request.uri.path.contains('sized')) {
+          request.response.contentLength = bytes.length;
+        }
+        request.response.add(bytes);
+        await request.response.flush();
+      }
       await request.response.close();
     });
   });
@@ -44,6 +53,8 @@ void main() {
     // 缓存文件，否则 Windows 上临时目录删不掉（errno 32）。
     await AppImageCacheManager().emptyCache();
     await AppImageCacheManager().dispose();
+    await AppImageCacheManager.chatEmotes().emptyCache();
+    await AppImageCacheManager.chatEmotes().dispose();
     await server.close(force: true);
     HttpOverrides.global = originalOverrides;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -110,4 +121,58 @@ void main() {
     expect(response.statusCode, 404);
     expect(requests, 1);
   });
+
+  test(
+    'a body over the limit fails, whether or not its length is announced',
+    () async {
+      final int length = base64Decode(png).length;
+      Future<int> load(String name, int? maxBytes) async {
+        final FileServiceResponse response = await AppImageFileService(
+          retryBackoff: const <Duration>[],
+          maxBytes: maxBytes,
+        ).get(url(name));
+        return response.content.fold<int>(
+          0,
+          (int sum, List<int> chunk) => sum + chunk.length,
+        );
+      }
+
+      for (final String name in <String>['sized', 'streamed']) {
+        expect(await load(name, null), length, reason: name);
+        expect(await load(name, length), length, reason: name);
+        await expectLater(
+          load(name, length - 1),
+          throwsA(isA<http.ClientException>()),
+          reason: name,
+        );
+      }
+    },
+  );
+
+  test(
+    'chat emotes have a store of their own and are asked for once',
+    () async {
+      final AppImageCacheManager emotes = AppImageCacheManager.chatEmotes();
+      expect(emotes, same(AppImageCacheManager.chatEmotes()));
+      expect(emotes, isNot(same(AppImageCacheManager())));
+      expect(
+        emotes.store.storeKey,
+        isNot(AppImageCacheManager().store.storeKey),
+      );
+      final String address = url('emote');
+      expect(await emotes.getFileFromCache(address), isNull);
+      final FileInfo file = await emotes.downloadFile(address);
+      expect(await file.file.readAsBytes(), base64Decode(png));
+      expect(await emotes.getFileFromCache(address), isNotNull);
+      expect(await AppImageCacheManager().getFileFromCache(address), isNull);
+
+      // A failure is the last word: no second try holds the line.
+      statuses.addAll(<int>[503, 200]);
+      await expectLater(
+        emotes.downloadFile(url('down')),
+        throwsA(isA<HttpExceptionWithStatus>()),
+      );
+      expect(requests, 2);
+    },
+  );
 }

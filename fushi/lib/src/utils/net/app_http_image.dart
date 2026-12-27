@@ -142,22 +142,35 @@ class AppCachedHttpImage extends CachedNetworkImageProvider {
 /// initialized」）。所以单例首次构造前可经 [debugRepositoryOverride] 注入仓库，
 /// 由测试装配（`test/flutter_test_config.dart`）统一换成与宿主无关的实现。
 class AppImageCacheManager extends CacheManager with ImageCacheManager {
-  AppImageCacheManager._(CacheInfoRepository? repo)
-    : super(
-        // Config 的 repo 形参不可空（缺省才走平台默认），所以按有无注入分两种构造。
-        repo == null
-            ? Config(
-                DefaultCacheManager.key,
-                fileService: AppImageFileService(),
-              )
-            : Config(
-                DefaultCacheManager.key,
-                repo: repo,
-                fileService: AppImageFileService(),
-              ),
-      );
+  AppImageCacheManager._(super.config);
+
+  /// [maxFiles] / [stalePeriod] 的缺省值就是库自己的缺省值。
+  static Config _config(
+    String key,
+    FileService fileService, {
+    int maxFiles = 200,
+    Duration stalePeriod = const Duration(days: 30),
+  }) {
+    final CacheInfoRepository? repo = debugRepositoryOverride?.call(key);
+    // Config 的 repo 形参不可空（缺省才走平台默认），所以按有无注入分两种构造。
+    return repo == null
+        ? Config(
+            key,
+            maxNrOfCacheObjects: maxFiles,
+            stalePeriod: stalePeriod,
+            fileService: fileService,
+          )
+        : Config(
+            key,
+            maxNrOfCacheObjects: maxFiles,
+            stalePeriod: stalePeriod,
+            repo: repo,
+            fileService: fileService,
+          );
+  }
 
   static AppImageCacheManager? _instance;
+  static AppImageCacheManager? _chatEmotes;
 
   /// 单例首次构造时用它造元数据仓库（入参为数据库名）；`null` = 库的平台默认。
   /// 只在测试装配里设置，且必须早于第一次 `AppImageCacheManager()`。
@@ -166,9 +179,31 @@ class AppImageCacheManager extends CacheManager with ImageCacheManager {
   debugRepositoryOverride;
 
   factory AppImageCacheManager() => _instance ??= AppImageCacheManager._(
-    debugRepositoryOverride?.call(DefaultCacheManager.key),
+    _config(DefaultCacheManager.key, AppImageFileService()),
   );
+
+  /// The pictures of chat emotes, in a store of their own: one evening of chat has
+  /// more of them than the shared store holds files, and would push out every cover.
+  /// They are small and worth little on their own, so a slow one is given up early
+  /// instead of holding one of the few downloads for a minute.
+  factory AppImageCacheManager.chatEmotes() =>
+      _chatEmotes ??= AppImageCacheManager._(
+        _config(
+          'fushiChatEmotes',
+          AppImageFileService(
+            retryBackoff: const <Duration>[],
+            headerTimeout: const Duration(seconds: 10),
+            idleTimeout: const Duration(seconds: 10),
+            maxBytes: kChatEmoteMaxBytes,
+          ),
+          maxFiles: 500,
+          stalePeriod: const Duration(days: 14),
+        ),
+      );
 }
+
+/// The largest emote file worth loading. The real ones stay well below 1 MB.
+const int kChatEmoteMaxBytes = 2 * 1024 * 1024;
 
 /// 磁盘缓存图片的首响应 / 正文空闲超时（BUG-2450）。
 ///
@@ -186,10 +221,19 @@ class AppImageFileService extends FileService {
   AppImageFileService({
     this.retryBackoff = kCoverFetchRetryBackoff,
     this.retryWait = retryWaitReal,
+    this.headerTimeout = kAppImageHeaderTimeout,
+    this.idleTimeout = kAppImageIdleTimeout,
+    this.maxBytes,
   });
 
   final List<Duration> retryBackoff;
   final RetryWait retryWait;
+  final Duration headerTimeout;
+  final Duration idleTimeout;
+
+  /// A body longer than this fails the download, as soon as that is known. Null: any
+  /// length.
+  final int? maxBytes;
 
   @override
   Future<FileServiceResponse> get(String url, {Map<String, String>? headers}) =>
@@ -215,7 +259,7 @@ class AppImageFileService extends FileService {
       for (int hop = 0; ; hop++) {
         request = http.Request('GET', current)..followRedirects = false;
         request.headers.addAll(currentHeaders);
-        response = await client.send(request).timeout(kAppImageHeaderTimeout);
+        response = await client.send(request).timeout(headerTimeout);
         final String? location = response.headers['location'];
         if (!isFollowableRedirectStatus(response.statusCode) ||
             location == null ||
@@ -247,13 +291,18 @@ class AppImageFileService extends FileService {
             uri: request.url,
           );
         }
+      } else if (_tooLong(response.contentLength ?? 0)) {
+        // Refused here no file is started for it.
+        await response.stream.listen(null).cancel();
+        throw http.ClientException('Image too large', request.url);
       }
       return HttpGetResponse(
         http.StreamedResponse(
           hasImage
               ? _closeAfter(
-                  response.stream.timeout(kAppImageIdleTimeout),
+                  response.stream.timeout(idleTimeout),
                   client,
+                  current,
                 )
               : const Stream<List<int>>.empty(),
           response.statusCode,
@@ -271,12 +320,22 @@ class AppImageFileService extends FileService {
     }
   }
 
+  bool _tooLong(int length) => maxBytes != null && length > maxBytes!;
+
   Stream<List<int>> _closeAfter(
     Stream<List<int>> bytes,
     http.Client client,
+    Uri uri,
   ) async* {
+    int length = 0;
     try {
-      yield* bytes;
+      await for (final List<int> chunk in bytes) {
+        length += chunk.length;
+        if (_tooLong(length)) {
+          throw http.ClientException('Image too large', uri);
+        }
+        yield chunk;
+      }
     } finally {
       client.close();
     }

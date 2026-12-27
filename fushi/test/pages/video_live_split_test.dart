@@ -54,6 +54,11 @@ void main() {
       final String whole = compactCode(page);
       expect(whole, contains('customFraction:_portraitStripFraction'));
       expect(whole, contains('stripFraction:_portraitStripFraction'));
+      // With the keyboard up only the layout knows.
+      expect(
+        whole,
+        contains('onVideoBottom:(doublebottom)=>_portraitVideoBottom=bottom'),
+      );
       // Only the layout of video and live chat alone has it.
       expect(
         body('double? get _portraitStripFraction'),

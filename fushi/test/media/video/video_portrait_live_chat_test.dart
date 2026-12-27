@@ -114,6 +114,9 @@ class _SplitHostState extends State<_SplitHost> {
   late double stored = widget.stored;
   double? drag;
 
+  /// Where the layout last said the video ends.
+  double? videoBottom;
+
   double? get fraction {
     final double value = drag ?? stored;
     return value > 0 ? value : null;
@@ -132,6 +135,7 @@ class _SplitHostState extends State<_SplitHost> {
       color: Colors.black,
     ),
     stripFraction: fraction,
+    onVideoBottom: (double bottom) => videoBottom = bottom,
     stripResize: VideoPortraitStripResize(
       onChanged: (double value) => setState(() => drag = value),
       onEnd: () => _end(drag),
@@ -279,6 +283,7 @@ void main() {
       expect(chatOf(tester).top, closeTo(natural + 116, 0.01));
       expect(tester.getRect(composer), writing);
       // Where the page stops the lookup card.
+      expect(host.videoBottom, closeTo(videoOf(tester).bottom, 0.01));
       expect(
         videoPortraitVideoBottom(
           kind: VideoPortraitLayoutKind.stacked,
@@ -349,10 +354,14 @@ void main() {
     ) async {
       final _SplitHostState host = await _pumpSplit(tester, stored: 0.6);
       final Rect before = videoOf(tester);
+      expect(host.videoBottom, closeTo(before.bottom, 0.01));
 
       tester.view.viewInsets = const FakeViewPadding(bottom: 300);
       await tester.pumpAndSettle();
       expect(videoOf(tester).height, lessThan(before.height));
+      // The lookup card can use the room this makes: the page does not go on
+      // with the height from before.
+      expect(host.videoBottom, closeTo(videoOf(tester).bottom, 0.01));
       expect(chatOf(tester).height, greaterThanOrEqualTo(160));
       expect(tester.getRect(composer).bottom, lessThanOrEqualTo(844 - 300));
       expect(tester.takeException(), isNull);
@@ -360,6 +369,7 @@ void main() {
       tester.view.viewInsets = FakeViewPadding.zero;
       await tester.pumpAndSettle();
       expect(videoOf(tester), before);
+      expect(host.videoBottom, closeTo(before.bottom, 0.01));
       expect(host.stored, 0.6);
     });
 

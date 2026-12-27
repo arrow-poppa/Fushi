@@ -68,7 +68,8 @@ class VideoPortraitStripResize {
 ///   右边页签面板。
 ///
 /// 只管几何与进场动效；内容全由页面层传入（视频 / 当前句 / 页签 / 工具栏），这里不碰
-/// 播放器。视频条高度与页面层算查词卡停靠位置用同一个 [videoPortraitVideoBottom]。
+/// 播放器。视频条高度与页面层算查词卡停靠位置用同一个 [videoPortraitVideoBottom]；键盘
+/// 弹出时用户拖高的视频条会让位，实际下沿由 [onVideoBottom] 报给页面。
 class VideoPortraitLayout extends StatelessWidget {
   const VideoPortraitLayout({
     required this.kind,
@@ -79,6 +80,7 @@ class VideoPortraitLayout extends StatelessWidget {
     this.videoAspectRatio,
     this.stripFraction,
     this.stripResize,
+    this.onVideoBottom,
     super.key,
   }) : assert(kind != VideoPortraitLayoutKind.none);
 
@@ -101,6 +103,12 @@ class VideoPortraitLayout extends StatelessWidget {
 
   /// Puts a handle between the video and the pane of the stacked layout.
   final VideoPortraitStripResize? stripResize;
+
+  /// Told where the video of the stacked layout ends, from the layout's own top,
+  /// each time it is laid out. With the keyboard up that can be higher than
+  /// [videoPortraitVideoBottom], which only knows the screen. It comes in the
+  /// middle of a layout: note it down, and rebuild nothing.
+  final ValueChanged<double>? onVideoBottom;
 
   /// 浮动工具栏占的高度（含上下留白），页签内容据此让位。
   static const double toolbarReserve = 76;
@@ -216,6 +224,7 @@ class VideoPortraitLayout extends StatelessWidget {
                 availableHeight: room,
                 height: height,
               );
+        onVideoBottom?.call(topInset + stripHeight);
         // No handle where it would take from a chat that is short of room as it
         // is. The user's own heights always leave enough, give or take the
         // rounding.

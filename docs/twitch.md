@@ -205,7 +205,7 @@ The chat server has several addresses, and a network can fail to reach one of th
 * **Video and chat, landscape.** The left edge of the chat sets its width (`video_live_chat_width`, 200 dp to 60 percent of the screen; 0 follows the screen). It holds for chat replays too. A video narrower than 480 dp shows the small-window controls, as next to a wide subtitle list.
 * **Lookup card, portrait phone.** With the video module's dock switch off it floats at the word with the usual corner grip, below the video. With it on it is docked, and its handle sets the height (`video_portrait_lookup_height`, 0 = half the screen); a tap switches between that and all the way up to the video.
 
-A double tap on a handle goes back to the default. The geometry is in `video_orientation_policy.dart`, so that the layout and the lookup card agree on where the video ends.
+A double tap on a handle goes back to the default. The geometry is in `video_orientation_policy.dart`, so that the layout and the lookup card agree on where the video ends; with the keyboard up, the layout reports the actual edge (`onVideoBottom`).
 
 #### Leaving a live stream
 

@@ -229,7 +229,8 @@ extension _VideoPortrait on _VideoFushiPageState {
 
   /// The fraction of the height the user gave the video of the live layout; null
   /// follows its shape. The layout and the lookup card's top edge
-  /// ([_VideoFushiPageState._portraitVideoBottom]) both go by this one.
+  /// ([_VideoFushiPageState._portraitVideoBottom]) both go by this one; what the
+  /// keyboard takes from it, the layout tells afterwards.
   double? get _portraitStripFraction {
     if (!_portraitLiveChatOnlyNow) return null;
     final double fraction =
@@ -325,6 +326,7 @@ extension _VideoPortrait on _VideoFushiPageState {
       videoAspectRatio: _videoAspectRatio,
       stripFraction: _portraitStripFraction,
       stripResize: chatOnly == null ? null : _portraitStripResize(chatOnly),
+      onVideoBottom: (double bottom) => _portraitVideoBottom = bottom,
       video: _webMode ? _wrapWebVideoSurface(video) : video,
       currentCue: chatOnly != null
           ? null

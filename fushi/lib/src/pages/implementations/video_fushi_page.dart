@@ -3202,6 +3202,7 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
 
   /// 竖屏学习版式视频条下沿到屏顶的距离（版式 build 时记下；普通布局为 0）。查词卡
   /// 停靠几何在根 Overlay 的 layout 回调里读它，不在那里借本页 context 重算。
+  /// 键盘弹出时拖高的视频条会让位：版式排版时再报一次实际下沿，覆盖 build 时的值。
   double _portraitVideoBottom = 0;
 
   /// The fraction the video of the portrait live layout takes while the handle

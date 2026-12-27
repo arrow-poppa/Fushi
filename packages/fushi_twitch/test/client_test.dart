@@ -157,6 +157,52 @@ void main() {
       expect(batch.items.last, isA<ChatNoticeItem>());
     });
 
+    test('channel emotes decode, and the channel wins over the global set', () {
+      final emotes = ChannelEmotes.fromJson({
+        'global': [
+          {
+            'id': 'g1',
+            'name': 'Clap',
+            'url': 'https://cdn.example/g1/2x.webp',
+            'width': 96,
+            'height': 32,
+            'animated': true,
+            'zeroWidth': false,
+            'provider': '7tv',
+          },
+          {'id': 'g2', 'name': 'Rain', 'zeroWidth': true},
+        ],
+        'channel': [
+          {'id': 'c1', 'name': 'Clap', 'url': 'https://cdn.example/c1/2x.webp'},
+          {'id': 'c2', 'name': 'clap'},
+        ],
+      });
+      final global = emotes.global.first;
+      expect(
+        [global.id, global.name, global.url, global.width, global.height],
+        ['g1', 'Clap', 'https://cdn.example/g1/2x.webp', 96, 32],
+      );
+      expect([global.animated, global.zeroWidth], [true, false]);
+      expect(global.provider, '7tv');
+      expect(emotes.global.last.zeroWidth, isTrue);
+      expect(emotes.global.last.width, isNull);
+      // Names are compared exactly, so "clap" is another emote.
+      expect(emotes.byName.map((name, emote) => MapEntry(name, emote.id)), {
+        'Clap': 'c1',
+        'Rain': 'g2',
+        'clap': 'c2',
+      });
+      expect(() => emotes.byName.clear(), throwsUnsupportedError);
+
+      for (final data in <Map<String, dynamic>>[
+        {},
+        {'global': null, 'channel': []},
+      ]) {
+        expect(ChannelEmotes.fromJson(data).byName, isEmpty);
+      }
+      expect(ChannelEmotes().byName, isEmpty);
+    });
+
     test('playback sources decode capabilities, variants and recovery', () {
       final source = ResolvedPlaybackSource.fromJson({
         'sourceUri': 'https://video.example/master.m3u8',
@@ -856,6 +902,67 @@ void main() {
         'blocked_by_filter',
       );
       expect(twitch.mock.count('GET /blocked/master.m3u8'), 0);
+    });
+
+    test('channel emotes are read once, signed in but unsigned', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(
+        twitch,
+        _Vault(),
+        options: {'7tvBaseUrl': '${twitch.base}/7tv'},
+      );
+      await _signIn(client);
+      Map<String, Object?> emote(String id, String name, String host) => {
+        'id': id,
+        'name': name,
+        'flags': 0,
+        'data': {
+          'flags': 256,
+          'animated': false,
+          'host': {
+            'url': host,
+            'files': [
+              {'name': '2x.webp', 'format': 'WEBP', 'width': 64, 'height': 64},
+            ],
+          },
+        },
+      };
+      twitch.mock.routes['GET /7tv/users/twitch/100'] = (seen, response) =>
+          _reply(response, 200, {
+            'emote_set': {
+              'emotes': [
+                emote('c1', 'Hat', '//cdn.7tv.app/emote/c1'),
+                emote('c2', 'Elsewhere', '//cdn.example/emote/c2'),
+              ],
+            },
+          });
+
+      // The global set is not served: that one stays empty and nothing fails.
+      for (var i = 0; i < 2; i++) {
+        final emotes = await client.channelEmotes('100');
+        expect(emotes.global, isEmpty);
+        expect(emotes.byName.keys, ['Hat']);
+        final hat = emotes.byName['Hat']!;
+        expect(hat.url, 'https://cdn.7tv.app/emote/c1/2x.webp');
+        expect(hat.zeroWidth, isTrue);
+      }
+      expect((await client.channelEmotes('200')).byName, isEmpty);
+      expect(twitch.mock.count('GET /7tv/users/twitch/100'), 1);
+      expect(twitch.mock.count('GET /7tv/emote-sets/global'), 1);
+      final asked = twitch.mock.seen.where(
+        (seen) => seen.uri.path.startsWith('/7tv/'),
+      );
+      expect(asked, hasLength(3));
+      for (final seen in asked) {
+        for (final name in ['authorization', 'client-id', 'cookie']) {
+          expect(seen.headers.containsKey(name), isFalse, reason: name);
+        }
+        expect(seen.uri.query, isEmpty);
+      }
+      expect(
+        (await _fails(client.channelEmotes('somechannel'))).code,
+        'invalid_request',
+      );
     });
 
     test('fixtures resolve without any network request', () async {

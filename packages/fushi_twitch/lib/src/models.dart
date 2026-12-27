@@ -1177,6 +1177,64 @@ final class ChatSession {
   final int generation;
 }
 
+/// An emote of a service other than Twitch. Twitch does not know it, so in a
+/// message it is an ordinary word: [name], matched exactly.
+final class ThirdPartyEmote {
+  const ThirdPartyEmote({
+    required this.id,
+    required this.name,
+    required this.url,
+    this.width,
+    this.height,
+    this.animated = false,
+    this.zeroWidth = false,
+    this.provider = '',
+  });
+
+  ThirdPartyEmote.fromJson(Map<String, dynamic> data)
+    : id = _s(data['id']),
+      name = _s(data['name']),
+      url = _s(data['url']),
+      width = _io(data['width']),
+      height = _io(data['height']),
+      animated = _b(data['animated']),
+      zeroWidth = _b(data['zeroWidth']),
+      provider = _s(data['provider']);
+  final String id, name, url;
+
+  /// The size of the picture at [url], when the service says it.
+  final int? width, height;
+  final bool animated;
+
+  /// Made to be drawn over the emote before it instead of beside it.
+  final bool zeroWidth;
+
+  /// The service it comes from, such as `7tv`.
+  final String provider;
+}
+
+/// The third-party emotes that work in one channel's chat.
+final class ChannelEmotes {
+  ChannelEmotes({
+    List<ThirdPartyEmote> global = const [],
+    List<ThirdPartyEmote> channel = const [],
+  }) : global = List.unmodifiable(global),
+       channel = List.unmodifiable(channel);
+
+  ChannelEmotes.fromJson(Map<String, dynamic> data)
+    : global = _list(data['global'], ThirdPartyEmote.fromJson),
+      channel = _list(data['channel'], ThirdPartyEmote.fromJson);
+
+  /// The ones every channel has, and the ones this channel chose.
+  final List<ThirdPartyEmote> global, channel;
+
+  /// Both by name. A channel's own emote takes a name over from the global one.
+  late final Map<String, ThirdPartyEmote> byName = Map.unmodifiable({
+    for (final emote in global) emote.name: emote,
+    for (final emote in channel) emote.name: emote,
+  });
+}
+
 final class ChatSessionMetrics {
   ChatSessionMetrics.fromJson(Map<String, dynamic> data)
     : queueDepth = _i(data['queueDepth']),

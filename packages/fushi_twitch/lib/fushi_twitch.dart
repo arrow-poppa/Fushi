@@ -1324,6 +1324,15 @@ interface class TwitchClient {
         _chatSession = null;
       });
 
+  /// The third-party emotes of a channel's chat. The service being away is an
+  /// empty (or the last known) set, not an error, and the core keeps what it
+  /// read, so asking again is cheap. Needs no sign-in and sends none.
+  Future<ChannelEmotes> channelEmotes(String broadcasterId) => _read(
+    'chat_emotes',
+    {'broadcasterId': broadcasterId},
+    ChannelEmotes.fromJson,
+  );
+
   Future<ChatSessionMetrics> chatMetrics() => _schedule(
     'chat_metrics',
     () async =>

@@ -13,10 +13,10 @@ library;
 import 'dart:async';
 
 import 'package:flutter/rendering.dart' show SliverConstraints;
-import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
 import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
+import 'package:fushi/src/media/video/twitch/twitch_recording_opener.dart';
 import 'package:fushi/src/media/video/twitch/twitch_stream_card.dart';
 import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
@@ -24,7 +24,6 @@ import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
 import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi/src/utils/components/fushi_hover_lift.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
-import 'package:fushi/src/utils/components/fushi_motion_tokens.dart';
 import 'package:fushi/src/utils/components/fushi_press_scale.dart';
 import 'package:fushi/src/utils/components/fushi_staggered_entrance.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_buttons.dart';
@@ -360,8 +359,7 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
     );
   }
 
-  /// Opens a video or clip: in Fushi's player when [direct] can, else in the
-  /// official embed, which says why and offers Retry. While this page's own
+  /// Opens a video or clip (see [openTwitchRecording]). While this page's own
   /// launch is asking Twitch, its other taps do nothing.
   Future<void> _openRecording({
     required String launchKey,
@@ -372,58 +370,21 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
     required String title,
   }) async {
     if (_asking) return;
-    bool retry = true;
-    while (retry && _onScreen) {
-      retry = false;
-      TwitchOfficialEmbedPlaybackPlan plan =
-          const TwitchOfficialEmbedPlaybackPlan();
-      if (direct != null) {
-        final TwitchRecordingOutcome? outcome;
-        _asking = true;
-        try {
-          outcome = await _launchGate.run(
-            launchKey,
-            direct,
-            wanted: () => _onScreen,
-          );
-        } finally {
-          _asking = false;
-        }
-        if (!mounted || !_onScreen || outcome is! TwitchRecordingEmbed) return;
-        plan = outcome.plan;
-      }
-      if (embedUri == null) {
-        await _openExternalUrl(externalUrl);
-        return;
-      }
-      final String? notice = plan.isFallback
-          ? TwitchText.fallbackNotice(
-              customEndpoint: false,
-              errorCode: plan.fallbackErrorCode,
-              httpStatus: plan.fallbackHttpStatus,
-              fromTwitch: true,
-              recording: true,
-            )
-          : null;
-      final bool? again = await Navigator.of(context).push<bool>(
-        adaptivePageRoute<bool>(
-          context: context,
-          builder: (BuildContext pageContext) => TwitchEmbedPlayerPage(
-            gate: widget.gate,
-            channel: channel,
-            title: title,
-            embedUriOverride: embedUri,
-            externalUriOverride: Uri.tryParse(externalUrl),
-            onOpenExternal: widget.onOpenExternal,
-            fallbackNotice: notice,
-            onRetry: plan.isFallback
-                ? () => Navigator.of(pageContext).pop(true)
-                : null,
-          ),
-        ),
-      );
-      retry = again == true;
-    }
+    await openTwitchRecording(
+      context,
+      launchKey: launchKey,
+      direct: direct,
+      embedUri: embedUri,
+      externalUrl: externalUrl,
+      channel: channel,
+      title: title,
+      onScreen: () => _onScreen,
+      onAsking: (bool asking) => _asking = asking,
+      openExternal: _openExternalUrl,
+      launchGate: _launchGate,
+      gate: widget.gate,
+      onOpenExternal: widget.onOpenExternal,
+    );
   }
 
   @override
@@ -582,7 +543,7 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
                   _LivePreviewCard(
                     stream: stream,
                     onPlay: () => _openLive(data, stream),
-                    busy: _TileBusy(
+                    busy: TwitchTileBusy(
                       gate: _launchGate,
                       target: twitchLiveLaunchKey(_channelLogin(data)),
                     ),
@@ -674,7 +635,7 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
                       vod: data.recentVideos[i],
                       palette: palette,
                       onTap: () => unawaited(_openVod(data.recentVideos[i])),
-                      busy: _TileBusy(
+                      busy: TwitchTileBusy(
                         gate: _launchGate,
                         target: twitchVodLaunchKey(data.recentVideos[i].id),
                       ),
@@ -713,7 +674,7 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
                       clip: clip,
                       palette: palette,
                       onTap: () => unawaited(_openClip(clip)),
-                      busy: _TileBusy(
+                      busy: TwitchTileBusy(
                         gate: _launchGate,
                         target: twitchClipLaunchKey(clip.id),
                       ),
@@ -935,7 +896,7 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
                 thumbnail: (_, _) => clip.thumbnailUrl,
                 palette: palette,
                 onTap: () => unawaited(_openClip(clip)),
-                busy: _TileBusy(
+                busy: TwitchTileBusy(
                   gate: _launchGate,
                   target: twitchClipLaunchKey(clip.id),
                 ),
@@ -1012,7 +973,7 @@ class _TwitchChannelPageState extends State<TwitchChannelPage> {
                 thumbnail: vod.thumbnail,
                 palette: palette,
                 onTap: () => unawaited(_openVod(vod)),
-                busy: _TileBusy(
+                busy: TwitchTileBusy(
                   gate: _launchGate,
                   target: twitchVodLaunchKey(vod.id),
                 ),
@@ -2170,32 +2131,6 @@ class _MediaListRow extends StatelessWidget {
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// A scrim and spinner over a tile's picture while its launch is asking Twitch.
-/// Content layer only, so it does not differ between the design systems.
-class _TileBusy extends StatelessWidget {
-  const _TileBusy({required this.gate, required this.target});
-
-  final TwitchLaunchGate gate;
-  final String target;
-
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder<String?>(
-      valueListenable: gate,
-      builder: (BuildContext context, String? _, Widget? _) => AnimatedSwitcher(
-        duration: fushiMotionDuration(context, FushiMotion.short),
-        child: gate.asking(target)
-            ? ColoredBox(
-                key: ValueKey<String>('twitch-tile-busy-$target'),
-                color: const Color(0x99000000),
-                child: Center(child: adaptiveIndicator(context: context)),
-              )
-            : const SizedBox.shrink(),
       ),
     );
   }

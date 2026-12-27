@@ -115,15 +115,14 @@ final class VideoLiveMiniPlayerLayout {
   /// The card in [corner], which is one of the four corner [Alignment]s.
   Rect at(Alignment corner) => corner.inscribe(card, bounds);
 
-  /// [from] moved by [delta], as far as [bounds] allow.
-  Rect moved(Rect from, Offset delta) {
-    final Offset to = from.topLeft + delta;
+  /// The card where the finger holds it, at [held], as far as [bounds] allow.
+  Rect within(Rect held) {
     // Never negative, which rounding could make it for a card that just fits.
     final double roomX = math.max(0.0, bounds.width - card.width);
     final double roomY = math.max(0.0, bounds.height - card.height);
     return Rect.fromLTWH(
-      bounds.left + (to.dx - bounds.left).clamp(0.0, roomX),
-      bounds.top + (to.dy - bounds.top).clamp(0.0, roomY),
+      bounds.left + (held.left - bounds.left).clamp(0.0, roomX),
+      bounds.top + (held.top - bounds.top).clamp(0.0, roomY),
       card.width,
       card.height,
     );
@@ -183,8 +182,9 @@ class _VideoLiveMiniPlayerOverlayState extends State<VideoLiveMiniPlayerOverlay>
 
   Alignment _corner = Alignment.bottomRight;
 
-  /// The card under the finger; null while it is in its corner.
-  Rect? _dragged;
+  /// Where the finger holds the card, which can be past the edge the card stops
+  /// at; null while it is in its corner.
+  Rect? _held;
 
   /// The window of the last build. Only a move inside one window is animated.
   Size? _window;
@@ -243,7 +243,7 @@ class _VideoLiveMiniPlayerOverlayState extends State<VideoLiveMiniPlayerOverlay>
     _backgroundAudio = null;
     _leftForeground = false;
     _pausedForBackground = false;
-    _dragged = null;
+    _held = null;
     _controlsTimer?.cancel();
     _controlsTimer = null;
     _session = session;
@@ -298,7 +298,7 @@ class _VideoLiveMiniPlayerOverlayState extends State<VideoLiveMiniPlayerOverlay>
     if (!mounted || _inPictureInPicture == active) return;
     setState(() {
       _inPictureInPicture = active;
-      _dragged = null;
+      _held = null;
     });
     // Closing the system's window stops the activity first, while the window
     // still counts as open, and only then reports that it is gone.
@@ -434,10 +434,13 @@ class _VideoLiveMiniPlayerOverlayState extends State<VideoLiveMiniPlayerOverlay>
       keyboardInset: MediaQuery.viewInsetsOf(context).bottom,
     );
     final bool fullBleed = _inPictureInPicture;
+    final Rect? held = _held;
     final Rect card = fullBleed
         ? Offset.zero & window
-        : _dragged ?? layout.at(_corner);
-    final bool glides = !fullBleed && _dragged == null && _window == window;
+        : held != null
+        ? layout.within(held)
+        : layout.at(_corner);
+    final bool glides = !fullBleed && held == null && _window == window;
     _window = window;
     return Stack(
       children: <Widget>[
@@ -461,27 +464,24 @@ class _VideoLiveMiniPlayerOverlayState extends State<VideoLiveMiniPlayerOverlay>
               onTap: fullBleed ? null : _toggleControls,
               onPanStart: fullBleed
                   ? null
-                  : (_) => setState(() => _dragged = card),
+                  : (_) => setState(() => _held = card),
               onPanUpdate: fullBleed
                   ? null
                   : (DragUpdateDetails details) => setState(
-                      () => _dragged = layout.moved(
-                        _dragged ?? card,
-                        details.delta,
-                      ),
+                      () => _held = (_held ?? card).shift(details.delta),
                     ),
               onPanEnd: fullBleed
                   ? null
                   : (DragEndDetails details) => setState(() {
                       _corner = layout.cornerFor(
-                        _dragged ?? card,
+                        layout.within(_held ?? card),
                         details.velocity.pixelsPerSecond,
                       );
-                      _dragged = null;
+                      _held = null;
                     }),
               onPanCancel: fullBleed
                   ? null
-                  : () => setState(() => _dragged = null),
+                  : () => setState(() => _held = null),
               child: Semantics(
                 container: true,
                 label: session.title,

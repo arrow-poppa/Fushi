@@ -375,6 +375,26 @@ void main() {
     expect(gone.held, 0);
   });
 
+  testWidgets('a wrong use of a codec fails the test and is not a lost emote', (
+    WidgetTester tester,
+  ) async {
+    final FakeEmoteServer server = FakeEmoteServer();
+    server.emotes[_url] = FakeEmote(await fakeEmoteFrames(tester, 2));
+    final LiveChatEmoteStore store = server.store(now: fakeEmoteTime(tester));
+    final LiveChatEmoteMount mount = store.mount(_url, height: 64);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    // Behind the back of the store, which asks for the next frame and catches what
+    // it gets.
+    server.codecs[_url]!.single.dispose();
+    await tester.pump(LiveChatEmoteClock.step * 3);
+    expect(tester.takeException(), isStateError);
+    expect(mount.image, isNotNull);
+    mount.dispose();
+    expect(tester.takeException(), isStateError);
+    store.didHaveMemoryPressure();
+  });
+
   testWidgets('an address that fails is told once and left alone a while', (
     WidgetTester tester,
   ) async {

@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/video_live_chat_emote_store.dart';
 
@@ -45,6 +45,13 @@ final class _FakeFrame implements ui.FrameInfo {
   final ui.Image image;
 }
 
+/// A codec that never fails by itself: an error in here is a mistake of the store or of
+/// the test. The store takes any error for a broken picture and goes on without it, so
+/// the test is told as well, and fails.
+///
+/// This is not done with `expect`. The store asks for frames while the test is inside
+/// of `pump`, and there `expect` throws whatever it is given ("Guarded function
+/// conflict"), which the store would take for a broken picture, too.
 final class FakeEmoteCodec implements ui.Codec {
   FakeEmoteCodec(this.emote);
 
@@ -66,22 +73,37 @@ final class FakeEmoteCodec implements ui.Codec {
 
   @override
   Future<ui.FrameInfo> getNextFrame() async {
-    expect(disposed, isFalse, reason: 'a frame of a codec that is gone');
-    expect(_busy, isFalse, reason: 'two frames at once');
-    _busy = true;
-    final ui.Image frame = emote.frames[decoded++ % frameCount];
-    await hold?.future;
-    _busy = false;
-    return _FakeFrame(emote.every, frame.clone());
+    try {
+      if (disposed) throw StateError('a frame of a codec that is gone');
+      if (_busy) throw StateError('two frames at once');
+      _busy = true;
+      final ui.Image frame = emote.frames[decoded++ % frameCount];
+      await hold?.future;
+      _busy = false;
+      return _FakeFrame(emote.every, frame.clone());
+    } on Object catch (error, stack) {
+      _tell(error, stack);
+      rethrow;
+    }
   }
 
   /// The engine never answers for a frame when its codec is disposed meanwhile.
   @override
   void dispose() {
-    expect(_busy, isFalse, reason: 'disposed while it decodes');
-    expect(disposed, isFalse, reason: 'disposed twice');
+    if (_busy) {
+      _tell(StateError('disposed while it decodes'), StackTrace.current);
+    }
+    if (disposed) _tell(StateError('disposed twice'), StackTrace.current);
     disposed = true;
   }
+
+  static void _tell(Object error, StackTrace stack) => FlutterError.reportError(
+    FlutterErrorDetails(
+      exception: error,
+      stack: stack,
+      library: 'fake chat emotes',
+    ),
+  );
 }
 
 /// Serves [emotes] to a [LiveChatEmoteStore] without network, disk or engine. An address
@@ -151,10 +173,11 @@ Future<List<ui.Image>> fakeEmoteFrames(
   int height = 32,
 }) async {
   final List<ui.Image>? frames = await tester.runAsync<List<ui.Image>>(
-    () => Future.wait<ui.Image>(<Future<ui.Image>>[
+    () async => <ui.Image>[
+      // One after the other: a second call while one is under way is refused.
       for (int i = 0; i < count; i++)
-        createTestImage(width: width, height: height, cache: false),
-    ]),
+        await createTestImage(width: width, height: height, cache: false),
+    ],
   );
   return frames!;
 }

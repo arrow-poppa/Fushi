@@ -58,7 +58,7 @@
 ### Selected Animated Media Engine (Approach A)
 
 1. **Rust Asset & Safety Layer (`fushi_twitch`, Phases 4–5)**: concurrent download deduplication, response size caps, magic-byte/dimension/frame-count validation (decompression-bomb protection), compressed byte cache, and canonical identity (`provider + asset_id + revision + format + requested_scale + animated_flag + content_hash`).
-2. **Flutter Incremental Decoding & Resource Sharing**: `ui.instantiateImageCodec(..., targetWidth:, targetHeight:)` decodes only the active frame at DPR-capped dimensions into `ui.Image`, stored in a ref-counted, byte-budgeted LRU `SharedAnimatedMediaCache` and driven by a single shared `AnimationScheduler` (enforcing preset FPS caps while preserving the animation's original total duration, pausing animations offscreen/in background, and reacting to platform memory pressure via `MemoryBudgetManager`).
+2. **Flutter Incremental Decoding & Resource Sharing**: `ui.instantiateImageCodec(..., targetWidth:, targetHeight:)` decodes only the active frame into `ui.Image` (at DPR-capped dimensions for still pictures; the engine ignores the target size for animated files, so their size is chosen by the address that is asked for), stored in a ref-counted, byte-budgeted LRU `SharedAnimatedMediaCache` and driven by a single shared `AnimationScheduler` (enforcing preset FPS caps while preserving the animation's original total duration, pausing animations offscreen/in background, and reacting to platform memory pressure via `MemoryBudgetManager`).
 
 ## 5. Authorization Boundary, Playback Sources, and Networking Ownership
 
@@ -155,13 +155,31 @@ The displayed window and frozen backlog are each bounded to 300 entries and 64,0
 
 #### Chat emotes
 
-Twitch's own emotes and 7TV's are drawn as pictures, moving ones included; badges, native GIFs, BTTV and FFZ are not (M3). The message stays the text it was sent as:
+Twitch's own emotes and those of 7TV, BTTV and FFZ are drawn as pictures, moving ones included; badges and native GIFs are not (M3). The message stays the text it was sent as:
 
-* `twitchChatRuns` cuts a message into runs whose text always joins to the message. The words of text fragments, and of nothing else (mentions, links and cheers are left alone), are looked for among the third-party emotes, case-sensitively and only as a whole word; the channel's own emote takes a name over from the global one. A zero-width emote after another emote, with only spaces between, is drawn over it and shares its run; anywhere else it is an emote like any other.
+* `twitchChatRuns` cuts a message into runs whose text always joins to the message. The words of text fragments, and of nothing else (mentions, links and cheers are left alone), are looked for among the third-party emotes, case-sensitively and only as a whole word, so an emote that Twitch marked as its own is never replaced. For one name the channel's emote comes before a global one, and then 7TV before BTTV before FFZ (`ChannelEmotes.byName`). A zero-width emote after another emote, with only spaces between, is drawn over it and shares its run; anywhere else it is an emote like any other.
 * In the paragraph a picture is one placeholder, `SubtitleTranscriptPicture`, that knows the text it stands for. `SubtitleTranscriptSpanMap` converts positions, read from the span that is drawn, so lookup, the highlight, selection and mining keep counting in the message. An emote is not looked up; a selection across it contains its name.
-* The room of a picture is known before it loads (1.6 times the text size high, as wide as its shape says, from half to three and a half times that height), so lines do not move. One that cannot be loaded is shown by its name again, and new messages try it again after a minute.
+* The room of a picture is known before it loads (1.6 times the text size high, as wide as its shape says, from half to four times that height), so lines do not move. One that cannot be loaded is shown by its name again, and new messages try it again after a minute.
 
-`chat_emotes` in the core (`emotes.rs`) reads the global and the channel's 7TV set (`https://7tv.io/v3/emote-sets/global`, `/users/twitch/{id}`) once the chat is joined. The requests carry no token, cookie or client id, only the public channel id; like any web request they show 7TV the device's address. They pass the request filter, and pictures only come from `https://cdn.7tv.app`, loaded through the app's proxy settings (`AppHttpImage`). The sets are kept for 30 minutes (global) and 10 minutes (channel, the last 32). An outage leaves the last known set, or none, and 7TV is not asked again for a minute; the chat asks when it is joined and when a lost connection is back. The endpoint can be changed with `7tvBaseUrl`.
+`chat_emotes` in the core (`emotes.rs`, one file per service in `emotes/`) reads the global and the channel's set of each service at the same time, once the chat is joined and when a lost connection is back:
+
+| Service | Sets | Pictures | Endpoint patch |
+|---|---|---|---|
+| 7TV v3 | `https://7tv.io/v3/emote-sets/global`, `/users/twitch/{id}` | `https://cdn.7tv.app` | `7tvBaseUrl` |
+| BTTV v3 | `https://api.betterttv.net/3/cached/emotes/global`, `/cached/users/twitch/{id}` | `https://cdn.betterttv.net` | `bttvBaseUrl` |
+| FFZ v1 | `https://api.frankerfacez.com/v1/set/global`, `/room/id/{id}` | `https://cdn.frankerfacez.com` | `ffzBaseUrl` |
+
+* The requests carry no token, cookie or client id, only the public channel id; like any web request they show the service the device's address. They pass the request filter, and a picture anywhere but on the service's own host is dropped with its emote.
+* Each set has its own cache: 30 minutes (global) and 10 minutes (channel, the last 32). An outage leaves the last known set of that service, or none, and it is not asked again for a minute; the other services are not affected.
+* Pictures are asked for at twice the size at most, never as AVIF. BTTV does not say which emotes are zero-width, so its few global ones are known by name. BTTV and FFZ words that only change the emote beside them (flip, rotate, wide) stay text.
+
+The pictures come from one `LiveChatEmoteStore`, whatever chat or service they belong to (`video_live_chat_emote_store.dart`):
+
+* An address on screen many times is loaded and decoded once. Files go through the app's proxy settings to a disk cache of their own (`AppImageCacheManager.chatEmotes()`), so that a busy chat does not push out covers. Six downloads and four decodes at a time; work for an emote that has left the screen before its turn is dropped.
+* A moving emote holds its first and its current frame, never all of them. `targetHeight` (32, 48, 64 or 96 pixels, from the text size and the screen) makes still pictures smaller; the engine ignores it for a file with more than one frame, so those keep the size they were asked for in, and anything over 512 x 512 pixels is refused.
+* One timer, `LiveChatEmoteClock`, moves all of them, at most 24 times a second and at the pace of each file. It is not set when nothing on screen moves, when the page is covered, when animations are turned off (the first frame stays) and while the app is not in front.
+* A new frame only paints the emote again; nothing is built or laid out. A list row is found again by its message when new ones arrive, so its emotes stay as they are.
+* First frames of emotes that left the screen are kept up to 8 MiB or 128 of them, and given back when the system is short of memory. With the video diagnostics on, `chat-emote-frames` in the periodic line counts the frames decoded.
 
 #### Live chat status
 
@@ -203,7 +221,7 @@ CI exercises the native dictionary, Flutter widgets, worker recovery and existin
    * **Policy ("Reuse first. Adapt second. Optimize third. Rewrite only when justified.")**: Use Frosty as the **primary functional, API-contract, and UX reference** for Milestones 2–3, implemented clean-room inside Fushi's Riverpod/`ChangeNotifier`, `material_ui`/`cupertino_ui`, and Milestone 1 Rust EventSub Core architecture. Preserve the Milestone 1 C ABI and EventSub backend intact — do not import MobX, Firebase, WebView chat/playback, or a duplicate Dart chat connection.
 2. **Frosty Component & Provider Audit (Inspected Files)**:
    * **7TV v3** (`lib/apis/seventv_api.dart`, `lib/models/emotes.dart`): `https://7tv.io/v3/emote-sets/global` and `/users/twitch/{id}`; filters out `AVIF` files (`format != 'AVIF'`) and detects zero-width overlays via `(flags & 256) == 256`. That is the bit of the emote's own `data.flags`; in `flags` of the set's entry it is bit `1`, and Fushi accepts either. A set of about 1,000 emotes is 2.4 MB of JSON, hence the 8 MiB body cap. Fushi adapts this with preset-adaptive `1x`/`2x`/`3x`/`4x` scale selection rather than always pulling `last`/highest.
-   * **BTTV v3** (`lib/apis/bttv_api.dart`): `https://api.betterttv.net/3/cached/emotes/global`, `/users/twitch/{id}` (`channelEmotes` + `sharedEmotes`), `/badges`, CDN `https://cdn.betterttv.net/emote/{id}/{1x|2x|3x}`, and `zeroWidthEmotes` overlay set.
+   * **BTTV v3** (`lib/apis/bttv_api.dart`): `https://api.betterttv.net/3/cached/emotes/global`, `/cached/users/twitch/{id}` (`channelEmotes` + `sharedEmotes`), `/badges`, CDN `https://cdn.betterttv.net/emote/{id}/{1x|2x|3x}`, and `zeroWidthEmotes` overlay set.
    * **FFZ v1** (`lib/apis/ffz_api.dart`): `https://api.frankerfacez.com/v1/set/global`, `/room/id/{id}` (custom mod/VIP badges + room emote set), `/badges/ids`, preferring `animated` URLs over static `urls`.
    * **Chat UX & Sync** (`lib/screens/channel/chat/chat.dart`, `chat_message.dart`, `chat_store.dart`, `chat_assets_store.dart`, `lib/models/irc.dart`): reverse-scan consecutive zero-width overlay stacking (`_processZeroWidthEmoteStack`), stationary pointer-hold freeze (`onMessageListPointerDown`/`Move`/`Up`) so long-press / Immersion Kit dictionary lookup never loses its target mid-press, applying chat delay only to displayable chat/moderation events while bypassing control/notice/rejection feedback, recent-emotes & emote-picker composition, and orphan cache cleanup (`CustomCacheManager.removeOrphanedCacheFiles`).
 3. **Frosty Image Caching vs. Shared Animation Runtime Ownership**:

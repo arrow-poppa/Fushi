@@ -182,6 +182,20 @@ void main() {
       );
     });
 
+    test('of Twitch are never replaced by another of that name', () {
+      final Map<String, ThirdPartyEmote> emotes = ChannelEmotes(
+        channel: <ThirdPartyEmote>[_emote('Kappa')],
+      ).byName;
+      final List<LiveChatRun> runs = twitchChatRuns(const <ChatFragment>[
+        _kappa,
+        TextChatFragment(' Kappa'),
+      ], emotes);
+      expect(runs.map(_shapeOf).join('|'), '<Kappa>| |<Kappa>');
+      expect(runs.first.emote!.url, _kappa.url);
+      // Twitch says which words are its own. This one it did not.
+      expect(runs.last.emote!.url, 'https://emotes.invalid/Kappa.webp');
+    });
+
     test('are never looked for in mentions, links and cheers', () {
       expect(
         _shape(const <ChatFragment>[

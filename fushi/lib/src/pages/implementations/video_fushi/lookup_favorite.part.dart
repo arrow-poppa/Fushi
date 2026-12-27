@@ -184,9 +184,16 @@ extension _VideoLookupFavorite on _VideoFushiPageState {
   /// 性能（弹窗弹出慢）：暂停是副作用，不该卡住弹窗推送。media_kit/libmpv 的
   /// pause() 在桌面有 IPC 往返延迟，原先 `await` 把第一次查词的弹窗整整推迟一个
   /// 暂停耗时。改为先置标记、fire-and-forget 暂停，弹窗立刻推。
+  /// 直播不暂停（[VideoFushiPage.shouldPauseVideoForLookup]）：标记保持 false，
+  /// 关浮层 / 副屏时因此也不会去「恢复」一个没停过的播放。
   void _pauseForLookup() {
     final VideoPlayerController? controller = _controller;
     if (controller == null) return;
+    if (!VideoFushiPage.shouldPauseVideoForLookup(
+      isLive: _mediaCapabilities?.isLive ?? false,
+    )) {
+      return;
+    }
     if (controller.isPlaying) {
       _pausedForLookup = true;
       unawaited(controller.pause());

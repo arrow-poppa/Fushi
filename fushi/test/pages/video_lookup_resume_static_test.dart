@@ -124,6 +124,39 @@ void main() {
     });
   });
 
+  group('shouldPauseVideoForLookup: a live stream keeps playing', () {
+    test('a recording, a clip or a local file pauses', () {
+      expect(VideoFushiPage.shouldPauseVideoForLookup(isLive: false), isTrue);
+    });
+
+    test('a live stream does not pause, so closing resumes nothing', () {
+      expect(VideoFushiPage.shouldPauseVideoForLookup(isLive: true), isFalse);
+      // The mark stays unset, and with it the resume after the popup.
+      expect(
+        VideoFushiPage.shouldResumeAfterLookupDismiss(
+          stackEmpty: true,
+          pausedForLookup: false,
+        ),
+        isFalse,
+      );
+    });
+
+    test('the one pause entry asks before it marks or pauses', () {
+      final String lookup = _functionSource(
+        readVideoFushiSource(),
+        'void _pauseForLookup() {',
+        'void _companionLookupClosed(',
+      );
+      final int asks = lookup.indexOf(
+        'VideoFushiPage.shouldPauseVideoForLookup(',
+      );
+      expect(asks, isNonNegative);
+      expect(lookup, contains('isLive: _mediaCapabilities?.isLive ?? false'));
+      expect(asks, lessThan(lookup.indexOf('_pausedForLookup = true')));
+      expect(asks, lessThan(lookup.indexOf('controller.pause()')));
+    });
+  });
+
   group('源码接线守卫', () {
     // TODO-590 batch13: `_lookupAt` 已搬进 lookup_favorite.part.dart，改读合并语料；
     // 其 end marker 由留主壳的 `_popNestedPopupAt` 改成同被搬走、在 part 里紧跟

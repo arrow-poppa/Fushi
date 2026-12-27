@@ -1584,6 +1584,15 @@ class VideoFushiPage extends ConsumerStatefulWidget {
   }) =>
       stackEmpty && pausedForLookup && !caretHoldsPause && !companionHoldsPause;
 
+  /// 查词时是否把正在播的视频停下来：录播 / 本地 / 片段停，直播不停。
+  ///
+  /// 直播停下来就落后了，而查的词多半来自聊天——消息由聊天栏自己冻结在原位
+  /// （[TwitchLiveChatController.freeze] 等），不需要画面陪着停。
+  /// 纯函数：[_VideoFushiPageState._pauseForLookup] 是页内浮层、选词光标与副屏
+  /// 查词页共同的唯一暂停入口，供单测直接验证。
+  @visibleForTesting
+  static bool shouldPauseVideoForLookup({required bool isLive}) => !isLive;
+
   /// BUG-2544：真进后台（`paused`）时是否由本页把播放暂停下来。
   ///
   /// [isPlaying] 是**暂停前那一刻**的播放态——它同时也是「回来要不要续播」的全部依据：

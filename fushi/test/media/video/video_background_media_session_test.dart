@@ -30,6 +30,13 @@ class _FakeTarget extends ChangeNotifier implements VideoMediaSessionTarget {
   }
 
   @override
+  Future<void> resume() async {
+    calls.add('resume');
+    isPlaying = true;
+    notifyListeners();
+  }
+
+  @override
   Future<void> pause() async {
     calls.add('pause');
     isPlaying = false;
@@ -269,6 +276,10 @@ void main() {
         AudioInterruptionEvent(false, AudioInterruptionType.pause),
       );
       expect(target.isPlaying, isTrue);
+      expect(target.calls, <String>[
+        'pause',
+        'resume',
+      ], reason: '自动续播不是用户按的播放：直播不该因此重开');
       focus.interruptionsCtrl.add(
         AudioInterruptionEvent(true, AudioInterruptionType.duck),
       );

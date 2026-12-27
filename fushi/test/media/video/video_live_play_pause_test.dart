@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/diagnostics/video_diag_stats.dart';
+import 'package:fushi/src/media/video/video_background_media_session.dart';
 import 'package:fushi/src/media/video/video_player_controller.dart';
 import 'package:fushi/src/sync/remote_video_client.dart';
 import 'package:media_kit/media_kit.dart';
@@ -208,9 +209,89 @@ void main() {
 
     test('resumes in place after a lookup', () async {
       attach();
+      controller.onResumeLive = () async =>
+          fail('asked for a new address after a lookup');
       expect(await controller.resumePlayback(), isTrue);
       expect(mpv.calls, <String>['play']);
       expect(controller.liveEdgeReopenRevision, 0);
+    });
+  });
+
+  // The play key of a headset or keyboard, the lock screen and the companion
+  // remote say play, not toggle.
+  group('an explicit play', () {
+    test('opens a paused live stream again at the edge', () async {
+      attach();
+      await controller.play();
+      expect(mpv.calls, <String>['open']);
+      expect(controller.liveEdgeReopenRevision, 1);
+    });
+
+    test('leaves an expiring address to the page', () async {
+      attach();
+      int asked = 0;
+      controller.onResumeLive = () async {
+        asked++;
+        return true;
+      };
+      await controller.play();
+      expect(asked, 1);
+      expect(mpv.calls, isEmpty);
+    });
+
+    test('together with the button opens the stream once', () async {
+      attach();
+      mpv.openGate = Completer<void>();
+      final Future<void> first = controller.play();
+      await controller.playOrPause();
+      await controller.play();
+      mpv.openGate!.complete();
+      await first;
+      expect(mpv.calls, <String>['open']);
+    });
+
+    test('does not reopen a live stream that is playing', () async {
+      attach();
+      mpv.emit(playing: true);
+      await controller.play();
+      expect(mpv.calls, isNot(contains('open')));
+      expect(controller.isPlaying, isTrue);
+      expect(controller.liveEdgeReopenRevision, 0);
+    });
+
+    test('on a recording goes on where it stopped', () async {
+      attach(media: const _Media(isLive: false));
+      await controller.play();
+      expect(mpv.calls, <String>['play']);
+      expect(controller.liveEdgeReopenRevision, 0);
+    });
+
+    test(
+      'from the lock screen goes to the edge, an ended call does not',
+      () async {
+        attach();
+        final VideoControllerMediaSessionTarget session =
+            VideoControllerMediaSessionTarget(
+              controller,
+              skipSeekSeconds: () => 5,
+            );
+        await session.resume();
+        expect(mpv.calls, <String>['play']);
+
+        await controller.pause();
+        await session.play();
+        expect(mpv.calls, <String>['play', 'pause', 'open']);
+      },
+    );
+
+    test('from the lock screen does not restart what ended', () async {
+      attach(media: null);
+      mpv.emit(completed: true);
+      await VideoControllerMediaSessionTarget(
+        controller,
+        skipSeekSeconds: () => 5,
+      ).play();
+      expect(mpv.calls, isEmpty);
     });
   });
 

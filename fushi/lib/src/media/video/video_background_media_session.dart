@@ -198,7 +198,7 @@ class VideoBackgroundMediaSession {
     }
     // 打断结束：只有系统表示可以恢复（暂时性打断，如来电挂断）才自动续播。
     if (event.type == AudioInterruptionType.pause && _resumeAfterInterruption) {
-      unawaited(target.play());
+      unawaited(target.resume());
     }
     _resumeAfterInterruption = false;
   }
@@ -310,7 +310,12 @@ abstract interface class VideoMediaSessionTarget implements Listenable {
   int get positionMs;
   int? get durationMs;
   double get speed;
+
+  /// 用户按了播放。
   Future<void> play();
+
+  /// 打断结束后替用户续播。
+  Future<void> resume();
   Future<void> pause();
   Future<void> seekMs(int positionMs);
   Future<void> seekRelativeMs(int deltaMs);
@@ -348,10 +353,16 @@ class VideoControllerMediaSessionTarget implements VideoMediaSessionTarget {
   @override
   double get speed => _controller.speed;
 
-  /// 锁屏 / 耳机的「播放」是续上暂停前那段：已自然播完时不从头重播（同
-  /// [VideoPlayerController.resumePlayback]）。
+  /// 锁屏 / 耳机的「播放」：直播回到直播边缘（[VideoPlayerController.play]），其余续上
+  /// 暂停前那段；已自然播完时不从头重播（同 [resume]）。
   @override
-  Future<void> play() => _controller.resumePlayback();
+  Future<void> play() async {
+    if (_controller.isAtNaturalEnd) return;
+    await _controller.play();
+  }
+
+  @override
+  Future<void> resume() => _controller.resumePlayback();
 
   @override
   Future<void> pause() => _controller.pause();

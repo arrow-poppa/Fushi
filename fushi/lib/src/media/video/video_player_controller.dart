@@ -559,8 +559,8 @@ class VideoPlayerController extends ChangeNotifier
   bool Function()? _subtitleEndHoldIsPlayingOverride;
   Future<void> Function(int positionMs)? _subtitleEndHoldSeekOverride;
 
-  /// 测试注入：[replayCue] 的起播出口（生产为 null，走真 [play]）。无 [_player] 的
-  /// 纯单测里 [play] 是 no-op，靠它断言「重播确实起播了」。
+  /// 测试注入：[replayCue] 的起播出口（生产为 null，走真 [_playInPlace]）。无 [_player]
+  /// 的纯单测里它是 no-op，靠这里断言「重播确实起播了」。
   Future<void> Function()? _replayPlayOverride;
 
   /// 「循环当前句」模式（Ix4j5SKUth）：开着时，**自然播放**越过当前句句尾就回到它的
@@ -6191,7 +6191,21 @@ class VideoPlayerController extends ChangeNotifier
   /// 这是**用户显式播放**（播放键 / 空格 / 遥控「播放」/「从这里继续观看」）：媒体已
   /// 自然播完时照常执行——media_kit 的 `play()` 在 `completed` 态会先 seek 回 0 再播，
   /// 那正是「播完再按播放 = 重看」的预期。本页替临时暂停续播走 [resumePlayback]。
+  ///
+  /// 暂停着的直播从直播边缘续播，与 [playOrPause] 同一条路（[_resumeLive]）；已在播时
+  /// 不重开（蓝牙重连会补发 PLAY）。
   Future<void> play() async {
+    final Player? player = _player;
+    if (player != null && _resumesAtLiveEdge && !player.state.playing) {
+      return _resumeLive(player);
+    }
+    return _playInPlace();
+  }
+
+  /// 从停下的地方接着播，直播也不例外：自动续播（[resumePlayback]），以及先跳到某处
+  /// 再起播的动作（[replayCue] / [playRangeMs] / [playFromCue]）——回到直播边缘会把那次
+  /// 跳转丢掉。
+  Future<void> _playInPlace() async {
     _notePlaybackIntent(true);
     await _player?.play();
   }
@@ -6215,7 +6229,7 @@ class VideoPlayerController extends ChangeNotifier
   /// 返回是否真的下发了播放。未 load 时 no-op 安全（返回 false）。
   Future<bool> resumePlayback() async {
     if (_player == null || isAtNaturalEnd) return false;
-    await play();
+    await _playInPlace();
     return true;
   }
 
@@ -6226,7 +6240,8 @@ class VideoPlayerController extends ChangeNotifier
   }
 
   /// The play/pause button, shortcut and tap. A live stream resumes at the live
-  /// edge ([_resumeLive]); everything else goes on where it stopped.
+  /// edge ([_resumeLive]), as with [play]; everything else goes on where it
+  /// stopped.
   Future<void> playOrPause() async {
     final Player? player = _player;
     if (player != null && _resumesAtLiveEdge) {
@@ -6259,7 +6274,7 @@ class VideoPlayerController extends ChangeNotifier
     _livePausedAt = null;
     if (pausedAt != null &&
         DateTime.now().difference(pausedAt) < _liveResumeInPlaceWindow) {
-      return play();
+      return _playInPlace();
     }
     _liveResumeLoadToken = loadToken;
     try {
@@ -6279,7 +6294,9 @@ class VideoPlayerController extends ChangeNotifier
   Future<void> reopenLiveEdge() async {
     final Player? player = _player;
     final String? mediaUri = _mediaUri;
-    if (player == null || mediaUri == null || _webBackend) return play();
+    if (player == null || mediaUri == null || _webBackend) {
+      return _playInPlace();
+    }
     final int loadToken = _loadToken;
     _notePlaybackIntent(true);
     _liveEdgeReopenRevision++;
@@ -7393,7 +7410,7 @@ class VideoPlayerController extends ChangeNotifier
     // 但没有可挂 hold 的下标，退化成「跳过去接着播」，不静默假装能停。
     // 两条分支共用同一个起播出口——分头调 play 会让退化路径绕开测试注入、也埋下
     // 「以后只改一处」的隐患。
-    await (_replayPlayOverride ?? play).call();
+    await (_replayPlayOverride ?? _playInPlace).call();
   }
 
   /// 测试可见：当前一次性「只播这一句就停」目标下标（[_oneShotHoldCueIndex]）。
@@ -7420,7 +7437,7 @@ class VideoPlayerController extends ChangeNotifier
     final RangePlayback playback = RangePlayback();
     _oneShotHoldUntilMs = endMs;
     _playRange = playback;
-    await (_replayPlayOverride ?? play).call();
+    await (_replayPlayOverride ?? _playInPlace).call();
     return playback;
   }
 
@@ -7564,7 +7581,7 @@ class VideoPlayerController extends ChangeNotifier
   /// 不挂「播到句尾就停」的一次性 hold，播完照常往下走。
   Future<void> playFromCue(AudioCue cue) async {
     await skipToCue(cue);
-    await (_replayPlayOverride ?? play).call();
+    await (_replayPlayOverride ?? _playInPlace).call();
   }
 
   /// 「重播上一句」：按 [skipToPrevCue] 的判据定位上一句，跳到其起点并起播

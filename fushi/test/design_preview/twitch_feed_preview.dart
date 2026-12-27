@@ -16,6 +16,7 @@ import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
 import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart'
     show TwitchPlayerChannelHeader;
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_following_tab.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_tab.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
@@ -919,8 +920,9 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
                                     child: oldCard(streams[i]),
                                   ),
                                 )
-                              : TwitchLiveList(
-                                  fetch: (_) async => TwitchPage(streams, null),
+                              : TwitchFollowingView(
+                                  fetchStreams: (_) async =>
+                                      TwitchPage(streams, null),
                                   fetchUsers: (ids) async => [
                                     for (final id in ids)
                                       TwitchUser.fromJson({

@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_following_tab.dart';
 import 'package:fushi/src/media/video/twitch/twitch_language_picker.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
@@ -87,8 +88,8 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: TwitchLiveList(
-            fetch: (_) async => TwitchPage(
+          body: TwitchFollowingView(
+            fetchStreams: (_) async => TwitchPage(
               List.generate(
                 100,
                 (i) => TwitchStream.fromJson({
@@ -271,7 +272,7 @@ void main() {
                 child: NotificationListener<ScrollNotification>(
                   onNotification: chrome.handleScrollNotification,
                   child: Builder(
-                    builder: (BuildContext context) => TwitchLiveList(
+                    builder: (BuildContext context) => TwitchFollowingView(
                       headerSlivers: <Widget>[
                         SliverToBoxAdapter(
                           child: SizedBox(
@@ -286,7 +287,7 @@ void main() {
                           ),
                         ),
                       ],
-                      fetch: (_) async => TwitchPage<TwitchStream>(
+                      fetchStreams: (_) async => TwitchPage<TwitchStream>(
                         List<TwitchStream>.generate(
                           25,
                           (int i) => TwitchStream.fromJson(<String, Object?>{
@@ -523,17 +524,17 @@ void main() {
   });
 
   testWidgets(
-    'Following filters locally across pages while retaining cursor on empty pages',
+    'Following filters by language and goes on past a page it empties',
     (WidgetTester tester) async {
       const List<String> langs = <String>['pt'];
       final List<String?> cursors = <String?>[];
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: TwitchLiveList(
-              fetch: (String? cursor) async {
+            body: TwitchFollowingView(
+              fetchStreams: (String? cursor) async {
                 cursors.add(cursor);
-                final TwitchPage<TwitchStream> raw = cursor == null
+                return cursor == null
                     ? TwitchPage<TwitchStream>(<TwitchStream>[
                         TwitchStream.fromJson(<String, Object?>{
                           'userId': '1',
@@ -552,16 +553,9 @@ void main() {
                           'language': 'pt',
                         }),
                       ], null);
-                return TwitchPage<TwitchStream>(
-                  raw.items
-                      .where(
-                        (TwitchStream s) =>
-                            twitchLanguageAllowed(langs, s.language),
-                      )
-                      .toList(),
-                  raw.cursor,
-                );
               },
+              showStream: (TwitchStream s) =>
+                  twitchLanguageAllowed(langs, s.language),
               fetchUsers: (_) async => const <TwitchUser>[],
               onPlay: (_, _) {},
               onProfile: (_) {},
@@ -571,16 +565,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Page 1 had no Portuguese streams, yet pagination cursor is retained.
-      expect(cursors, <String?>[null]);
-      expect(find.text('EnglishStream'), findsNothing);
-      expect(find.text('No matches on this page.'), findsOneWidget);
-      expect(find.text('More'), findsOneWidget);
-
-      await tester.tap(find.text('More'));
-      await tester.pumpAndSettle();
-
+      // Page 1 has no Portuguese stream, and page 2 is read without asking.
       expect(cursors, <String?>[null, 'page-2']);
+      expect(find.text('EnglishStream'), findsNothing);
       expect(find.text('BrasilStream'), findsOneWidget);
     },
   );

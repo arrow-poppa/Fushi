@@ -191,6 +191,35 @@ abstract final class TwitchText {
       'Could not load the channels you follow.';
   static const String offlineLabel = 'OFFLINE';
 
+  // ── following tab ────────────────────────────────────────────────────────
+
+  static const String continueWatchingTitle = 'Continue Watching';
+  static const String followedChannelsTitle = 'Followed Channels';
+  static const String followingEmpty = 'You do not follow any channels yet.';
+  static const String channelOffline = 'Offline';
+  static const String channelLive = 'Live';
+
+  /// How long ago something was published: `10 hours ago`.
+  static String timeAgo(Duration elapsed) {
+    String ago(int count, String unit) =>
+        '$count $unit${count == 1 ? '' : 's'} ago';
+    if (elapsed.inHours < 1) {
+      return ago(elapsed.inMinutes.clamp(1, 59), 'minute');
+    }
+    if (elapsed.inDays < 1) return ago(elapsed.inHours, 'hour');
+    if (elapsed.inDays < 30) return ago(elapsed.inDays, 'day');
+    if (elapsed.inDays < 365) return ago(elapsed.inDays ~/ 30, 'month');
+    return ago(elapsed.inDays ~/ 365, 'year');
+  }
+
+  /// What a Continue Watching card reads out.
+  static String playVideo(String title, String channel, String detail) => [
+    'Play $title',
+    if (channel.isNotEmpty) channel,
+    if (detail.isNotEmpty) detail,
+  ].join(', ');
+  static String watchedShare(int percent) => '$percent% watched';
+
   /// The second line of an offline channel's card: `OFFLINE | <stream title>`.
   static String offlineTitle(String title) =>
       title.isEmpty ? offlineLabel : '$offlineLabel | $title';

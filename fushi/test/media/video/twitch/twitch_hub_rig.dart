@@ -25,7 +25,18 @@ const TwitchAuthState kStoredSession = TwitchAuthState(
   scopes: <String>['user:read:follows'],
 );
 
-final class _RigDatabase extends Fake implements FushiDatabase {}
+final class _RigDatabase extends Fake implements FushiDatabase {
+  _RigDatabase(this.rows);
+
+  final Map<String, String> rows;
+
+  @override
+  Future<Map<String, String>> getPrefsByPrefix(String prefix) async =>
+      <String, String>{
+        for (final MapEntry<String, String> row in rows.entries)
+          if (row.key.startsWith(prefix)) row.key: row.value,
+      };
+}
 
 final class _MemoryVault implements TwitchVault {
   String? value;
@@ -71,7 +82,11 @@ final class HubRig {
   /// The preferences as the app database would hold them.
   final Map<String, String> storedPrefs;
   final TwitchClient Function(String, TwitchEventTransport)? _make;
-  final FushiDatabase database = _RigDatabase();
+
+  /// The rows of the app database the Twitch tab reads itself: where the user
+  /// stopped in the videos they played.
+  final Map<String, String> databaseRows = <String, String>{};
+  late final FushiDatabase database = _RigDatabase(databaseRows);
   Completer<void>? _startGate;
   String? _failStart;
 

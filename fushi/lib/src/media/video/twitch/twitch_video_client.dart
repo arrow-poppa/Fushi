@@ -148,7 +148,7 @@ final class TwitchVideoClient
     String? Function(ResolvedPlaybackSource source)? noticeFor,
   }) : this._(
          kind: kind,
-         id: 'twitch:${kind.name}:$mediaId',
+         id: recordingId(kind, mediaId),
          title: title,
          thumbnail: thumbnail,
          latencyProfile: latencyProfile,
@@ -186,6 +186,11 @@ final class TwitchVideoClient
   /// The id of the live stream of [channel], as [info] carries it.
   static String liveId(String channel) =>
       'twitch:live:${channel.trim().toLowerCase()}';
+
+  /// The id of a video or a clip, as [info] carries it: where the user stopped
+  /// is saved under it.
+  static String recordingId(TwitchVideoKind kind, String mediaId) =>
+      'twitch:${kind.name}:$mediaId';
 
   final TwitchVideoKind kind;
   final RemoteVideoInfo info;

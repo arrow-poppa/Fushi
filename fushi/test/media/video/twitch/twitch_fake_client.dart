@@ -11,7 +11,9 @@ import 'package:fushi_twitch/fushi_twitch.dart';
 /// Records every command the hub sends, in order, as `initialize`,
 /// `resolvers:<endpoint count>`, `filter`, `direct:<on|off>`, `provider:<on|off>`,
 /// `resolve:<resolver>`, `web_session_link`, `web_session_clear`,
-/// `chat_join:<channel>`, `chat_leave` and `dispose`.
+/// `chat_join:<channel>`, `chat_leave` and `dispose`, and what the Following tab
+/// asks for: `followed_streams:<first>`, `followed_channels:<first>`,
+/// `recent_archives:<ids>` and `videos:<ids>`.
 final class FakeHubClient extends Fake implements TwitchClient {
   FakeHubClient({TwitchAuthState restored = const TwitchAuthState()})
     : _restored = restored;
@@ -265,6 +267,58 @@ final class FakeHubClient extends Fake implements TwitchClient {
   Future<List<TwitchFollowedCarouselItem>> followedCarousel({
     int first = 12,
   }) async => const <TwitchFollowedCarouselItem>[];
+
+  /// What the Following tab is given; nothing unless a test fills it in.
+  List<TwitchStream> followedLive = const <TwitchStream>[];
+  List<TwitchFollowedChannel> followed = const <TwitchFollowedChannel>[];
+  List<TwitchVod> archives = const <TwitchVod>[];
+  List<TwitchVod> recordings = const <TwitchVod>[];
+
+  @override
+  Future<TwitchPage<TwitchStream>> followedStreams({
+    int first = 20,
+    String? cursor,
+  }) async {
+    _record('followed_streams:$first');
+    return TwitchPage<TwitchStream>(followedLive, null);
+  }
+
+  @override
+  Future<TwitchPage<TwitchFollowedChannel>> followedChannels({
+    int first = 20,
+    String? cursor,
+  }) async {
+    _record('followed_channels:$first');
+    return TwitchPage<TwitchFollowedChannel>(followed, null);
+  }
+
+  @override
+  Future<List<TwitchVod>> recentArchives(
+    List<String> userIds, {
+    int perChannel = 1,
+  }) async {
+    _record('recent_archives:${userIds.join(',')}');
+    return archives;
+  }
+
+  @override
+  Future<TwitchPage<TwitchVod>> videos({
+    List<String> ids = const <String>[],
+    String? userId,
+    String? gameId,
+    int first = 20,
+    String? cursor,
+    String? type,
+    String? sort,
+    String? period,
+    String? language,
+  }) async {
+    _record('videos:${ids.join(',')}');
+    return TwitchPage<TwitchVod>(<TwitchVod>[
+      for (final TwitchVod vod in recordings)
+        if (ids.contains(vod.id)) vod,
+    ], null);
+  }
 
   @override
   Future<TwitchPage<TwitchStream>> streams({

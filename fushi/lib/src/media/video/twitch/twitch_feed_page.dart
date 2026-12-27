@@ -4,6 +4,7 @@ import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
 import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_feed_loading.dart';
+import 'package:fushi/src/media/video/twitch/twitch_following_tab.dart';
 import 'package:fushi/src/media/video/twitch/twitch_gate.dart';
 import 'package:fushi/src/media/video/twitch/twitch_language_picker.dart';
 import 'package:fushi/src/media/video/twitch/twitch_languages.dart';
@@ -12,6 +13,7 @@ import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart'
 import 'package:fushi/src/media/video/twitch/twitch_live_tab.dart';
 import 'package:fushi/src/media/video/twitch/twitch_playback_launcher.dart';
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart';
+import 'package:fushi/src/media/video/twitch/twitch_recording_opener.dart';
 import 'package:fushi/src/media/video/twitch/twitch_session_hub.dart';
 import 'package:fushi/src/media/video/twitch/twitch_settings_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_sign_in_panel.dart';
@@ -20,6 +22,7 @@ import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart'
     show TwitchVideoKind, isValidTwitchPlaybackSource;
+import 'package:fushi/src/media/video/twitch/twitch_watch_positions.dart';
 import 'package:fushi/src/utils/adaptive/adaptive_widgets.dart';
 import 'package:fushi/src/utils/components/fushi_floating_chrome.dart';
 import 'package:fushi/src/utils/components/fushi_material_components.dart';
@@ -31,6 +34,7 @@ import 'package:fushi/src/utils/fushi_icons.dart';
 import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 typedef TwitchPlay =
     Future<void> Function(
@@ -452,6 +456,7 @@ class _TwitchFeedPageState extends State<TwitchFeedPage>
 
   Widget _catalog(TwitchClient client) => _Catalog(
     key: ObjectKey(client),
+    database: widget.database,
     hub: _hub,
     client: client,
     active: _active,
@@ -727,6 +732,7 @@ class TwitchFeedTabs extends StatelessWidget {
 class _Catalog extends StatefulWidget {
   const _Catalog({
     super.key,
+    required this.database,
     required this.hub,
     required this.client,
     required this.active,
@@ -738,6 +744,7 @@ class _Catalog extends StatefulWidget {
     required this.updateLanguages,
     required this.error,
   });
+  final FushiDatabase database;
   final TwitchSessionHub hub;
   final TwitchClient client;
   final bool active;
@@ -776,6 +783,30 @@ class _CatalogState extends State<_Catalog> {
         ),
       ),
     );
+  }
+
+  void _openVod(TwitchVod vod) {
+    final Future<TwitchRecordingOutcome> Function(BuildContext, TwitchVod)?
+    direct = _vodHook(widget.onPlayRecording, widget.client);
+    unawaited(
+      openTwitchRecording(
+        context,
+        launchKey: twitchVodLaunchKey(vod.id),
+        direct: direct == null ? null : () => direct(context, vod),
+        embedUri: twitchOfficialVodEmbedUri(vod.id),
+        externalUrl: vod.url,
+        channel: vod.userLogin,
+        title: vod.title.isNotEmpty ? vod.title : vod.userName,
+        onScreen: () => mounted,
+        openExternal: _openExternal,
+        launchGate: twitchLaunchGate,
+      ),
+    );
+  }
+
+  static Future<void> _openExternal(String url) async {
+    final Uri? uri = twitchExternalUri(url);
+    if (uri != null) await launchUrl(uri, mode: LaunchMode.externalApplication);
   }
 
   Future<void> _openLanguagePicker() async {
@@ -1042,26 +1073,30 @@ class _CatalogState extends State<_Catalog> {
             widget.onPlay(context, s.userLogin, s, u),
         onProfile: _profile,
       ),
-      null => TwitchLiveList(
+      null => TwitchFollowingView(
         key: key,
+        active: active,
         headerSlivers: headerSlivers,
+        // The largest page: a followed channel that is live must be known as
+        // live, and is then left out of the offline ones.
+        fetchStreams: (String? cursor) =>
+            client.followedStreams(first: 100, cursor: cursor),
+        showStream: (TwitchStream s) =>
+            twitchLanguageAllowed(langs, s.language),
         fetchUsers: (List<String> ids) => client.users(ids: ids),
-        fetch: (String? cursor) async {
-          final TwitchPage<TwitchStream> page = await client.followedStreams(
-            cursor: cursor,
-          );
-          return TwitchPage<TwitchStream>(
-            page.items
-                .where(
-                  (TwitchStream s) => twitchLanguageAllowed(langs, s.language),
-                )
-                .toList(),
-            page.cursor,
-          );
-        },
+        fetchChannels: (String? cursor) =>
+            client.followedChannels(first: 40, cursor: cursor),
+        // Two of each: the newest one of a live channel is the broadcast that
+        // is still going on.
+        fetchArchives: (List<String> userIds) =>
+            client.recentArchives(userIds, perChannel: 2),
+        fetchVideos: (List<String> ids) async =>
+            (await client.videos(ids: ids)).items,
+        readPositions: () => readTwitchWatchPositions(widget.database),
+        onOpenVideo: _openVod,
         onPlay: (TwitchStream s, TwitchUser? u) =>
             widget.onPlay(context, s.userLogin, s, u),
-        onProfile: (TwitchStream s) => _profile(s.userLogin),
+        onProfile: _profile,
       ),
       _FeedAction.games || _FeedAction.findGames => _Paged<TwitchCategory>(
         key: key,
@@ -1103,72 +1138,6 @@ class _CatalogState extends State<_Catalog> {
   }
 }
 
-/// The stream listing carries channel IDs but no avatars. Load profiles in
-/// one batch per page without delaying the rows or changing their geometry.
-class TwitchLiveList extends StatefulWidget {
-  const TwitchLiveList({
-    super.key,
-    required this.fetch,
-    required this.fetchUsers,
-    required this.onPlay,
-    required this.onProfile,
-    this.headerSlivers = const <Widget>[],
-  });
-  final Future<TwitchPage<TwitchStream>> Function(String? cursor) fetch;
-  final Future<List<TwitchUser>> Function(List<String> ids) fetchUsers;
-
-  /// [profile] is the channel's user, or null while it has not arrived.
-  final void Function(TwitchStream stream, TwitchUser? profile) onPlay;
-  final ValueChanged<TwitchStream> onProfile;
-  final List<Widget> headerSlivers;
-
-  @override
-  State<TwitchLiveList> createState() => _TwitchLiveListState();
-}
-
-class _TwitchLiveListState extends State<TwitchLiveList> {
-  final Map<String, TwitchUser> _profiles = {};
-
-  Future<TwitchPage<TwitchStream>> _fetch(String? cursor) async {
-    final page = await widget.fetch(cursor);
-    if (mounted) {
-      final ids = page.items
-          .map((s) => s.userId)
-          .where((id) => id.isNotEmpty && !_profiles.containsKey(id))
-          .toSet();
-      if (ids.isNotEmpty) unawaited(_loadProfiles(ids.toList()));
-    }
-    return page;
-  }
-
-  Future<void> _loadProfiles(List<String> ids) async {
-    try {
-      final users = await widget.fetchUsers(ids);
-      if (!mounted || users.isEmpty) return;
-      setState(() {
-        for (final user in users) {
-          _profiles[user.id] = user;
-        }
-      });
-    } on TwitchException {
-      // Keep initials when the optional profile request fails.
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => _Paged<TwitchStream>(
-    live: true,
-    headerSlivers: widget.headerSlivers,
-    fetch: _fetch,
-    item: (TwitchStream s) => TwitchStreamCard(
-      stream: s,
-      profile: _profiles[s.userId],
-      onPlay: () => widget.onPlay(s, _profiles[s.userId]),
-      onProfile: () => widget.onProfile(s),
-    ),
-  );
-}
-
 /// A query change replaces this state. Late responses cannot populate another
 /// language, category, account or search. Paging only follows a user request.
 class _Paged<T> extends StatefulWidget {
@@ -1176,13 +1145,11 @@ class _Paged<T> extends StatefulWidget {
     super.key,
     required this.fetch,
     required this.item,
-    this.live = false,
     this.headerSlivers = const <Widget>[],
     this.horizontalPadding = 0,
   });
   final Future<TwitchPage<T>> Function(String? cursor) fetch;
   final Widget Function(T item) item;
-  final bool live;
   final List<Widget> headerSlivers;
   final double horizontalPadding;
   @override
@@ -1228,7 +1195,7 @@ class _PagedState<T> extends State<_Paged<T>> {
           SliverPadding(
             padding: EdgeInsets.fromLTRB(
               widget.horizontalPadding,
-              widget.live ? 0 : 8,
+              8,
               widget.horizontalPadding,
               100,
             ),
@@ -1259,9 +1226,7 @@ class _PagedState<T> extends State<_Paged<T>> {
                 return FushiStaggeredEntrance(
                   index: offset,
                   child: Padding(
-                    padding: widget.live
-                        ? EdgeInsets.zero
-                        : const EdgeInsets.fromLTRB(4, 0, 4, 14),
+                    padding: const EdgeInsets.fromLTRB(4, 0, 4, 14),
                     child: widget.item(_items[offset]),
                   ),
                 );

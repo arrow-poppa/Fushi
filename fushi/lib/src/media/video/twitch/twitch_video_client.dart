@@ -69,6 +69,11 @@ RemoteVideoLiveTimingHint? _liveTimingOf(
   );
 }
 
+/// Reads one playlist; `FushiTwitch.fetchPlaylist` in the app. [timeout] ends
+/// the request itself, not only the wait for it.
+typedef TwitchPlaylistProbe =
+    Future<HlsPlaylistInfo> Function(String url, {Duration? timeout});
+
 /// What a [TwitchVideoClient] plays.
 enum TwitchVideoKind {
   /// A live channel (HLS with a live edge).
@@ -105,7 +110,7 @@ final class TwitchVideoClient
     String? thumbnail,
     required String latencyProfile,
     required Future<ResolvedPlaybackSource> Function() resolve,
-    Future<HlsPlaylistInfo> Function(String)? probe,
+    TwitchPlaylistProbe? probe,
     required VideoLiveChatController Function(ValueListenable<int?>) chat,
     ResolvedPlaybackSource? initialSource,
     String? Function(ResolvedPlaybackSource source)? noticeFor,
@@ -167,10 +172,14 @@ final class TwitchVideoClient
          coverUrl: thumbnail,
        );
 
+  /// How long the start of a live channel may wait for the media playlist that
+  /// only adds a DVR window and the delay.
+  static const Duration probeTimeout = Duration(milliseconds: 2500);
+
   final TwitchVideoKind kind;
   final RemoteVideoInfo info;
   final Future<ResolvedPlaybackSource> Function() resolve;
-  final Future<HlsPlaylistInfo> Function(String)? probe;
+  final TwitchPlaylistProbe? probe;
   final VideoLiveChatController Function(ValueListenable<int?>)? chat;
   final String? Function(ResolvedPlaybackSource source)? noticeFor;
   @override
@@ -297,9 +306,12 @@ final class TwitchVideoClient
         probe != null &&
         source.headers.isEmpty) {
       try {
+        // The probe gives up by itself. The timeout here also covers the time
+        // that it waits behind other commands.
         final HlsPlaylistInfo media = await probe!(
           uri,
-        ).timeout(const Duration(milliseconds: 2500));
+          timeout: probeTimeout,
+        ).timeout(probeTimeout);
         if (media.kind == 'media') inspected = media;
       } on TwitchException catch (error) {
         if (error.code == 'blocked_by_filter' || error.code == 'cancelled') {

@@ -10,6 +10,9 @@
 //!   subscribe again. Both sockets are read until the new welcome so no notification is lost;
 //!   notifications that arrive on both are removed by the envelope `message_id`.
 //! * A silent socket is declared dead after `keepalive_timeout_seconds` plus 50 % grace.
+//! * The host has several addresses, and one of them can be unreachable from the network the
+//!   device is on. They are raced a short stagger apart (RFC 8305), so a dead one costs a
+//!   moment and not the whole connect timeout.
 //!
 //! The pure parts (`parse_frame`, `subscription_body`, `ingest_notification`, delay and close
 //! policies) are unit tested without sockets; the I/O loop is covered by the Dart integration
@@ -28,7 +31,10 @@ use crate::util::{
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
 use serde_json::{Value, json};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -36,11 +42,15 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
+use url::{Host, Url};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// How long one address may stay unanswered before the next one is dialled next to it
+/// (the "Connection Attempt Delay" of RFC 8305).
+pub const DIAL_STAGGER: Duration = Duration::from_millis(250);
 /// Time the server allows between welcome and the first subscription.
 pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -419,18 +429,106 @@ async fn close_quietly(ws: &mut Ws) {
     let _ = tokio::time::timeout(Duration::from_secs(1), ws.close(None)).await;
 }
 
-async fn connect(env: &SessionEnv, url: &str) -> Result<Ws, Outcome> {
+/// The host and port to look up. An IPv6 literal comes without the brackets it has in a URL,
+/// which the resolver would take for part of a name.
+fn dial_target(url: &Url) -> Option<(String, u16)> {
+    let host = match url.host()? {
+        Host::Domain(name) => name.to_string(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => ip.to_string(),
+    };
+    Some((host, url.port_or_known_default()?))
+}
+
+/// The order in which to dial what the resolver answered: the two address families in turns,
+/// starting with the family it put first, so that one family without a route takes no more than
+/// one stagger. Every failed `attempt` starts one address further on: an address that accepts
+/// the connection and then never speaks would otherwise win each race again.
+fn dial_order(resolved: Vec<SocketAddr>, attempt: u32) -> Vec<SocketAddr> {
+    let Some(first) = resolved.first().copied() else {
+        return resolved;
+    };
+    let (lead, other): (Vec<SocketAddr>, Vec<SocketAddr>) = resolved
+        .into_iter()
+        .partition(|addr| addr.is_ipv6() == first.is_ipv6());
+    let mut order = Vec::with_capacity(lead.len() + other.len());
+    let mut other = other.into_iter();
+    for addr in lead {
+        order.push(addr);
+        order.extend(other.next());
+    }
+    order.extend(other);
+    let start = attempt as usize % order.len();
+    order.rotate_left(start);
+    order
+}
+
+/// Dials `addrs` one after the other, `stagger` apart or as soon as one of them fails, and
+/// returns the first connection. The attempts live in this future, so the ones that lost, and
+/// all of them when the caller gives up, are dropped with it.
+async fn dial_first<T, D, F>(
+    addrs: Vec<SocketAddr>,
+    stagger: Duration,
+    dial: D,
+) -> std::io::Result<T>
+where
+    D: Fn(SocketAddr) -> F,
+    F: Future<Output = std::io::Result<T>>,
+{
+    let mut waiting = addrs.into_iter();
+    let mut dialing = FuturesUnordered::new();
+    let mut last_error = None;
+    loop {
+        if let Some(addr) = waiting.next() {
+            dialing.push(dial(addr));
+        } else if dialing.is_empty() {
+            return Err(last_error.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no address to dial")
+            }));
+        }
+        let more = waiting.len() > 0;
+        tokio::select! {
+            Some(dialled) = dialing.next() => match dialled {
+                Ok(connection) => return Ok(connection),
+                Err(error) => last_error = Some(error),
+            },
+            _ = tokio::time::sleep(stagger), if more => {}
+        }
+    }
+}
+
+/// Opens the socket to `url`. `attempt` counts the failures in a row before this one, see
+/// [`dial_order`]. One `connect_timeout_ms` covers all of it: lookup, dialling, TLS and the
+/// WebSocket handshake.
+async fn connect(env: &SessionEnv, url: &str, attempt: u32) -> Result<Ws, Outcome> {
     let parsed = parse_url(url, env.ctx.allow_local(), true)
         .map_err(|error| Outcome::Fatal { code: error.code })?;
+    let Some((host, port)) = dial_target(&parsed) else {
+        return Err(Outcome::Fatal {
+            code: code::INVALID_REQUEST,
+        });
+    };
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME_BYTES))
         .max_frame_size(Some(MAX_FRAME_BYTES));
-    let attempt = tokio::time::timeout(
+    let opened = tokio::time::timeout(
         Duration::from_millis(env.ctx.cfg.connect_timeout_ms),
-        connect_async_with_config(parsed.as_str(), Some(config), false),
+        async {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(WsError::Io)?
+                .collect();
+            let order = dial_order(resolved, attempt);
+            let stream = dial_first(order, DIAL_STAGGER, TcpStream::connect)
+                .await
+                .map_err(WsError::Io)?;
+            // Small frames in both directions; a socket that cannot say so still works.
+            let _ = stream.set_nodelay(true);
+            client_async_tls_with_config(parsed.as_str(), stream, Some(config), None).await
+        },
     )
     .await;
-    match attempt {
+    match opened {
         Ok(Ok((ws, _))) => Ok(ws),
         Err(_) => Err(Outcome::Reconnect {
             reason: "connect_timeout",
@@ -504,13 +602,15 @@ async fn handoff(env: &mut SessionEnv, old: &mut Ws, url: &str) -> Result<(Ws, u
             healthy: true,
         });
     }
-    let mut fresh = connect(env, url).await.map_err(|outcome| match outcome {
-        Outcome::Fatal { .. } => Outcome::Reconnect {
-            reason: "bad_reconnect_url",
-            healthy: true,
-        },
-        other => other,
-    })?;
+    let mut fresh = connect(env, url, 0)
+        .await
+        .map_err(|outcome| match outcome {
+            Outcome::Fatal { .. } => Outcome::Reconnect {
+                reason: "bad_reconnect_url",
+                healthy: true,
+            },
+            other => other,
+        })?;
     let deadline = tokio::time::Instant::now() + HANDOFF_TIMEOUT;
     let mut old_alive = true;
     loop {
@@ -551,8 +651,9 @@ async fn handoff(env: &mut SessionEnv, old: &mut Ws, url: &str) -> Result<(Ws, u
 }
 
 /// One connection lifetime: connect, welcome, subscribe, then read until something ends it.
-async fn serve(env: &mut SessionEnv, url: &str) -> Outcome {
-    let mut ws = match connect(env, url).await {
+/// `attempt` is the number of failures in a row before this one.
+async fn serve(env: &mut SessionEnv, url: &str, attempt: u32) -> Outcome {
+    let mut ws = match connect(env, url, attempt).await {
         Ok(ws) => ws,
         Err(outcome) => return outcome,
     };
@@ -660,7 +761,7 @@ async fn run_session(mut env: SessionEnv, base_url: String) {
     let mut ever_connected = false;
     loop {
         env.state("connecting", None);
-        match serve(&mut env, &base_url).await {
+        match serve(&mut env, &base_url, failures).await {
             Outcome::Stopped => {
                 env.hub.end_session(generation, Some("left"), mono_ms());
                 return;
@@ -1338,30 +1439,230 @@ mod tests {
             let _ = ws.next().await;
         });
 
+        let (mut env, _stop) = local_env(json!({}));
+        let url = format!("ws://{addr}/ws");
+        let mut ws = connect(&env, &url, 0).await.unwrap();
+        let (session_id, keepalive_s) = read_welcome(&mut env, &mut ws).await.unwrap();
+        assert_eq!(session_id, "AQo");
+        assert_eq!(keepalive_s, 15);
+        close_quietly(&mut ws).await;
+        let _ = server.await;
+    }
+
+    /// A session that may talk to loopback servers, with `patch` on top of the defaults.
+    fn local_env(mut patch: Value) -> (SessionEnv, watch::Sender<bool>) {
+        patch["allowLocalOverrides"] = json!(true);
         let shared = Shared::new().unwrap();
-        shared
-            .configure(&json!({"allowLocalOverrides": true}))
-            .unwrap();
-        let ctx = shared.ctx();
-        let helix = Helix::new(AuthManager::new());
+        shared.configure(&patch).unwrap();
         let hub = Arc::new(EventHub::new(64, 32, 33));
         let generation = hub.begin_session("demo");
-        let (_stop_tx, stop_rx) = watch::channel(false);
-        let mut env = SessionEnv {
-            ctx,
-            helix,
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let env = SessionEnv {
+            ctx: shared.ctx(),
+            helix: Helix::new(AuthManager::new()),
             hub,
             generation,
             broadcaster_id: "100".to_string(),
             user_id: "42".to_string(),
             stop: stop_rx,
         };
-        let url = format!("ws://{addr}/ws");
-        let mut ws = connect(&env, &url).await.unwrap();
-        let (session_id, keepalive_s) = read_welcome(&mut env, &mut ws).await.unwrap();
-        assert_eq!(session_id, "AQo");
-        assert_eq!(keepalive_s, 15);
-        close_quietly(&mut ws).await;
-        let _ = server.await;
+        (env, stop_tx)
+    }
+
+    fn addresses(list: &[&str]) -> Vec<SocketAddr> {
+        list.iter().map(|addr| addr.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_address_families_take_turns_and_every_failure_starts_one_further() {
+        let resolved = addresses(&[
+            "[2001:db8::1]:443",
+            "[2001:db8::2]:443",
+            "[2001:db8::3]:443",
+            "192.0.2.1:443",
+            "192.0.2.2:443",
+        ]);
+        let first = addresses(&[
+            "[2001:db8::1]:443",
+            "192.0.2.1:443",
+            "[2001:db8::2]:443",
+            "192.0.2.2:443",
+            "[2001:db8::3]:443",
+        ]);
+        assert_eq!(dial_order(resolved.clone(), 0), first);
+        let second = dial_order(resolved.clone(), 1);
+        assert_eq!(second[0], first[1]);
+        assert_eq!(second[4], first[0], "nothing is left out");
+        assert_eq!(dial_order(resolved, 5), first, "and it comes round again");
+
+        // The family that the resolver prefers stays in front.
+        assert_eq!(
+            dial_order(addresses(&["192.0.2.1:443", "[2001:db8::1]:443"]), 0),
+            addresses(&["192.0.2.1:443", "[2001:db8::1]:443"])
+        );
+        // One family, one address, none.
+        let only_v4 = addresses(&["192.0.2.1:443", "192.0.2.2:443"]);
+        assert_eq!(dial_order(only_v4.clone(), 0), only_v4);
+        assert_eq!(
+            dial_order(addresses(&["192.0.2.1:443"]), 7),
+            addresses(&["192.0.2.1:443"])
+        );
+        assert!(dial_order(Vec::new(), 3).is_empty());
+    }
+
+    #[test]
+    fn the_address_to_look_up_has_no_brackets_and_the_port_of_its_scheme() {
+        let target = |raw: &str| dial_target(&Url::parse(raw).unwrap());
+        assert_eq!(
+            target("wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"),
+            Some(("eventsub.wss.twitch.tv".to_string(), 443))
+        );
+        assert_eq!(
+            target("ws://[::1]:8080/ws"),
+            Some(("::1".to_string(), 8080))
+        );
+        assert_eq!(
+            target("ws://127.0.0.1/ws"),
+            Some(("127.0.0.1".to_string(), 80))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_address_that_never_answers_costs_one_stagger_and_is_dropped() {
+        struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        // Never dialled for real: how a network treats this address differs per machine.
+        let dead: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stagger = Duration::from_millis(50);
+        let started = Instant::now();
+        let stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            dial_first(vec![dead, live], stagger, |addr| {
+                let flag = dropped.clone();
+                async move {
+                    if addr == dead {
+                        let _guard = Dropped(flag);
+                        std::future::pending::<()>().await;
+                    }
+                    TcpStream::connect(addr).await
+                }
+            }),
+        )
+        .await
+        .expect("the dead address does not hold up the live one")
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live);
+        assert!(started.elapsed() >= stagger, "the first one had its turn");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn an_address_that_fails_hands_over_at_once_and_the_last_error_is_kept() {
+        let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let addrs = addresses(&["192.0.2.1:1", "192.0.2.2:2", "192.0.2.3:3"]);
+        // With a stagger this long only the failures can move it on.
+        let stagger = Duration::from_secs(600);
+        let port = tokio::time::timeout(
+            Duration::from_secs(10),
+            dial_first(addrs.clone(), stagger, |addr| async move {
+                match addr.port() {
+                    3 => Ok(addr.port()),
+                    _ => Err(refused()),
+                }
+            }),
+        )
+        .await
+        .expect("no stagger is waited out")
+        .unwrap();
+        assert_eq!(port, 3);
+
+        let all_failed = dial_first(addrs, stagger, |_| async move { Err::<(), _>(refused()) });
+        assert_eq!(
+            all_failed.await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        let nothing = dial_first(Vec::new(), stagger, |_| async move { Ok(()) });
+        assert_eq!(
+            nothing.await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_with_several_addresses_connects_whatever_the_start() {
+        // `localhost` answers with one or both families; the server is on one of them.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            }
+        });
+        let (env, _stop) = local_env(json!({}));
+        for attempt in 0..3 {
+            let opened = connect(&env, &format!("ws://localhost:{port}/ws"), attempt).await;
+            assert!(opened.is_ok(), "attempt {attempt}");
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_connect_keeps_its_reason() {
+        async fn reason(env: &SessionEnv, url: &str) -> &'static str {
+            match connect(env, url, 0).await {
+                Err(Outcome::Reconnect {
+                    reason,
+                    healthy: false,
+                }) => reason,
+                Err(Outcome::Fatal { code }) => code,
+                _ => "unexpected",
+            }
+        }
+
+        // Accepted by the system and never answered: one timeout covers the handshake too.
+        let (hurried, _hurried_stop) = local_env(json!({"connectTimeoutMs": 300}));
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", silent.local_addr().unwrap());
+        assert_eq!(reason(&hurried, &url).await, "connect_timeout");
+
+        let (env, _stop) = local_env(json!({}));
+        let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", refusing.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = refusing.accept().unwrap();
+            let mut request = [0_u8; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            // Open until the client has read the answer and hangs up.
+            while stream.read(&mut request).is_ok_and(|received| received > 0) {}
+        });
+        assert_eq!(reason(&env, &url).await, "connect_http_error");
+        server.join().unwrap();
+
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        assert_eq!(
+            reason(&env, &format!("ws://{closed}/ws")).await,
+            "connect_failed"
+        );
+        assert_eq!(
+            reason(&env, "ws://192.0.2.1/ws").await,
+            code::INSECURE_URL,
+            "an address that is not allowed is never dialled"
+        );
     }
 }

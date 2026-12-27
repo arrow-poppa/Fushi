@@ -126,6 +126,19 @@ mod sync {
     pub use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 }
 
+/// The shortest wait that `hls_fetch` accepts from its caller.
+const HLS_FETCH_MIN_TIMEOUT_MS: u64 = 500;
+
+/// How long one `hls_fetch` may take: what the caller asks for, never more than the configured
+/// request timeout. The host sends its commands one after the other, so a caller that has
+/// already given up on an optional playlist must not leave the read running in front of the rest.
+fn hls_fetch_timeout(requested_ms: Option<u64>, limit_ms: u64) -> Duration {
+    let longest = limit_ms.max(HLS_FETCH_MIN_TIMEOUT_MS);
+    Duration::from_millis(
+        requested_ms.map_or(limit_ms, |ms| ms.clamp(HLS_FETCH_MIN_TIMEOUT_MS, longest)),
+    )
+}
+
 /// How the shutdown of one worker runtime ended. Returning from a Tokio shutdown call is not proof
 /// that the runtime is gone, so only a shutdown that finished inside its grace *and* left no
 /// runtime thread alive counts as `Completed`.
@@ -695,7 +708,7 @@ impl Core {
                     &self.filter,
                     &url,
                     vec![("accept".to_string(), ACCEPT_HEADER.to_string())],
-                    Duration::from_millis(ctx.cfg.request_timeout_ms),
+                    hls_fetch_timeout(get_u64(req, "timeoutMs"), ctx.cfg.request_timeout_ms),
                 )
                 .await?;
                 Ok(json!(parse_playlist(&text, Some(&url))?))
@@ -1780,6 +1793,36 @@ mod tests {
             "quiescing again is a harmless no-op"
         );
         assert_eq!(worker.worker().lifecycle.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_playlist_that_is_optional_to_the_caller_stops_waiting_when_the_caller_does() {
+        let ms = Duration::from_millis;
+        assert_eq!(hls_fetch_timeout(None, 20_000), ms(20_000));
+        assert_eq!(hls_fetch_timeout(Some(2_500), 20_000), ms(2_500));
+        assert_eq!(hls_fetch_timeout(Some(0), 20_000), ms(500));
+        assert_eq!(hls_fetch_timeout(Some(u64::MAX), 20_000), ms(20_000));
+        assert_eq!(hls_fetch_timeout(Some(2_500), 500), ms(500));
+
+        // Accepted by the system and never answered.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/slow.m3u8",
+            listener.local_addr().unwrap().port()
+        );
+        let worker = Handle::open();
+        let configured = worker
+            .call(json!({"op": "configure", "clientId": "abc123", "allowLocalOverrides": true}));
+        assert!(configured["data"].is_object(), "{configured}");
+        let started = std::time::Instant::now();
+        let outcome = worker.call(json!({"op": "hls_fetch", "url": url, "timeoutMs": 600}));
+        assert_eq!(outcome["error"], "timeout", "{outcome}");
+        let waited = started.elapsed();
+        assert!(waited >= ms(500), "{waited:?}");
+        assert!(
+            waited < ms(10_000),
+            "the default is twenty seconds: {waited:?}"
+        );
     }
 
     #[test]

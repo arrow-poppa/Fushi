@@ -63,7 +63,7 @@ void main() {
         title: 'Test',
         latencyProfile: 'low_latency',
         resolve: () async => source(),
-        probe: (url) async =>
+        probe: (url, {timeout}) async =>
             HlsPlaylistInfo.fromJson({'kind': 'media', 'isLive': true}),
       );
       final VideoPlayerController controller = VideoPlayerController()
@@ -89,7 +89,7 @@ void main() {
         title: 'Test',
         latencyProfile: 'low_bandwidth',
         resolve: () async => source(),
-        probe: (url) async => HlsPlaylistInfo.fromJson({
+        probe: (url, {timeout}) async => HlsPlaylistInfo.fromJson({
           'kind': 'media',
           'isLive': true,
           'supportsDvr': true,
@@ -167,7 +167,8 @@ void main() {
           title: 'Test',
           latencyProfile: 'standard',
           resolve: () async => value,
-          probe: (_) async => throw const TwitchException('blocked_by_filter'),
+          probe: (_, {timeout}) async =>
+              throw const TwitchException('blocked_by_filter'),
         );
         await expectLater(
           video.remoteVideoStreamUrls(video.info.id),
@@ -261,7 +262,7 @@ void main() {
     });
 
     Future<TwitchVideoClient> opened(
-      Future<HlsPlaylistInfo> Function(String) probe, {
+      TwitchPlaylistProbe probe, {
       ResolvedPlaybackSource? resolved,
     }) async {
       final TwitchVideoClient video = TwitchVideoClient(
@@ -281,7 +282,7 @@ void main() {
       // The device's clock is years away from the server's here.
       final DateTime edge = DateTime.utc(2040, 1, 1, 12);
       final TwitchVideoClient video = await opened(
-        (_) async => playlist(
+        (_, {timeout}) async => playlist(
           edge: edge,
           serverTime: edge.add(const Duration(milliseconds: 1500)),
         ),
@@ -295,7 +296,7 @@ void main() {
 
     test('without a server clock the device clock dates the edge', () async {
       final TwitchVideoClient video = await opened(
-        (_) async =>
+        (_, {timeout}) async =>
             playlist(edge: DateTime.now().subtract(const Duration(seconds: 4))),
       );
       final RemoteVideoLiveTimingHint hint = video.liveTimingHint!;
@@ -323,12 +324,14 @@ void main() {
 
     test('undated segments and a playlist that ended give no hint', () async {
       expect(
-        (await opened((_) async => playlist(edge: null))).liveTimingHint,
+        (await opened(
+          (_, {timeout}) async => playlist(edge: null),
+        )).liveTimingHint,
         isNull,
       );
       expect(
         (await opened(
-          (_) async => playlist(edge: DateTime.now(), live: false),
+          (_, {timeout}) async => playlist(edge: DateTime.now(), live: false),
         )).liveTimingHint,
         isNull,
       );
@@ -338,18 +341,22 @@ void main() {
       // The token only signs the master playlist: a variant in play outlives it.
       expect(
         (await opened(
-          (_) async => playlist(edge: null, expiresAt: playlistUntil),
+          (_, {timeout}) async =>
+              playlist(edge: null, expiresAt: playlistUntil),
         )).streamExpiresAt,
         playlistUntil,
       );
       expect(
-        (await opened((_) async => playlist(edge: null))).streamExpiresAt,
+        (await opened(
+          (_, {timeout}) async => playlist(edge: null),
+        )).streamExpiresAt,
         isNull,
         reason: 'the variant was looked at and does not say',
       );
       expect(
         (await opened(
-          (_) async => playlist(edge: null, expiresAt: playlistUntil),
+          (_, {timeout}) async =>
+              playlist(edge: null, expiresAt: playlistUntil),
           resolved: signed(variants: false),
         )).streamExpiresAt,
         signedUntil,
@@ -357,11 +364,21 @@ void main() {
       );
       expect(
         (await opened(
-          (_) async => throw const TwitchException('timeout'),
+          (_, {timeout}) async => throw const TwitchException('timeout'),
         )).streamExpiresAt,
         signedUntil,
         reason: 'the variant could not be looked at',
       );
+    });
+
+    test('the request ends when the player stops waiting for it', () async {
+      Duration? asked;
+      await opened((_, {timeout}) async {
+        asked = timeout;
+        return playlist(edge: null);
+      });
+      expect(asked, TwitchVideoClient.probeTimeout);
+      expect(asked, const Duration(milliseconds: 2500));
     });
 
     test('a refresh replaces both and closing drops them', () async {
@@ -369,7 +386,9 @@ void main() {
         edge: DateTime.now(),
         expiresAt: playlistUntil,
       );
-      final TwitchVideoClient video = await opened((_) async => answer);
+      final TwitchVideoClient video = await opened(
+        (_, {timeout}) async => answer,
+      );
       expect(video.liveTimingHint, isNotNull);
       expect(video.streamExpiresAt, playlistUntil);
       answer = playlist(edge: null);

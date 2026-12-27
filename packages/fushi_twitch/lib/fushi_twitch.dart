@@ -1168,8 +1168,16 @@ interface class TwitchClient {
       );
 
   /// Fetches and validates a playlist through the native request filter.
-  Future<HlsPlaylistInfo> fetchPlaylist(String url) =>
-      _read('hls_fetch', {'url': url}, HlsPlaylistInfo.fromJson);
+  ///
+  /// [timeout] ends the native request early, at 500 ms or later. Commands run
+  /// one after the other, so a caller that only waits a moment for an optional
+  /// playlist passes that moment here: a `Future.timeout` alone would leave a
+  /// hanging server in front of every command behind it.
+  Future<HlsPlaylistInfo> fetchPlaylist(String url, {Duration? timeout}) =>
+      _read('hls_fetch', {
+        'url': url,
+        if (timeout != null) 'timeoutMs': timeout.inMilliseconds,
+      }, HlsPlaylistInfo.fromJson);
 
   // --------------------------------------------------------------- resolvers
 

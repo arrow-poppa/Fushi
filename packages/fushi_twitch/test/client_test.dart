@@ -852,6 +852,35 @@ void main() {
       },
     );
 
+    test(
+      'an optional playlist does not hold up the commands behind it',
+      () async {
+        final twitch = await _Twitch.start();
+        final client = await _newClient(twitch, _Vault());
+        final gate = Completer<void>();
+        addTearDown(() {
+          if (!gate.isCompleted) gate.complete();
+        });
+        twitch.mock.routes['GET /hls/hanging.m3u8'] = (seen, response) async {
+          await gate.future;
+          await _playlist(_media)(seen, response);
+        };
+
+        final watch = Stopwatch()..start();
+        final hanging = _fails(
+          client.fetchPlaylist(
+            '${twitch.base}/hls/hanging.m3u8',
+            timeout: const Duration(milliseconds: 600),
+          ),
+        );
+        final next = client.parsePlaylist(_media);
+        expect((await hanging).code, 'timeout');
+        expect((await next).kind, 'media');
+        expect(watch.elapsed, lessThan(const Duration(seconds: 8)));
+        expect(twitch.mock.count('GET /hls/hanging.m3u8'), 1);
+      },
+    );
+
     test('playlists parse and fetch through the request filter', () async {
       final twitch = await _Twitch.start();
       final client = await _newClient(twitch, _Vault());

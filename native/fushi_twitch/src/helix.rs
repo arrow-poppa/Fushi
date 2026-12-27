@@ -773,8 +773,10 @@ fn first(req: &Value) -> String {
         .to_string()
 }
 
+/// The page to ask for, under the same name the previous answer gave it
+/// (`cursor`, see [`page`]); it reaches Helix as `after`.
 fn cursor(req: &Value) -> TwResult<Option<String>> {
-    match get_str(req, "after") {
+    match get_str(req, "cursor") {
         Some(value)
             if value.len() <= 512
                 && value.bytes().all(|b| {
@@ -1247,12 +1249,25 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_of_an_answer_is_the_cursor_of_the_next_request() {
+        let answer = page(
+            &json!({"data": [], "pagination": {"cursor": "eyJiIjpudWxsfQ==_-"}}),
+            norm_category,
+        );
+        assert_eq!(
+            cursor(&json!({"cursor": answer["cursor"]})).unwrap(),
+            Some("eyJiIjpudWxsfQ==_-".to_string())
+        );
+        assert_eq!(cursor(&json!({"cursor": null})).unwrap(), None);
+        assert_eq!(cursor(&json!({})).unwrap(), None);
+    }
+
+    #[test]
     fn argument_validation_rejects_injection_attempts() {
         assert_eq!(first(&json!({"first": 500})), "100");
         assert_eq!(first(&json!({})), "20");
         assert_eq!(first(&json!({"first": 0})), "1");
-        assert!(cursor(&json!({"after": "abc==_-"})).unwrap().is_some());
-        assert!(cursor(&json!({"after": "a&b=c"})).is_err());
+        assert!(cursor(&json!({"cursor": "a&b=c"})).is_err());
         assert!(
             one_of(&json!({"type": "archive"}), "type", &["archive"])
                 .unwrap()

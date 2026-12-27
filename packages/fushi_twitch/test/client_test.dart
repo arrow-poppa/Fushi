@@ -554,6 +554,53 @@ void main() {
       },
     );
 
+    test('the cursor of a page asks Helix for the page after it', () async {
+      final twitch = await _Twitch.start();
+      final client = await _newClient(twitch, _Vault());
+      await _signIn(client);
+      const routes = [
+        'GET /helix/streams/followed',
+        'GET /helix/streams',
+        'GET /helix/games/top',
+        'GET /helix/search/channels',
+        'GET /helix/search/categories',
+        'GET /helix/videos',
+        'GET /helix/clips',
+        'GET /helix/schedule',
+      ];
+      for (final route in routes) {
+        twitch.mock.routes[route] = (seen, response) => _reply(response, 200, {
+          'data': route.endsWith('/schedule')
+              ? {'segments': <Object>[]}
+              : <Object>[],
+          'pagination': {'cursor': 'eyJiIjpudWxsfQ=='},
+        });
+      }
+      final calls = <Future<TwitchPage<Object>> Function(String? cursor)>[
+        (cursor) => client.followedStreams(cursor: cursor),
+        (cursor) => client.streams(cursor: cursor),
+        (cursor) => client.topCategories(cursor: cursor),
+        (cursor) => client.searchChannels('ab', cursor: cursor),
+        (cursor) => client.searchCategories('ab', cursor: cursor),
+        (cursor) => client.videos(userId: '100', cursor: cursor),
+        (cursor) => client.clips(broadcasterId: '100', cursor: cursor),
+        (cursor) => client.schedule('100', cursor: cursor),
+      ];
+
+      for (final (index, call) in calls.indexed) {
+        final first = await call(null);
+        expect(first.cursor, 'eyJiIjpudWxsfQ==', reason: routes[index]);
+        await call(first.cursor);
+        expect(
+          twitch.mock
+              .where(routes[index])
+              .map((seen) => seen.uri.queryParameters['after']),
+          [null, 'eyJiIjpudWxsfQ=='],
+          reason: routes[index],
+        );
+      }
+    });
+
     test(
       'the followed carousel pairs live and offline channels in one call',
       () async {

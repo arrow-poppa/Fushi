@@ -143,7 +143,7 @@ extension _VideoPortrait on _VideoFushiPageState {
           (
             key: const ValueKey<String>('video-portrait-live-pip'),
             icon: FushiIcons.pictureInPicture,
-            tooltip: t.video_mini_window,
+            tooltip: t.shortcut_action_video_toggle_mini_window,
             onPressed: () => unawaited(_toggleVideoMiniWindow()),
           ),
         if (_hasLiveVideoStats)

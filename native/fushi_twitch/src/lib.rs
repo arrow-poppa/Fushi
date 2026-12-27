@@ -2137,13 +2137,28 @@ mod tests {
                     ]}
                 }}]}),
             ),
-            // The service says "not found" for a channel that does not use it.
+            "/bttv/cached/users/twitch/42" => Reply::json(
+                200,
+                &json!({"channelEmotes": [], "sharedEmotes": [
+                    {"id": "b1", "code": "catJAM", "imageType": "gif", "animated": true}
+                ]}),
+            ),
+            "/ffz/room/id/42" => Reply::json(
+                200,
+                &json!({"room": {"set": 7}, "sets": {"7": {"emoticons": [
+                    {"id": 1, "name": "LUL", "width": 28, "height": 28, "modifier": false,
+                     "urls": {"1": "https://cdn.frankerfacez.com/emote/1/1"}}
+                ]}}}),
+            ),
+            // A service says "not found" for a channel that does not use it.
             _ => Reply::json(404, &json!({"error": "user not found"})),
         });
         let worker = Handle::open();
         let _ = worker.call(json!({
             "op": "configure", "clientId": "abc123", "allowLocalOverrides": true,
             "7tvBaseUrl": format!("{}/v3", mock.base()),
+            "bttvBaseUrl": format!("{}/bttv", mock.base()),
+            "ffzBaseUrl": format!("{}/ffz", mock.base()),
         }));
         let ask = |id: &str| {
             worker.call(json!({"op": "chat_emotes", "broadcasterId": id, "generation": 0}))
@@ -2152,11 +2167,18 @@ mod tests {
             "global": [{"id": "g1", "name": "Clap", "width": 64, "height": 64,
                         "url": "https://cdn.7tv.app/emote/g1/2x.webp",
                         "animated": true, "zeroWidth": false, "provider": "7tv"}],
-            "channel": [],
+            "channel": [
+                {"id": "1", "name": "LUL", "width": 28, "height": 28,
+                 "url": "https://cdn.frankerfacez.com/emote/1/1",
+                 "animated": false, "zeroWidth": false, "provider": "ffz"},
+                {"id": "b1", "name": "catJAM",
+                 "url": "https://cdn.betterttv.net/emote/b1/2x.gif",
+                 "animated": true, "zeroWidth": false, "provider": "bttv"},
+            ],
         });
         assert_eq!(ask("42")["data"], expected);
         assert_eq!(ask("42")["data"], expected);
-        assert_eq!(mock.count(), 2, "the second answer is the kept one");
+        assert_eq!(mock.count(), 6, "the second answer is the kept one");
         for request in mock.requests() {
             assert_eq!(request.method, "GET");
             assert!(!request.target.contains('?'), "{}", request.target);

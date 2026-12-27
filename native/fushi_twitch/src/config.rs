@@ -4,7 +4,7 @@
 //! deterministic localhost tests, but plain `http`/`ws` is accepted only for loopback
 //! hosts and only after `allowLocalOverrides` is set explicitly.
 
-use crate::emotes::DEFAULT_SEVENTV_BASE_URL;
+use crate::emotes::{DEFAULT_BTTV_BASE_URL, DEFAULT_FFZ_BASE_URL, DEFAULT_SEVENTV_BASE_URL};
 use crate::error::{TwError, TwResult, code};
 use crate::gql::{DEFAULT_GQL_URL, DEFAULT_USHER_BASE_URL};
 use crate::net::{parse_url, redirect_allowed};
@@ -33,8 +33,10 @@ pub struct Config {
     /// are named there, never here; a base only differs for the loopback test servers.
     pub gql_url: String,
     pub usher_base_url: String,
-    /// The public 7TV API (see `emotes.rs`).
+    /// The public emote APIs (see `emotes.rs`).
     pub seventv_base_url: String,
+    pub bttv_base_url: String,
+    pub ffz_base_url: String,
     pub allow_local_overrides: bool,
     pub connect_timeout_ms: u64,
     pub request_timeout_ms: u64,
@@ -59,6 +61,8 @@ impl Default for Config {
             gql_url: DEFAULT_GQL_URL.to_string(),
             usher_base_url: DEFAULT_USHER_BASE_URL.to_string(),
             seventv_base_url: DEFAULT_SEVENTV_BASE_URL.to_string(),
+            bttv_base_url: DEFAULT_BTTV_BASE_URL.to_string(),
+            ffz_base_url: DEFAULT_FFZ_BASE_URL.to_string(),
             allow_local_overrides: false,
             connect_timeout_ms: 8_000,
             request_timeout_ms: 20_000,
@@ -126,6 +130,12 @@ impl Config {
         if let Some(url) = get_str(patch, "7tvBaseUrl") {
             next.seventv_base_url = normalized_base(&url, allow, false)?;
         }
+        if let Some(url) = get_str(patch, "bttvBaseUrl") {
+            next.bttv_base_url = normalized_base(&url, allow, false)?;
+        }
+        if let Some(url) = get_str(patch, "ffzBaseUrl") {
+            next.ffz_base_url = normalized_base(&url, allow, false)?;
+        }
         if !allow {
             // Turning the override off must not leave a plain-http endpoint behind.
             for (current, websocket) in [
@@ -135,6 +145,8 @@ impl Config {
                 (&next.gql_url, false),
                 (&next.usher_base_url, false),
                 (&next.seventv_base_url, false),
+                (&next.bttv_base_url, false),
+                (&next.ffz_base_url, false),
             ] {
                 parse_url(current, false, websocket)?;
             }
@@ -306,6 +318,8 @@ mod tests {
         assert_eq!(cfg.gql_url, DEFAULT_GQL_URL);
         assert_eq!(cfg.usher_base_url, DEFAULT_USHER_BASE_URL);
         assert_eq!(cfg.seventv_base_url, "https://7tv.io/v3");
+        assert_eq!(cfg.bttv_base_url, "https://api.betterttv.net/3");
+        assert_eq!(cfg.ffz_base_url, "https://api.frankerfacez.com/v1");
         assert!(
             DEFAULT_GQL_URL.starts_with("https://")
                 && DEFAULT_USHER_BASE_URL.starts_with("https://")
@@ -329,6 +343,8 @@ mod tests {
             json!({"gqlUrl": "http://127.0.0.1:9/x"}),
             json!({"usherBaseUrl": "http://127.0.0.1:9/x"}),
             json!({"7tvBaseUrl": "http://127.0.0.1:9/x"}),
+            json!({"bttvBaseUrl": "http://127.0.0.1:9/x"}),
+            json!({"ffzBaseUrl": "http://127.0.0.1:9/x"}),
         ] {
             assert_eq!(
                 cfg.apply(&plain).unwrap_err().code,

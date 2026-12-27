@@ -2,21 +2,30 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
+import 'package:fushi/src/media/video/twitch/twitch_chat_emotes.dart';
 import 'package:fushi/src/media/video/twitch/twitch_chat_trace.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/utils/misc/error_log_service.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 
 final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
-  TwitchChatEntry(this.original, int at, {this.followsGap = false})
-    : super(
-        id: original.id,
-        offsetMs: at,
-        author: original.displayName,
-        text: original.text,
-      );
+  TwitchChatEntry(
+    this.original,
+    int at, {
+    this.followsGap = false,
+    TwitchChatEmotes? emotes,
+  }) : _emotes = emotes,
+       super(
+         id: original.id,
+         offsetMs: at,
+         author: original.displayName,
+         text: original.text,
+       );
 
   final NormalizedChatMessage original;
+
+  /// The third-party emotes of the chat this is in, if it has any.
+  final TwitchChatEmotes? _emotes;
   @override
   DateTime? get receivedAt => original.receivedAt;
   @override
@@ -24,8 +33,9 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
 
   /// This message, marked as the first one after messages were lost. Entries
   /// are immutable, so a mark that moves replaces the entry that takes it.
-  TwitchChatEntry afterGap() =>
-      followsGap ? this : TwitchChatEntry(original, offsetMs, followsGap: true);
+  TwitchChatEntry afterGap() => followsGap
+      ? this
+      : TwitchChatEntry(original, offsetMs, followsGap: true, emotes: _emotes);
   @override
   String get reply => original.reply?.parentUserLogin == null
       ? ''
@@ -37,24 +47,24 @@ final class TwitchChatEntry extends LiveChatEntry implements RichLiveChatEntry {
     return int.tryParse('ff${color.substring(1)}', radix: 16);
   }
 
-  // Only visited rows request spans. Never let a partial fragment list or
-  // a GIF with empty alt text change the transcript's UTF-16 positions.
+  List<LiveChatRun>? _runs;
+  Map<String, ThirdPartyEmote>? _runsEmotes;
+
+  // Only visited rows request spans, and they do so on every rebuild: the runs
+  // are kept until the chat has other emotes. Never let a partial fragment list
+  // or a GIF with empty alt text change the transcript's UTF-16 positions.
   @override
-  Iterable<({String text, bool emphasized})> get runs sync* {
-    if (original.fragments.map((f) => f.plainText).join() != text) {
-      yield (text: text, emphasized: false);
-      return;
-    }
-    for (final ChatFragment f in original.fragments) {
-      yield (
-        text: f.plainText,
-        emphasized:
-            f is EmoteChatFragment ||
-            f is CheermoteChatFragment ||
-            f is MentionChatFragment ||
-            f is LinkChatFragment,
-      );
-    }
+  List<LiveChatRun> get runs {
+    final Map<String, ThirdPartyEmote> emotes =
+        _emotes?.byName ?? const <String, ThirdPartyEmote>{};
+    final List<LiveChatRun>? kept = _runs;
+    if (kept != null && identical(_runsEmotes, emotes)) return kept;
+    _runsEmotes = emotes;
+    final bool complete =
+        original.fragments.map((f) => f.plainText).join() == text;
+    return _runs = complete
+        ? twitchChatRuns(original.fragments, emotes)
+        : <LiveChatRun>[LiveChatRun(text)];
   }
 }
 
@@ -64,6 +74,9 @@ final class TwitchChatWindow {
   TwitchChatWindow({this.capacity = 300, this.maxUnits = 64000})
     : assert(capacity > 0 && maxUnits > 0);
   final int capacity, maxUnits;
+
+  /// What the messages of this window draw their third-party emotes from.
+  final TwitchChatEmotes emotes = TwitchChatEmotes();
   final List<TwitchChatEntry> _visible = [];
   final List<TwitchChatEntry> _pending = [];
   late final List<TwitchChatEntry> messages = UnmodifiableListView(_visible);
@@ -132,6 +145,7 @@ final class TwitchChatWindow {
             message,
             positionMs,
             followsGap: _gapBeforeNext,
+            emotes: emotes,
           );
           if (entry.id.isEmpty || entry.text.length > maxUnits) {
             markGap();
@@ -183,7 +197,14 @@ abstract interface class TwitchChatTransport {
   Future<String> refresh(String channel);
 }
 
-final class ClientChatTransport implements TwitchChatTransport {
+/// A transport that also knows the third-party emotes of a channel. Apart from
+/// [TwitchChatTransport], because a chat is complete without them.
+abstract interface class TwitchChatEmoteSource {
+  Future<ChannelEmotes> channelEmotes(String broadcaster);
+}
+
+final class ClientChatTransport
+    implements TwitchChatTransport, TwitchChatEmoteSource {
   const ClientChatTransport(this.client, {required this.ensureSession});
   final Future<void> Function() ensureSession;
   final TwitchClient client;
@@ -210,6 +231,9 @@ final class ClientChatTransport implements TwitchChatTransport {
         broadcasterId: broadcaster,
         message: text,
       )).isSent;
+  @override
+  Future<ChannelEmotes> channelEmotes(String broadcaster) =>
+      client.channelEmotes(broadcaster);
   @override
   Future<String> refresh(String channel) async {
     final TwitchChannelProfile profile = await client.channelProfile(
@@ -266,6 +290,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   @override
   final VoidCallback? onReSignIn;
   int? _refreshing;
+  int? _loadingEmotes;
   @override
   String? contextTitle;
   LiveChatNotice? _notice;
@@ -416,6 +441,9 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     trace.resyncs++;
     _window.markGap();
     unawaited(_refreshMetadata(epoch));
+    // The connection is back. The core answers from what it keeps unless that is
+    // old or could not be read.
+    unawaited(_loadEmotes(_session?.broadcasterId ?? '', epoch));
     notifyListeners();
   }
 
@@ -458,6 +486,27 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       // A metadata failure must not interrupt an otherwise healthy socket.
     } finally {
       if (_refreshing == epoch) _refreshing = null;
+    }
+  }
+
+  /// Fetches the third-party emotes of the joined channel, one request at a time.
+  /// Nothing waits for it and nothing depends on it: without an answer the names
+  /// stay as they are.
+  Future<void> _loadEmotes(String broadcaster, int epoch) async {
+    final Object source = transport;
+    if (source is! TwitchChatEmoteSource || broadcaster.isEmpty) return;
+    if (_loadingEmotes == epoch) return;
+    _loadingEmotes = epoch;
+    try {
+      final ChannelEmotes emotes = await source.channelEmotes(broadcaster);
+      // Empty is also what an outage looks like: keep the ones there are.
+      if (_disposed || epoch != _epoch || emotes.byName.isEmpty) return;
+      _window.emotes.byName = emotes.byName;
+      notifyListeners();
+    } on TwitchException {
+      // Nothing is missing from the chat without them.
+    } finally {
+      if (_loadingEmotes == epoch) _loadingEmotes = null;
     }
   }
 
@@ -534,6 +583,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       }
       _session = session;
       joined = true;
+      unawaited(_loadEmotes(session.broadcasterId, epoch));
       for (final ChatSessionEvent event in pendingSessions) {
         _handleSession(event);
       }

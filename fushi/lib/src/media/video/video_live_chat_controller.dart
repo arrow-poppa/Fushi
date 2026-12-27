@@ -108,6 +108,52 @@ abstract interface class VideoLiveChatSource {
   VideoLiveChatController? createLiveChat(ValueListenable<int?> position);
 }
 
+/// An emote as a picture. Its place in the text is that of the run it belongs to.
+@immutable
+final class LiveChatEmote {
+  const LiveChatEmote({
+    required this.name,
+    required this.url,
+    this.width,
+    this.height,
+    this.animated = false,
+    this.overlays = const <LiveChatEmote>[],
+  });
+
+  final String name;
+  final String url;
+
+  /// The size of the picture at [url], if the source says it.
+  final int? width, height;
+  final bool animated;
+
+  /// Emotes drawn over this one, first to last, in the room it takes.
+  final List<LiveChatEmote> overlays;
+
+  /// Whether a chat may load a picture from [url]: nothing but plain https.
+  static bool canLoad(String url) {
+    final Uri? uri = Uri.tryParse(url);
+    return uri != null &&
+        uri.isScheme('https') &&
+        uri.host.isNotEmpty &&
+        uri.userInfo.isEmpty;
+  }
+}
+
+/// One piece of a message. The [text] of all of them, joined, is the message.
+@immutable
+final class LiveChatRun {
+  const LiveChatRun(this.text, {this.emphasized = false, this.emote});
+
+  final String text;
+
+  /// Something other than plain writing: a mention, a link or an emote.
+  final bool emphasized;
+
+  /// Shown in place of [text], which stays what is looked up and mined.
+  final LiveChatEmote? emote;
+}
+
 /// Optional presentation data. The body remains the original string and is
 /// never rebuilt from emote names or rendered placeholders.
 abstract interface class RichLiveChatEntry implements LiveChatEntry {
@@ -119,5 +165,8 @@ abstract interface class RichLiveChatEntry implements LiveChatEntry {
 
   /// When the message was received, or null if the source does not say.
   DateTime? get receivedAt;
-  Iterable<({String text, bool emphasized})> get runs;
+
+  /// The same list while nothing about the message changed, so that a panel can
+  /// keep what it built from it.
+  List<LiveChatRun> get runs;
 }

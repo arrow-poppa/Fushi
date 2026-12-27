@@ -8,6 +8,7 @@ import 'package:fushi/src/focus/fushi_focus_scroll.dart';
 import 'package:fushi/src/media/video/live_chat_name_color.dart';
 import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
+import 'package:fushi/src/media/video/video_live_chat_emote.dart';
 import 'package:fushi/src/media/video/video_sidebar_gamepad_host.dart';
 import 'package:fushi/src/media/video/video_subtitle_jump_panel.dart'
     show VideoSubtitleJumpPanel, formatCueTimestamp;
@@ -29,6 +30,11 @@ const int kVideoLiveChatCurrentWindowMs = 5000;
 /// 列表离底部（最新消息）超过这么远就算用户在往回翻：停止跟随、冻结列表。
 const double _kFollowBreakPx = 48;
 
+/// How long new messages keep an emote as text after its picture failed to load.
+/// Long enough not to ask for a missing one with every message, short enough that
+/// a gap in the connection is not felt for the rest of the stream.
+const Duration _kEmoteRetryAfter = Duration(minutes: 1);
+
 /// The clock time of a live message, `HH:MM` on a 24 hour clock in the device's
 /// time zone.
 String liveChatClockTime(DateTime at) {
@@ -36,6 +42,14 @@ String liveChatClockTime(DateTime at) {
   return '${local.hour.toString().padLeft(2, '0')}:'
       '${local.minute.toString().padLeft(2, '0')}';
 }
+
+/// The text of a message, with what it was built from.
+typedef _MessageSpan = ({
+  List<LiveChatRun> runs,
+  Color accent,
+  double textSize,
+  InlineSpan span,
+});
 
 /// 命中聊天栏某条消息的某个字符（查词浮层 dismiss barrier 用，同字幕列表 BUG-874）。
 typedef LiveChatHit = ({
@@ -239,6 +253,14 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
   final Map<String, GlobalKey> _textKeys = <String, GlobalKey>{};
   final Map<String, LiveChatEntry> _keyedMessages = <String, LiveChatEntry>{};
 
+  /// The text of each message as last built, by message id. Every batch rebuilds
+  /// all rows; a line with emotes would be laid out again each time if they were
+  /// new widgets.
+  final Map<String, _MessageSpan> _spans = <String, _MessageSpan>{};
+
+  /// When the picture at each address failed to load.
+  final Map<String, DateTime> _failedEmotes = <String, DateTime>{};
+
   bool _following = true;
   int? _frozenAtMs;
 
@@ -397,6 +419,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     _gamepadSelectedId = null;
     _textKeys.clear();
     _keyedMessages.clear();
+    _spans.clear();
     _rowIds.clear();
   }
 
@@ -426,6 +449,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     _keyedMessages.removeWhere(
       (String id, LiveChatEntry _) => !live.contains(id),
     );
+    _spans.removeWhere((String id, _MessageSpan _) => !live.contains(id));
   }
 
   void _onPosition() {
@@ -493,6 +517,13 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     }
   }
 
+  /// Where [message] starts in its line. A live line starts with the time and the
+  /// sender's name; the message ends it.
+  static int _messageStart(
+    SubtitleTranscriptSpanMap line,
+    LiveChatEntry message,
+  ) => line.textLength - message.text.length;
+
   LiveChatHit? _hitTest(Offset globalPos, {bool exactOnly = false}) {
     for (final MapEntry<String, GlobalKey> entry in _textKeys.entries) {
       final LiveChatEntry? message = _keyedMessages[entry.key];
@@ -504,11 +535,10 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       final SubtitleListCharHit? hit = subtitleListCharHitFromParagraph(
         ro,
         message.text,
-        // A live line starts with the time and the sender's name; the message
-        // ends it.
-        textStart:
-            ro.text.toPlainText(includeSemanticsLabels: false).length -
-            message.text.length,
+        textStart: _messageStart(
+          SubtitleTranscriptSpanMap.of(ro.text),
+          message,
+        ),
         localPosition: local,
         globalPosition: globalPos,
         exactOnly: exactOnly,
@@ -851,11 +881,22 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     final Rect anchor = ro is RenderBox && ro.hasSize && ro.attached
         ? ro.localToGlobal(Offset.zero) & ro.size
         : const Rect.fromLTWH(0, 0, 1, 1);
-    final int firstGrapheme = m.text.characters.toList().indexWhere(
-      (String ch) => ch.trim().isNotEmpty,
-    );
-    widget.onLookup(m, firstGrapheme >= 0 ? firstGrapheme : 0, anchor);
-    return true;
+    // The first character that can be looked up: not a space, and not an emote,
+    // which a tap does not look up either.
+    final SubtitleTranscriptSpanMap? line = ro is RenderParagraph
+        ? SubtitleTranscriptSpanMap.of(ro.text)
+        : null;
+    int offset = line == null ? 0 : _messageStart(line, m);
+    int grapheme = 0;
+    for (final String ch in m.text.characters) {
+      if (ch.trim().isNotEmpty && !(line?.isPicture(offset) ?? false)) {
+        widget.onLookup(m, grapheme, anchor);
+        return true;
+      }
+      offset += ch.length;
+      grapheme++;
+    }
+    return false;
   }
 
   /// Brings the cursor's row into view. The newest row is where the list rests
@@ -1115,22 +1156,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     leading: leading,
     style: style,
     textKey: textKey,
-    richSpan: rich == null
-        ? null
-        : TextSpan(
-            children: [
-              for (final run in rich.runs)
-                TextSpan(
-                  text: run.text,
-                  style: run.emphasized
-                      ? TextStyle(
-                          color: cs.primary,
-                          fontWeight: FontWeight.w600,
-                        )
-                      : null,
-                ),
-            ],
-          ),
+    richSpan: rich == null ? null : _messageSpan(m.id, rich.runs, cs.primary),
     lookupHighlight: _first?.message.id == m.id && _last != null
         ? (
             start: math.min(_first!.graphemeIndex, _last!.graphemeIndex),
@@ -1139,6 +1165,56 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
         : widget.lookupHighlightOf?.call(m),
     onLookup: (int index, Rect rect) => widget.onLookup(m, index, rect),
   );
+
+  /// The [runs] of message [id]: emotes as pictures, the rest as text.
+  InlineSpan _messageSpan(String id, List<LiveChatRun> runs, Color accent) {
+    final double textSize = widget.fontSize;
+    final _MessageSpan? kept = _spans[id];
+    if (kept != null &&
+        identical(kept.runs, runs) &&
+        kept.accent == accent &&
+        kept.textSize == textSize) {
+      return kept.span;
+    }
+    final TextStyle marked = TextStyle(
+      color: accent,
+      fontWeight: FontWeight.w600,
+    );
+    final InlineSpan span = TextSpan(
+      children: <InlineSpan>[
+        for (final LiveChatRun run in runs)
+          if (run.emote case final LiveChatEmote emote when _canShow(emote))
+            liveChatEmoteSpan(
+              emote,
+              source: run.text,
+              textSize: textSize,
+              onFailed: _onEmoteFailed,
+            )
+          else
+            TextSpan(text: run.text, style: run.emphasized ? marked : null),
+      ],
+    );
+    _spans[id] = (runs: runs, accent: accent, textSize: textSize, span: span);
+    return span;
+  }
+
+  bool _canShow(LiveChatEmote emote) {
+    final DateTime? failedAt = _failedEmotes[emote.url];
+    return failedAt == null ||
+        DateTime.now().difference(failedAt) >= _kEmoteRetryAfter;
+  }
+
+  /// Shows the emote at [url] by its name in the messages that have it.
+  void _onEmoteFailed(String url) {
+    if (!mounted) return;
+    setState(() {
+      _failedEmotes[url] = DateTime.now();
+      _spans.removeWhere(
+        (String _, _MessageSpan kept) =>
+            kept.runs.any((LiveChatRun run) => run.emote?.url == url),
+      );
+    });
+  }
 
   /// One quiet line where messages may be missing, at their place in the chat.
   Widget _buildGapMarker(ColorScheme cs, String messageId) => Padding(

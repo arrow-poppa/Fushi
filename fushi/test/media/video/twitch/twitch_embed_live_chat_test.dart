@@ -319,6 +319,7 @@ void main() {
     await _frames(tester);
     final FakeHubClient worker = rig.client;
     expect(worker.count('chat_join:demo'), 1);
+    expect(worker.count('chat_emotes:99'), 1);
     expect(worker.countPrefix('resolve:'), 0);
 
     worker.sessions.add(_connected('fake', 1));

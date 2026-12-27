@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/i18n/strings.g.dart';
 import 'package:fushi/src/focus/fushi_focus_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_channel_page.dart';
+import 'package:fushi/src/media/video/twitch/twitch_chat_emotes.dart';
 import 'package:fushi/src/media/video/twitch/twitch_clips_pager.dart';
 import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart'
     show TwitchPlayerChannelHeader;
@@ -24,6 +25,7 @@ import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/video_apple_chrome.dart';
 import 'package:fushi/src/media/video/video_chrome_colors.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
+import 'package:fushi/src/media/video/video_live_chat_emote.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_live_stats.dart';
 import 'package:fushi/src/media/video/video_live_stats_overlay.dart';
@@ -39,6 +41,7 @@ import 'package:fushi/src/utils/components/glass/fushi_glass_chips.dart';
 import 'package:fushi/src/utils/components/glass/fushi_glass_scope.dart';
 import 'package:fushi/src/utils/components/glass/fushi_icon.dart';
 import 'package:fushi/src/utils/fushi_icons.dart';
+import 'package:fushi/src/utils/net/app_http_image.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -131,7 +134,15 @@ Future<void> _cacheSeed(Object key, int width, int height, int index) async {
       Paint()..color = tone(layer * 6.0, 0.36 - layer * 0.12),
     );
   }
-  final picture = recorder.endRecording();
+  await _cachePicture(key, recorder.endRecording(), width, height);
+}
+
+Future<void> _cachePicture(
+  Object key,
+  ui.Picture picture,
+  int width,
+  int height,
+) async {
   final image = await picture.toImage(width, height);
   picture.dispose();
   imageCache.putIfAbsent(
@@ -141,6 +152,65 @@ Future<void> _cacheSeed(Object key, int width, int height, int index) async {
     ),
   );
 }
+
+/// The emotes of the chat capture. The first two are Twitch's own, whose size it
+/// does not say; `Snowfall` is drawn over the emote before it.
+const _emotes = [
+  ('LUL', 56, 56),
+  ('PogChamp', 56, 56),
+  ('cozyHype', 112, 56),
+  ('Snowfall', 56, 56),
+];
+
+String _emoteUrl(String name) => 'https://preview.invalid/emote/$name';
+
+/// Paints and caches every emote: a face, two of them for the wide one, and flakes
+/// for the one that goes on top.
+Future<void> _seedEmotes() async {
+  for (final (index, (name, width, height)) in _emotes.indexed) {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    if (name == 'Snowfall') {
+      for (int i = 0; i < 9; i++) {
+        canvas.drawCircle(
+          Offset(6.0 + i * 23 % 48, 5.0 + i * 31 % 47),
+          4,
+          Paint()..color = const Color(0xffbfe6ff),
+        );
+      }
+    } else {
+      final skin = HSLColor.fromAHSL(1, 45.0 + index * 95, 0.85, 0.6).toColor();
+      final ink = Paint()..color = const Color(0xff2b1d0e);
+      for (double x = 28; x < width; x += 56) {
+        canvas
+          ..drawCircle(Offset(x, 28), 26, Paint()..color = skin)
+          ..drawCircle(Offset(x - 9, 21), 4, ink)
+          ..drawCircle(Offset(x + 9, 21), 4, ink)
+          ..drawArc(Rect.fromLTRB(x - 14, 20, x + 14, 46), 0, 3.14, true, ink);
+      }
+    }
+    await _cachePicture(
+      AppHttpImage(_emoteUrl(name)),
+      recorder.endRecording(),
+      width,
+      height,
+    );
+  }
+}
+
+/// The emotes that the core reads from 7TV.
+final _thirdPartyEmotes = TwitchChatEmotes()
+  ..byName = {
+    for (final (name, width, height) in _emotes.skip(2))
+      name: ThirdPartyEmote(
+        id: name,
+        name: name,
+        url: _emoteUrl(name),
+        width: width,
+        height: height,
+        zeroWidth: name == 'Snowfall',
+      ),
+  };
 
 Future<void> _fonts(String family, List<String> paths) async {
   final loader = FontLoader(family);
@@ -414,8 +484,8 @@ const List<(int, String, String?, String, String?)> _chatLines = [
         'if you walk along the river',
     null,
   ),
-  (68, 'marcostudio', '#D2691E', 'listen to that accordion', null),
-  (74, 'snowy_pines', '#00FF7F', 'is it going to snow later?', null),
+  (68, 'marcostudio', '#D2691E', 'cozyHype listen to that accordion', null),
+  (74, 'snowy_pines', '#00FF7F', 'snow later? PogChamp Snowfall', null),
   (
     81,
     'Kieselstein_42',
@@ -426,8 +496,8 @@ const List<(int, String, String?, String, String?)> _chatLines = [
   (88, 'wanderlena', '#FF69B4', 'cozy stream, thanks for taking us', null),
 ];
 
-/// [text] the way the chat service sends it: mentions and emotes are pieces of
-/// their own.
+/// [text] the way the chat service sends it: mentions and its own emotes are pieces
+/// of their own, other emotes are words.
 List<Map<String, String>> _chatFragments(String text) {
   final fragments = <Map<String, String>>[];
   text.splitMapJoin(
@@ -437,7 +507,12 @@ List<Map<String, String>> _chatFragments(String text) {
       fragments.add(
         piece.startsWith('@')
             ? {'type': 'mention', 'text': piece}
-            : {'type': 'emote', 'id': piece, 'name': piece},
+            : {
+                'type': 'emote',
+                'id': piece,
+                'name': piece,
+                'url': _emoteUrl(piece),
+              },
       );
       return piece;
     },
@@ -471,6 +546,7 @@ List<TwitchChatEntry> _chatEntries() => [
         ).millisecondsSinceEpoch,
       }),
       0,
+      emotes: _thirdPartyEmotes,
     ),
 ];
 
@@ -642,7 +718,7 @@ Future<void> _portraitFonts() async {
 }
 
 /// The network pictures the pumped scene asks for, with the number of the
-/// fixture each one stands for.
+/// fixture each one stands for. Emotes are not among them: see [_seedEmotes].
 List<(ResizeImage, int)> _networkImages(WidgetTester tester) {
   final images = <(ResizeImage, int)>[];
   for (final image in tester.widgetList<Image>(find.byType(Image))) {
@@ -660,6 +736,8 @@ List<(ResizeImage, int)> _networkImages(WidgetTester tester) {
 /// are read from the laid-out tree, so a layout change cannot leave a
 /// placeholder in the capture unnoticed.
 Future<void> _pumpSeeded(WidgetTester tester, Widget Function() scene) async {
+  // Before the first pass: the chat shows an emote that failed as text.
+  await tester.runAsync(_seedEmotes);
   await tester.pumpWidget(scene());
   await tester.pumpAndSettle();
   final needed = _networkImages(tester);
@@ -674,7 +752,13 @@ Future<void> _pumpSeeded(WidgetTester tester, Widget Function() scene) async {
   await tester.pumpWidget(const SizedBox.shrink());
   await tester.pumpWidget(scene());
   await tester.pumpAndSettle();
-  expect(find.byType(RawImage), findsNWidgets(_networkImages(tester).length));
+  final emotes = tester
+      .widgetList<LiveChatEmotePicture>(find.byType(LiveChatEmotePicture))
+      .fold(0, (count, picture) => count + 1 + picture.emote.overlays.length);
+  expect(
+    find.byType(RawImage),
+    findsNWidgets(_networkImages(tester).length + emotes),
+  );
   for (final raw in tester.widgetList<RawImage>(find.byType(RawImage))) {
     expect(raw.image, isNotNull);
   }
@@ -1089,6 +1173,15 @@ void registerTwitchFeedPreview(Widget Function(TwitchStream) oldCard) {
         expect(find.text('HLS Latency'), stats ? findsOneWidget : findsNothing);
         expect(find.text(t.video_live_chat_input_hint), findsOneWidget);
         expect(find.textContaining('20:25', findRichText: true), findsWidgets);
+        // Twitch's own, a wide one from 7TV, and one drawn over another.
+        for (final emote in ['LUL', 'cozyHype', 'PogChamp Snowfall']) {
+          expect(
+            find.byWidgetPredicate(
+              (w) => w is LiveChatEmotePicture && w.label == emote,
+            ),
+            findsOneWidget,
+          );
+        }
         // More messages than fit, so no gap is left above the oldest one.
         final list = tester.widget<ListView>(
           find.byKey(const ValueKey('video-live-chat-list')),

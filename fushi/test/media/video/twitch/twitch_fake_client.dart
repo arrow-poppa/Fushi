@@ -319,6 +319,15 @@ final class FakeHubClient extends Fake implements TwitchClient {
     });
   }
 
+  /// The third-party emotes of every channel.
+  ChannelEmotes emotes = ChannelEmotes();
+
+  @override
+  Future<ChannelEmotes> channelEmotes(String broadcasterId) async {
+    _record('chat_emotes:$broadcasterId');
+    return emotes;
+  }
+
   @override
   Future<void> leaveChat({ChatSession? only}) async {
     if (only != null && !identical(joined, only)) return;

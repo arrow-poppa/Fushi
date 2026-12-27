@@ -302,6 +302,11 @@ class SubtitleTranscriptSpanMap {
     );
   }
 
+  /// Whether the text at [offset] is drawn as part of a picture.
+  bool isPicture(int offset) => _pictures.any(
+    (_PictureRange range) => range.start <= offset && offset < range.end,
+  );
+
   /// The boxes of the character from [start] to [end], asked of [boxesFor] in paragraph
   /// positions. A character drawn as part of a picture has none: there is no such
   /// character on screen to look up.
@@ -310,9 +315,7 @@ class SubtitleTranscriptSpanMap {
     int end,
     List<TextBox> Function(TextSelection selection) boxesFor,
   ) {
-    for (final _PictureRange range in _pictures) {
-      if (range.start <= start && start < range.end) return const <TextBox>[];
-    }
+    if (isPicture(start)) return const <TextBox>[];
     final ({int start, int end}) span = spanRangeForTextRange(start, end);
     return boxesFor(
       TextSelection(baseOffset: span.start, extentOffset: span.end),

@@ -270,7 +270,7 @@ void main() {
       WidgetTester tester,
     ) async {
       final _SplitHostState host = await _pumpSplit(tester);
-      final double natural = 24 + 390 * 9 / 16;
+      const double natural = 24 + 390 * 9 / 16;
       expect(videoOf(tester).bottom, closeTo(natural, 0.01));
       expect(chatOf(tester).top, closeTo(natural + 16, 0.01));
       final Rect writing = tester.getRect(composer);

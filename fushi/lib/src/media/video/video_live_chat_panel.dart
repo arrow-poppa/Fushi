@@ -676,9 +676,10 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
                   ),
                 ),
           ),
-          // 方案 b：Apple 风格是文字「完成」，MD3 是 ×。
+          // 方案 b：Apple 风格是文字「完成」，MD3 是 ×。频道栏在场时两边都用 ×：文字按
+          // 语言长短不一（Concluído），会把 200 宽的栏里频道栏的头像、徽章、箭头挤到溢出。
           if (onClose != null)
-            if (isGlassDesign(context))
+            if (banner == null && isGlassDesign(context))
               FushiTextButton(
                 key: const ValueKey<String>('video-live-chat-close'),
                 onPressed: onClose,

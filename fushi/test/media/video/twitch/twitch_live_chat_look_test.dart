@@ -388,9 +388,14 @@ void main() {
     }
   });
 
-  for (final bool glass in <bool>[false, true]) {
+  for (final (String look, bool glass, bool channelBar)
+      in <(String, bool, bool)>[
+        ('MD3', false, true),
+        ('Apple', true, true),
+        ('Apple without a channel bar', true, false),
+      ]) {
     testWidgets('fits the least width it can be dragged to in landscape, '
-        '${glass ? 'Apple' : 'MD3'}', (WidgetTester tester) async {
+        '$look', (WidgetTester tester) async {
       tester.view.physicalSize = const Size(640, 360);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -418,19 +423,21 @@ void main() {
                     chat: chat,
                     width: width,
                     colorScheme: Theme.of(context).colorScheme,
-                    headerBanner: TwitchThemeScope(
-                      child: TwitchPlayerChannelHeader(
-                        info: const TwitchPlayerChannelInfo(
-                          login: 'a_channel_with_a_long_name',
-                          displayName: 'A_Channel_With_A_Long_Name',
-                          title: 'A title that does not fit either',
-                          category: 'Just Chatting',
-                          viewerCount: 12345,
-                          isPartner: true,
-                        ),
-                        onTap: () {},
-                      ),
-                    ),
+                    headerBanner: !channelBar
+                        ? null
+                        : TwitchThemeScope(
+                            child: TwitchPlayerChannelHeader(
+                              info: const TwitchPlayerChannelInfo(
+                                login: 'a_channel_with_a_long_name',
+                                displayName: 'A_Channel_With_A_Long_Name',
+                                title: 'A title that does not fit either',
+                                category: 'Just Chatting',
+                                viewerCount: 12345,
+                                isPartner: true,
+                              ),
+                              onTap: () {},
+                            ),
+                          ),
                     onClose: () {},
                     onLookup: (_, _, _) {},
                   ),
@@ -443,6 +450,15 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.getSize(find.byType(VideoLiveChatPanel)).width, 200);
       expect(tester.takeException(), isNull);
+      // Apple's word for closing takes the room the channel bar needs.
+      expect(
+        find.text(t.video_live_chat_done),
+        glass && !channelBar ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('video-live-chat-close')),
+        findsOneWidget,
+      );
     });
   }
 

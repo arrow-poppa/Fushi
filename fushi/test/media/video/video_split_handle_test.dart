@@ -103,7 +103,8 @@ void main() {
         await again.moveBy(grow * 10);
         expect(owner.reported.last, 230);
         await again.up();
-        await tester.pump();
+        // Past the timer with which the grip tells a double tap.
+        await tester.pump(const Duration(milliseconds: 500));
         expect(owner.ends, 2);
       });
 
@@ -126,7 +127,7 @@ void main() {
         await tester.pump();
         expect(owner.extent, 280);
         await finger.up();
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
       });
 
       testWidgets('is not what a tap or a double tap is', (

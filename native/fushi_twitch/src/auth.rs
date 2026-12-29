@@ -290,6 +290,11 @@ impl AuthManager {
         }
     }
 
+    pub fn has_scope(&self, scope: &str) -> bool {
+        let inner = lock(&self.inner);
+        inner.session.scopes.iter().any(|granted| granted == scope)
+    }
+
     fn current_access(&self) -> Option<String> {
         lock(&self.inner)
             .session

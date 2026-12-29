@@ -1271,6 +1271,69 @@ final class ChannelEmotes {
   }
 }
 
+/// One of Twitch's own emotes. In a message it is the word [name], which Twitch
+/// shows as the emote when the sender may use it.
+final class TwitchEmote {
+  const TwitchEmote({
+    required this.id,
+    required this.name,
+    required this.url,
+    this.animated = false,
+    this.emoteType = '',
+    this.ownerId,
+  });
+
+  TwitchEmote.fromJson(Map<String, dynamic> data)
+    : id = _s(data['id']),
+      name = _s(data['name']),
+      url = _s(data['url']),
+      animated = _b(data['animated']),
+      emoteType = _s(data['emoteType']),
+      ownerId = _so(data['ownerId']);
+  final String id, name, url;
+  final bool animated;
+
+  /// Twitch's own word for where it comes from, such as `subscriptions`,
+  /// `follower`, `bitstier` or `globals`.
+  final String emoteType;
+
+  /// The channel it belongs to, if it belongs to one.
+  final String? ownerId;
+}
+
+/// Twitch's own emotes for one channel's chat. Each emote is in one list only.
+final class TwitchEmoteCatalog {
+  const TwitchEmoteCatalog({
+    this.hasUserScope = false,
+    this.userComplete = false,
+    this.partial = false,
+    this.user = const [],
+    this.channel = const [],
+    this.global = const [],
+  });
+
+  TwitchEmoteCatalog.fromJson(Map<String, dynamic> data)
+    : hasUserScope = _b(data['hasUserScope']),
+      userComplete = _b(data['userComplete']),
+      partial = _b(data['partial']),
+      user = _list(data['user'], TwitchEmote.fromJson),
+      channel = _list(data['channel'], TwitchEmote.fromJson),
+      global = _list(data['global'], TwitchEmote.fromJson);
+
+  /// Whether the sign-in includes `user:read:emotes`. Without it [user] is empty.
+  final bool hasUserScope;
+
+  /// Whether [user] is everything the account can use. It has an upper limit.
+  final bool userComplete;
+
+  /// Whether a list is short because Twitch did not answer for it.
+  final bool partial;
+
+  /// What the account can use here besides [global], this channel's first; what
+  /// else this channel has; and what everybody can use.
+  final List<TwitchEmote> user, channel, global;
+}
+
 final class ChatSessionMetrics {
   ChatSessionMetrics.fromJson(Map<String, dynamic> data)
     : queueDepth = _i(data['queueDepth']),

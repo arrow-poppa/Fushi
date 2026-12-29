@@ -504,6 +504,7 @@ fn is_cancellable(op: &str) -> bool {
             | "resolve"
             | "endpoint_health"
             | "chat_emotes"
+            | "twitch_chat_emotes"
     )
 }
 

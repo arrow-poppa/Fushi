@@ -223,7 +223,7 @@ pub fn split_links(text: &str) -> Vec<ChatFragment> {
     out
 }
 
-fn emote_path_ok(id: &str) -> bool {
+pub(crate) fn emote_path_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id

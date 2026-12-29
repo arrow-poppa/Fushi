@@ -61,11 +61,14 @@ interface class TwitchClient {
        _webSessionVault = webSessionVault,
        _libraryPath = libraryPath;
 
-  /// Scopes needed for chat read/write and the followed-streams list.
+  /// Scopes needed for chat read/write, the followed-streams list and the user's
+  /// own emotes. A session from before a scope was added stays signed in and only
+  /// lacks what the scope is for.
   static const defaultScopes = [
     'user:read:chat',
     'user:write:chat',
     'user:read:follows',
+    'user:read:emotes',
   ];
 
   final TwitchVault _vault;
@@ -1363,6 +1366,15 @@ interface class TwitchClient {
     'chat_emotes',
     {'broadcasterId': broadcasterId},
     ChannelEmotes.fromJson,
+  );
+
+  /// Twitch's own emotes for a channel's chat: the global ones, the channel's, and
+  /// with the `user:read:emotes` scope what the account can use there. One of them
+  /// failing makes the answer [TwitchEmoteCatalog.partial]; all of them, an error.
+  Future<TwitchEmoteCatalog> twitchChatEmotes(String broadcasterId) => _read(
+    'twitch_chat_emotes',
+    {'broadcasterId': broadcasterId},
+    TwitchEmoteCatalog.fromJson,
   );
 
   Future<ChatSessionMetrics> chatMetrics() => _schedule(

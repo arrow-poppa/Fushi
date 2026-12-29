@@ -101,7 +101,7 @@ fn good<T>(
 
 /// `raw` when it is a plain `https` address on the service's own picture host `cdn`. Some answers
 /// leave the scheme out. AVIF is refused because not every platform decodes it.
-fn cdn_url(raw: &str, cdn: &str) -> Option<String> {
+pub(crate) fn cdn_url(raw: &str, cdn: &str) -> Option<String> {
     let url = if raw.starts_with("//") {
         Url::parse(&format!("https:{raw}"))
     } else {
@@ -120,7 +120,7 @@ fn cdn_url(raw: &str, cdn: &str) -> Option<String> {
 }
 
 /// A name is matched against one word of a message, so one that holds a space never matches.
-fn name_ok(name: &str) -> bool {
+pub(crate) fn name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
         && !name.chars().any(|c| c.is_whitespace() || c.is_control())

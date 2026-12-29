@@ -450,6 +450,7 @@ void main() {
         final start = twitch.mock.where('POST /oauth2/device').single.form;
         expect(start['client_id'], 'testclient');
         expect(start['scopes'], contains('user:read:chat'));
+        expect(start['scopes'], contains('user:read:emotes'));
 
         expect(
           (await client.pollDeviceLogin()).status,
@@ -905,6 +906,7 @@ void main() {
         expect(url.queryParameters['state'], challenge.state);
         expect(url.queryParameters['redirect_uri'], redirect);
         expect(url.queryParameters['scope'], contains('user:read:chat'));
+        expect(url.queryParameters['scope'], contains('user:read:emotes'));
         expect(url.queryParameters.containsKey('client_secret'), isFalse);
 
         // A wrong state fails and burns the attempt.
@@ -1253,6 +1255,90 @@ void main() {
         (await _fails(client.channelEmotes('somechannel'))).code,
         'invalid_request',
       );
+    });
+
+    test('Twitch emotes follow what the sign-in may read', () async {
+      Map<String, Object?> row(String id, String name, {String? owner}) => {
+        'id': id,
+        'name': name,
+        'format': ['static', 'animated'],
+        'scale': ['1.0', '2.0', '3.0'],
+        'theme_mode': ['light', 'dark'],
+        if (owner != null) ...{
+          'emote_type': 'subscriptions',
+          'owner_id': owner,
+        },
+      };
+      for (final reads in [false, true]) {
+        final twitch = await _Twitch.start();
+        if (reads) twitch.scopes = TwitchClient.defaultScopes;
+        void serve(
+          String path,
+          List<Object?> rows,
+        ) => twitch.mock.routes['GET /helix/chat/emotes$path'] =
+            (seen, response) => _reply(response, 200, {
+              'data': rows,
+              'template':
+                  'https://static-cdn.jtvnw.net/emoticons/v2/{{id}}/{{format}}/{{theme_mode}}/{{scale}}',
+            });
+        serve('/global', [row('25', 'Kappa')]);
+        serve('', [row('c1', 'chanHi'), row('c2', 'chanBye')]);
+        serve('/user', [
+          row('25', 'Kappa'),
+          row('o1', 'otherHi', owner: '200'),
+          row('c1', 'chanHi', owner: '100'),
+        ]);
+        final client = await _newClient(twitch, _Vault());
+        await _signIn(client);
+
+        final emotes = await client.twitchChatEmotes('100');
+        List<String> names(List<TwitchEmote> list) => [
+          for (final emote in list) emote.name,
+        ];
+        expect(emotes.hasUserScope, reads);
+        expect(emotes.userComplete, reads);
+        expect(emotes.partial, isFalse);
+        expect(names(emotes.global), ['Kappa']);
+        expect(names(emotes.user), reads ? ['chanHi', 'otherHi'] : isEmpty);
+        expect(
+          names(emotes.channel),
+          reads ? ['chanBye'] : ['chanHi', 'chanBye'],
+        );
+        final kappa = emotes.global.single;
+        expect(
+          kappa.url,
+          'https://static-cdn.jtvnw.net/emoticons/v2/25/animated/dark/2.0',
+        );
+        expect(kappa.animated, isTrue);
+        expect((kappa.emoteType, kappa.ownerId), ('globals', null));
+        if (reads) {
+          final other = emotes.user.last;
+          expect((other.emoteType, other.ownerId), ('subscriptions', '200'));
+        }
+        final user = twitch.mock.where('GET /helix/chat/emotes/user').toList();
+        expect(user, hasLength(reads ? 1 : 0));
+        for (final seen in user) {
+          expect(seen.uri.queryParameters, {
+            'user_id': '42',
+            'broadcaster_id': '100',
+          });
+        }
+        expect(client.authenticated, isTrue);
+        expect(
+          (await _fails(client.twitchChatEmotes('../x'))).code,
+          'invalid_request',
+        );
+
+        // Twitch refusing the account's own list costs only that list.
+        twitch.mock.routes['GET /helix/chat/emotes/user'] = (seen, response) =>
+            _reply(response, 403, {'status': 403, 'message': 'refused'});
+        final fewer = await client.twitchChatEmotes('100');
+        expect(fewer.partial, reads);
+        expect(fewer.user, isEmpty);
+        expect(names(fewer.channel), ['chanHi', 'chanBye']);
+        expect(client.authenticated, isTrue);
+        expect(twitch.mock.count('GET /helix/chat/emotes/global'), 1);
+      }
     });
 
     test('fixtures resolve without any network request', () async {
@@ -2815,7 +2901,9 @@ final class _Twitch {
 
   /// Long enough to look like a token to the core's redaction.
   static const tail = 'SECRETSECRETSECRETSECRET';
-  static const scopes = [
+
+  /// What the user agrees to when signing in.
+  var scopes = <String>[
     'user:read:chat',
     'user:write:chat',
     'user:read:follows',

@@ -6,6 +6,8 @@
 //! structured `unsupported_by_helix_api` error. The follow *relationship* is read through
 //! `GET /channels/followed`.
 
+mod chat_emotes;
+
 use crate::auth::AuthManager;
 use crate::config::{Ctx, MAX_BODY_BYTES};
 use crate::error::{TwError, TwResult, code};
@@ -14,7 +16,7 @@ use crate::net::{
     read_limited, status_error,
 };
 use crate::util::{
-    backoff_ms, get_bool, get_str, get_str_list, get_u64, jitter_unit, lock, now_ms,
+    backoff_ms, get_bool, get_str, get_str_list, get_u64, jitter_unit, lock, mono_ms, now_ms,
     optional_channel, valid_id, valid_login,
 };
 use futures_util::future::join_all;
@@ -81,6 +83,7 @@ impl Query {
 pub struct Helix {
     auth: Arc<AuthManager>,
     limiter: Mutex<RateLimiter>,
+    global_emotes: Mutex<Option<chat_emotes::GlobalEmotes>>,
 }
 
 fn build_url(ctx: &Ctx, path: &str, query: &[(String, String)]) -> TwResult<url::Url> {
@@ -112,6 +115,7 @@ impl Helix {
         Arc::new(Self {
             auth,
             limiter: Mutex::new(RateLimiter::default()),
+            global_emotes: Mutex::new(None),
         })
     }
 
@@ -228,6 +232,7 @@ impl Helix {
             "clips" => self.clips(ctx, req).await,
             "schedule" => self.schedule(ctx, req).await,
             "send_chat_message" => self.send_chat_message(ctx, req).await,
+            "twitch_chat_emotes" => self.twitch_chat_emotes(ctx, req, mono_ms()).await,
             _ => return None,
         };
         Some(result)

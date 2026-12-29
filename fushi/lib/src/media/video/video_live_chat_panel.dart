@@ -9,6 +9,7 @@ import 'package:fushi/src/media/video/live_chat_name_color.dart';
 import 'package:fushi/src/media/video/subtitle_transcript_text.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_emote.dart';
+import 'package:fushi/src/media/video/video_live_chat_emote_picker.dart';
 import 'package:fushi/src/media/video/video_live_chat_emote_store.dart';
 import 'package:fushi/src/media/video/video_sidebar_gamepad_host.dart';
 import 'package:fushi/src/media/video/video_subtitle_jump_panel.dart'
@@ -31,6 +32,19 @@ const int kVideoLiveChatCurrentWindowMs = 5000;
 /// 列表离底部（最新消息）超过这么远就算用户在往回翻：停止跟随、冻结列表。
 const double _kFollowBreakPx = 48;
 
+/// A window lower than this is a phone on its side: the room under the video, or the
+/// height beside it, is only a few rows of emotes.
+const double _kLowWindow = 500;
+
+/// How the list and the emote picker share the height that the header and the composer
+/// leave. Shares, so that they fit whatever is left, next to an open keyboard too.
+const int _kListShare = 2;
+const int _kPickerShare = 3;
+const int _kPickerShareLow = 6;
+
+/// While the user types what to search for, which is with the keyboard open.
+const int _kPickerShareSearching = 18;
+
 /// The clock time of a live message, `HH:MM` on a 24 hour clock in the device's
 /// time zone.
 String liveChatClockTime(DateTime at) {
@@ -46,6 +60,17 @@ typedef _MessageSpan = ({
   double textSize,
   int decodeHeight,
   InlineSpan span,
+});
+
+/// Everything the emote picker is built from.
+typedef _PickerInputs = ({
+  LiveChatEmotePickerSource source,
+  LiveChatEmoteStore store,
+  int decodeHeight,
+  ColorScheme colorScheme,
+  Color background,
+  bool headerScrolls,
+  double bottomInset,
 });
 
 /// 命中聊天栏某条消息的某个字符（查词浮层 dismiss barrier 用，同字幕列表 BUG-874）。
@@ -197,6 +222,41 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
 
   Future<void> _send() => widget.chat.sendDraft();
 
+  final FocusNode _draftFocus = FocusNode();
+  final FocusNode _emoteSearchFocus = FocusNode();
+
+  /// Whether the emote picker is open. It then has the place of the keyboard.
+  bool _picking = false;
+
+  /// The picker as last built. Every batch of messages rebuilds this panel, and none
+  /// of them changes it.
+  (_PickerInputs, Widget)? _picker;
+
+  /// The way back from the picker is typing on.
+  void _toggleEmotes() {
+    setState(() => _picking = !_picking);
+    if (_picking) {
+      _draftFocus.unfocus();
+    } else {
+      _draftFocus.requestFocus();
+    }
+  }
+
+  void _onDraftFocus() {
+    if (_draftFocus.hasFocus && _picking) setState(() => _picking = false);
+  }
+
+  /// The search takes the room of the list while it has the focus.
+  void _onEmoteSearchFocus() {
+    if (_picking) setState(() {});
+  }
+
+  void _writeEmote(LiveChatEmote emote) {
+    // What is on its way must stay as it is, to be cleared when it was sent.
+    if (widget.chat.sending) return;
+    _draft.value = insertLiveChatEmote(_draft.value, emote.name);
+  }
+
   Widget _realtimeBody(Widget child) => Listener(
     onPointerDown: (e) {
       _pointers.add(e.pointer);
@@ -315,6 +375,8 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     VideoChatLoad.panels++;
     _showDraft();
     _draft.addListener(_keepDraft);
+    _draftFocus.addListener(_onDraftFocus);
+    _emoteSearchFocus.addListener(_onEmoteSearchFocus);
     widget.chat.addListener(_onChatChanged);
     widget.chat.position.addListener(_onPosition);
     widget.chat.attachViewer();
@@ -352,6 +414,8 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       oldWidget.chat.detachViewer();
       _showDraft();
       _first = _last = null;
+      _picking = false;
+      _picker = null;
       _pointers.clear();
       widget.chat.addListener(_onChatChanged);
       widget.chat.position.addListener(_onPosition);
@@ -374,6 +438,8 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
     widget.chat.freeze(this, false);
     widget.chat.detachViewer();
     _draft.dispose();
+    _draftFocus.dispose();
+    _emoteSearchFocus.dispose();
     widget.hitTester?.unbind(_hitTest);
     _scroll.dispose();
     super.dispose();
@@ -571,6 +637,11 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
       realtime: widget.chat.realtime,
     );
     _emoteDecodeHeight = liveChatEmoteDecodeHeightOf(context, widget.fontSize);
+    final LiveChatEmotePickerSource? emotes = widget.chat.canSend
+        ? widget.chat.emotePicker
+        : null;
+    final LiveChatEmotePickerSource? opened = _picking ? emotes : null;
+    final bool low = MediaQuery.sizeOf(context).height < _kLowWindow;
     return Material(
       type: MaterialType.transparency,
       child: Container(
@@ -586,6 +657,7 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
             _buildHeader(context, cs),
             const FushiDividerControl(height: 1),
             Expanded(
+              flex: _kListShare,
               child: Stack(
                 children: <Widget>[
                   Positioned.fill(
@@ -601,20 +673,41 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
             ),
             if (widget.chat.canSend) ...<Widget>[
               const FushiDividerControl(height: 1),
-              _buildComposer(cs),
+              _buildComposer(cs, emotes, picking: opened != null),
             ],
+            if (opened != null)
+              Expanded(
+                flex: _emoteSearchFocus.hasFocus
+                    ? _kPickerShareSearching
+                    : low
+                    ? _kPickerShareLow
+                    : _kPickerShare,
+                child: _buildPicker(opened, headerScrolls: low),
+              ),
           ],
         ),
       ),
     );
   }
 
-  /// The bar to write from: one filled capsule with the send button inside. The
-  /// button lights up once there is something to send.
-  Widget _buildComposer(ColorScheme cs) => Padding(
-    padding: EdgeInsets.fromLTRB(8, 4, 8, 4 + widget.safeAreaInsets.bottom),
+  /// The bar to write from: one filled capsule with the send button inside, after the
+  /// one for [emotes] if the chat has a picker. The send button lights up once there is
+  /// something to send.
+  Widget _buildComposer(
+    ColorScheme cs,
+    LiveChatEmotePickerSource? emotes, {
+    required bool picking,
+  }) => Padding(
+    padding: EdgeInsets.fromLTRB(
+      8,
+      4,
+      8,
+      // The picker is what is at the bottom while it is open.
+      4 + (picking ? 0 : widget.safeAreaInsets.bottom),
+    ),
     child: FushiTextFieldControl(
       controller: _draft,
+      focusNode: _draftFocus,
       enabled: !widget.chat.sending,
       textInputAction: TextInputAction.send,
       onSubmitted: (_) => _send(),
@@ -624,21 +717,75 @@ class _VideoLiveChatPanelState extends State<VideoLiveChatPanel> {
         errorText: widget.chat.sendFailed
             ? t.video_live_chat_send_failed
             : null,
-        suffixIcon: ValueListenableBuilder<TextEditingValue>(
-          valueListenable: _draft,
-          builder: (BuildContext _, TextEditingValue draft, Widget? _) =>
-              FushiIconButtonControl(
-                tooltip: t.send,
-                icon: const FushiIcon(FushiIcons.arrowUp),
-                color: cs.primary,
-                onPressed: widget.chat.sending || draft.text.trim().isEmpty
-                    ? null
-                    : _send,
+        suffixIcon: emotes == null
+            ? _buildSend(cs)
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  FushiIconButtonControl(
+                    key: const ValueKey<String>('video-live-chat-emote-toggle'),
+                    tooltip: picking
+                        ? emotes.text.keyboard
+                        : emotes.text.tooltip,
+                    icon: picking
+                        ? const FushiIcon(FushiIcons.keyboard)
+                        : const LiveChatEmoteIcon(),
+                    color: cs.onSurfaceVariant,
+                    onPressed: _toggleEmotes,
+                  ),
+                  _buildSend(cs),
+                ],
               ),
-        ),
       ),
     ),
   );
+
+  Widget _buildSend(ColorScheme cs) => ValueListenableBuilder<TextEditingValue>(
+    valueListenable: _draft,
+    builder: (BuildContext _, TextEditingValue draft, Widget? _) =>
+        FushiIconButtonControl(
+          tooltip: t.send,
+          icon: const FushiIcon(FushiIcons.arrowUp),
+          color: cs.primary,
+          onPressed: widget.chat.sending || draft.text.trim().isEmpty
+              ? null
+              : _send,
+        ),
+  );
+
+  Widget _buildPicker(
+    LiveChatEmotePickerSource source, {
+    required bool headerScrolls,
+  }) {
+    final _PickerInputs inputs = (
+      source: source,
+      store: _emotes,
+      decodeHeight: _emoteDecodeHeight,
+      colorScheme: widget.colorScheme,
+      background: _surface,
+      headerScrolls: headerScrolls,
+      bottomInset: widget.safeAreaInsets.bottom,
+    );
+    if (_picker case (
+      final _PickerInputs last,
+      final Widget picker,
+    ) when last == inputs) {
+      return picker;
+    }
+    final Widget picker = LiveChatEmotePicker(
+      source: inputs.source,
+      store: inputs.store,
+      decodeHeight: inputs.decodeHeight,
+      colorScheme: inputs.colorScheme,
+      background: inputs.background,
+      headerScrolls: inputs.headerScrolls,
+      bottomInset: inputs.bottomInset,
+      searchFocus: _emoteSearchFocus,
+      onPick: _writeEmote,
+    );
+    _picker = (inputs, picker);
+    return picker;
+  }
 
   /// What the list has to keep clear at the bottom: nothing when the composer
   /// is there, which takes the inset itself.

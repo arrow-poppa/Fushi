@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_emote_store.dart';
 
 /// The frames of one emote. Every frame is a real image, so that a leak or a use after
@@ -162,6 +163,33 @@ final class FakeEmoteServer implements LiveChatEmoteFiles {
     final FakeEmoteCodec codec = FakeEmoteCodec(emote);
     codecs.putIfAbsent(url, () => <FakeEmoteCodec>[]).add(codec);
     return codec;
+  }
+}
+
+/// Offers the emotes a test gives it.
+final class FakeEmotePicker extends ChangeNotifier
+    implements LiveChatEmotePickerSource {
+  FakeEmotePicker(this._groups);
+
+  /// How often a picker came on screen.
+  int opened = 0;
+  @override
+  void open() => opened++;
+
+  @override
+  LiveChatEmotePickerText get text => const (
+    tooltip: 'Emotes',
+    keyboard: 'Keyboard',
+    empty: 'None',
+    noMatches: 'None found',
+  );
+
+  List<LiveChatEmoteGroup> _groups;
+  @override
+  List<LiveChatEmoteGroup> get groups => _groups;
+  set groups(List<LiveChatEmoteGroup> value) {
+    _groups = value;
+    notifyListeners();
   }
 }
 

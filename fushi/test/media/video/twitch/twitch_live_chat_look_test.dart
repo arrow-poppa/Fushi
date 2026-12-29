@@ -13,6 +13,8 @@ import 'package:fushi/src/media/video/twitch/twitch_embed_player_page.dart';
 import 'package:fushi/src/media/video/twitch/twitch_live_chat_controller.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
+import 'package:fushi/src/media/video/video_live_chat_emote_picker.dart';
+import 'package:fushi/src/media/video/video_live_chat_emote_store.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_orientation_policy.dart';
 import 'package:fushi/src/media/video/video_portrait_layout.dart';
@@ -26,9 +28,16 @@ import 'package:fushi/src/utils/components/glass/fushi_glass_scope.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../helpers/fake_live_chat_emotes.dart';
+
 /// A chat that shows the given messages, live or replayed.
 final class _Chat extends VideoLiveChatController {
-  _Chat(this.messages, {this.realtime = true, this.canSend = false});
+  _Chat(
+    this.messages, {
+    this.realtime = true,
+    this.canSend = false,
+    this.emotePicker,
+  });
 
   @override
   final List<LiveChatEntry> messages;
@@ -36,6 +45,8 @@ final class _Chat extends VideoLiveChatController {
   final bool realtime;
   @override
   final bool canSend;
+  @override
+  final LiveChatEmotePickerSource? emotePicker;
   @override
   final ValueNotifier<int?> position = ValueNotifier<int?>(100000);
 
@@ -388,6 +399,187 @@ void main() {
     }
   });
 
+  /// Beside the video on a small phone on its side, at the least width the panel can
+  /// be dragged to.
+  Future<_Chat> pumpNarrow(
+    WidgetTester tester, {
+    required bool glass,
+    bool channelBar = true,
+    LiveChatEmotePickerSource? emotePicker,
+    LiveChatEmoteStore? emoteStore,
+  }) async {
+    tester.view.physicalSize = const Size(640, 360);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final double width = videoLiveChatPanelWidth(
+      screenWidth: 640,
+      customWidth: 1,
+    );
+    expect(width, 200);
+    final _Chat chat = _Chat(
+      <LiveChatEntry>[
+        _entry(
+          text: 'averyveryverylongwordwithoutanyspaceinit and some more',
+          receivedAt: DateTime(2026, 1, 2, 20, 25),
+        ),
+      ],
+      canSend: true,
+      emotePicker: emotePicker,
+    );
+    addTearDown(chat.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: _theme(Brightness.dark, glass: glass),
+        home: FushiGlassScope(
+          child: Scaffold(
+            body: Align(
+              alignment: Alignment.centerRight,
+              child: Builder(
+                builder: (BuildContext context) => VideoLiveChatPanel(
+                  chat: chat,
+                  emoteStore: emoteStore,
+                  width: width,
+                  colorScheme: Theme.of(context).colorScheme,
+                  headerBanner: !channelBar
+                      ? null
+                      : TwitchThemeScope(
+                          child: TwitchPlayerChannelHeader(
+                            info: const TwitchPlayerChannelInfo(
+                              login: 'a_channel_with_a_long_name',
+                              displayName: 'A_Channel_With_A_Long_Name',
+                              title: 'A title that does not fit either',
+                              category: 'Just Chatting',
+                              viewerCount: 12345,
+                              isPartner: true,
+                            ),
+                            onTap: () {},
+                          ),
+                        ),
+                  onClose: () {},
+                  onLookup: (_, _, _) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byType(VideoLiveChatPanel)).width, 200);
+    expect(tester.takeException(), isNull);
+    return chat;
+  }
+
+  for (final bool glass in <bool>[false, true]) {
+    testWidgets('there is room to pick emotes on a small phone on its side, '
+        '${glass ? 'Apple' : 'MD3'}', (WidgetTester tester) async {
+      final LiveChatEmoteStore store = FakeEmoteServer().store(
+        now: fakeEmoteTime(tester),
+      );
+      addTearDown(store.didHaveMemoryPressure);
+      LiveChatEmoteGroup group(String name, {LiveChatEmoteNotice? notice}) =>
+          LiveChatEmoteGroup(
+            name: name,
+            notice: notice,
+            sections: <LiveChatEmoteSection>[
+              LiveChatEmoteSection(
+                title: 'A title that needs more than one line here',
+                emotes: <LiveChatEmote>[
+                  for (int i = 0; i < 200; i++)
+                    LiveChatEmote(
+                      name: '${name}ALongEmoteName$i',
+                      url: 'https://emotes.invalid/$name$i.webp',
+                    ),
+                ],
+              ),
+            ],
+          );
+      final _Chat chat = await pumpNarrow(
+        tester,
+        glass: glass,
+        emoteStore: store,
+        emotePicker: FakeEmotePicker(<LiveChatEmoteGroup>[
+          group(
+            'Twitch',
+            notice: LiveChatEmoteNotice(
+              text: 'To see the emotes you have, sign in again.',
+              action: 'Somewhere in the settings',
+              onAction: () {},
+            ),
+          ),
+          for (final String name in <String>['7TV', 'BTTV', 'FFZ']) group(name),
+        ]),
+      );
+      final Finder composer = find.byType(FushiTextFieldControl).first;
+      final Finder toggle = find.byKey(
+        const ValueKey<String>('video-live-chat-emote-toggle'),
+      );
+      final Finder picker = find.byType(LiveChatEmotePicker);
+      // Both buttons are inside of the field, and there is room to type beside them.
+      final Rect field = tester.getRect(composer);
+      final Finder buttons = find.descendant(
+        of: composer,
+        matching: find.byType(FushiIconButtonControl),
+      );
+      expect(buttons, findsNWidgets(2));
+      for (int i = 0; i < 2; i++) {
+        final Rect button = tester.getRect(buttons.at(i));
+        expect(button.left, greaterThanOrEqualTo(field.left));
+        expect(button.right, lessThanOrEqualTo(field.right));
+      }
+      expect(
+        tester
+            .getSize(
+              find.descendant(
+                of: composer,
+                matching: find.byType(EditableText),
+              ),
+            )
+            .width,
+        greaterThan(48),
+      );
+
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(tester.getRect(picker).bottom, 360);
+      expect(tester.getSize(picker).height, greaterThan(140));
+
+      // Down to the emotes, past the search box and the chips.
+      await tester.drag(picker, const Offset(0, -250));
+      await tester.pumpAndSettle();
+      final Finder tiles = find.byWidgetPredicate(
+        (Widget widget) => switch (widget.key) {
+          ValueKey<String>(:final String value) => value.startsWith(
+            'video-live-chat-emote-Twitch',
+          ),
+          _ => false,
+        },
+      );
+      expect(tester.getSize(tiles.first).width, greaterThanOrEqualTo(44));
+      await tester.tapAt(tester.getCenter(picker));
+      await tester.pumpAndSettle();
+      expect(chat.draft, startsWith('TwitchALongEmoteName'));
+
+      // With the keyboard of the search there is hardly anything left.
+      await tester.drag(picker, const Offset(0, 900));
+      await tester.pumpAndSettle();
+      await tester.showKeyboard(
+        find.byKey(const ValueKey<String>('video-live-chat-emote-search')),
+      );
+      tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(tester.getRect(picker).bottom, 160);
+      await tester.enterText(
+        find.byKey(const ValueKey<String>('video-live-chat-emote-search')),
+        'name1',
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   for (final (String look, bool glass, bool channelBar)
       in <(String, bool, bool)>[
         ('MD3', false, true),
@@ -396,60 +588,7 @@ void main() {
       ]) {
     testWidgets('fits the least width it can be dragged to in landscape, '
         '$look', (WidgetTester tester) async {
-      tester.view.physicalSize = const Size(640, 360);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      final double width = videoLiveChatPanelWidth(
-        screenWidth: 640,
-        customWidth: 1,
-      );
-      expect(width, 200);
-      final _Chat chat = _Chat(<LiveChatEntry>[
-        _entry(
-          text: 'averyveryverylongwordwithoutanyspaceinit and some more',
-          receivedAt: DateTime(2026, 1, 2, 20, 25),
-        ),
-      ], canSend: true);
-      addTearDown(chat.dispose);
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: _theme(Brightness.dark, glass: glass),
-          home: FushiGlassScope(
-            child: Scaffold(
-              body: Align(
-                alignment: Alignment.centerRight,
-                child: Builder(
-                  builder: (BuildContext context) => VideoLiveChatPanel(
-                    chat: chat,
-                    width: width,
-                    colorScheme: Theme.of(context).colorScheme,
-                    headerBanner: !channelBar
-                        ? null
-                        : TwitchThemeScope(
-                            child: TwitchPlayerChannelHeader(
-                              info: const TwitchPlayerChannelInfo(
-                                login: 'a_channel_with_a_long_name',
-                                displayName: 'A_Channel_With_A_Long_Name',
-                                title: 'A title that does not fit either',
-                                category: 'Just Chatting',
-                                viewerCount: 12345,
-                                isPartner: true,
-                              ),
-                              onTap: () {},
-                            ),
-                          ),
-                    onClose: () {},
-                    onLookup: (_, _, _) {},
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(tester.getSize(find.byType(VideoLiveChatPanel)).width, 200);
-      expect(tester.takeException(), isNull);
+      await pumpNarrow(tester, glass: glass, channelBar: channelBar);
       // Apple's word for closing takes the room the channel bar needs.
       expect(
         find.text(t.video_live_chat_done),

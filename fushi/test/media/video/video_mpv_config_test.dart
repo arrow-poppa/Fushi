@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/video_mpv_config.dart';
 import 'package:fushi_engine/media/video/bluray/bluray_source.dart'
     show BlurayEdlSegment, buildBlurayEdlUri;
+import 'package:media_kit/media_kit.dart' show PlayerConfiguration;
 
 void main() {
   group('parseMpvConf', () {
@@ -729,6 +730,78 @@ keep-open=yes
           ]),
         ),
         isFalse,
+      );
+    });
+  });
+
+  group('liveMpvLatencyConf', () {
+    Map<String, String> built(String? profile, {String userConf = ''}) =>
+        buildMpvProperties(
+          VideoMpvConfig.defaults.copyWith(
+            rawConf: liveMpvLatencyConf(profile) + userConf,
+          ),
+        );
+
+    test('low latency starts at the last segment and buffers little', () {
+      final Map<String, String> m = built('low_latency');
+      expect(
+        m['demuxer-lavf-o'],
+        '$kMediaKitDemuxerLavfOptions,live_start_index=-1',
+      );
+      expect(m['cache-secs'], '1.5');
+      expect(m['cache-pause-wait'], '0.1');
+      expect(m['demuxer-lavf-probesize'], '65536');
+      expect(m['demuxer-lavf-analyzeduration'], '0.5');
+    });
+
+    test('low bandwidth waits longer and starts where FFmpeg does', () {
+      final Map<String, String> m = built('low_bandwidth');
+      expect(m['cache-secs'], '6');
+      expect(m['cache-pause-wait'], '0.5');
+      expect(m, isNot(contains('demuxer-lavf-o')));
+    });
+
+    test('any other profile changes nothing', () {
+      for (final String? profile in <String?>['standard', null, 'other']) {
+        expect(liveMpvLatencyConf(profile), isEmpty, reason: '$profile');
+      }
+      expect(built('standard'), buildMpvProperties(VideoMpvConfig.defaults));
+    });
+
+    test('the user\'s own mpv.conf wins, line by line', () {
+      final Map<String, String> m = built(
+        'low_latency',
+        userConf: 'demuxer-lavf-o=live_start_index=-2\ncache-secs=10',
+      );
+      expect(m['demuxer-lavf-o'], 'live_start_index=-2');
+      expect(m['cache-secs'], '10');
+      expect(m['cache-pause-wait'], '0.1');
+    });
+
+    // A write to demuxer-lavf-o replaces the list media_kit made at creation. An
+    // upgrade that changes that list has to change ours with it.
+    test('repeats every demuxer option media_kit sets', () {
+      final String source = File(
+        '../ci/patches/hosted/media_kit-1.2.6/lib/src/player/native/player/real.dart',
+      ).readAsStringSync();
+      final String list = RegExp(
+        r"'demuxer-lavf-o': \[(.*?)\]\.join\(','\)",
+        dotAll: true,
+      ).firstMatch(source)!.group(1)!;
+      final String whitelist = const PlayerConfiguration().protocolWhitelist
+          .join(',');
+      expect(whitelist, contains('https'));
+      expect(
+        <String>[
+          for (final RegExpMatch m in RegExp(r"'([^']*=.*)'").allMatches(list))
+            m
+                .group(1)!
+                .replaceFirst(
+                  r"${configuration.protocolWhitelist.join(',')}",
+                  whitelist,
+                ),
+        ].join(','),
+        kMediaKitDemuxerLavfOptions,
       );
     });
   });

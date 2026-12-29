@@ -3,6 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/mpv_cache_snapshot.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart'
     show VideoLiveChatController;
+import 'package:fushi/src/media/video/video_mpv_config.dart'
+    show liveMpvLatencyConf;
 import 'package:fushi/src/media/video/video_player_controller.dart';
 import 'package:fushi/src/media/video/video_watch_tracker.dart'
     show shouldPersistStreamPosition;
@@ -265,12 +267,13 @@ void main() {
     Future<TwitchVideoClient> opened(
       TwitchPlaylistProbe probe, {
       ResolvedPlaybackSource? resolved,
+      String latencyProfile = 'standard',
     }) async {
       final TwitchVideoClient video = TwitchVideoClient(
         chat: _noChat,
         channel: 'test',
         title: 'Test',
-        latencyProfile: 'standard',
+        latencyProfile: latencyProfile,
         resolve: () async => resolved ?? signed(),
         probe: probe,
       );
@@ -293,6 +296,45 @@ void main() {
       // The last three segments, not three target durations.
       expect(hint.startOffset, const Duration(seconds: 6));
       expect(hint.startDelay, const Duration(milliseconds: 7500));
+    });
+
+    test('low latency starts one segment before the edge', () async {
+      final DateTime edge = DateTime.utc(2040);
+      for (final (String profile, int seconds) in <(String, int)>[
+        (kTwitchLatencyLow, 2),
+        (kTwitchLatencyLowBandwidth, 6),
+        (kTwitchLatencyStandard, 6),
+      ]) {
+        final TwitchVideoClient video = await opened(
+          (_, {timeout}) async => playlist(edge: edge, serverTime: edge),
+          latencyProfile: profile,
+        );
+        expect(
+          video.liveTimingHint!.startOffset,
+          Duration(seconds: seconds),
+          reason: profile,
+        );
+      }
+    });
+
+    test('the delay counts from where the player is told to start', () {
+      expect(
+        liveMpvLatencyConf(kTwitchLatencyLow),
+        contains(
+          'live_start_index=-${twitchLiveStartSegments(kTwitchLatencyLow)}\n',
+        ),
+      );
+      for (final String profile in <String>[
+        kTwitchLatencyStandard,
+        kTwitchLatencyLowBandwidth,
+      ]) {
+        // FFmpeg's own default.
+        expect(twitchLiveStartSegments(profile), 3);
+        expect(
+          liveMpvLatencyConf(profile),
+          isNot(contains('live_start_index')),
+        );
+      }
     });
 
     test('without a server clock the device clock dates the edge', () async {

@@ -40,6 +40,9 @@ on:
       - 'fushi/lib/src/media/video/video_orientation_policy.dart'
       - 'fushi/lib/src/media/video/video_portrait_layout.dart'
       - 'fushi/lib/src/media/video/video_split_handle.dart'
+      - 'fushi/lib/src/media/video/video_mpv_config.dart'
+      - 'fushi/test/media/video/video_mpv_config_test.dart'
+      - 'ci/patches/hosted/media_kit-*/**'
       - 'fushi/test/media/video/fake_live_stream.dart'
       - 'fushi/test/pages/video_live_handoff_wiring_test.dart'
       - 'fushi/test/pages/portrait_live_lookup_popup_test.dart'
@@ -309,7 +312,7 @@ jobs:
           lib/src/media/video/video_live_chat_{controller,emote,emote_store,panel,replay}.dart
           lib/src/diagnostics/video_chat_load.dart lib/src/utils/net/app_http_image.dart
           lib/src/media/video/video_background_media_session.dart
-          lib/src/media/video/{mpv_cache_snapshot,video_player_controller,video_watch_tracker}.dart lib/src/sync/remote_video_client.dart
+          lib/src/media/video/{mpv_cache_snapshot,video_mpv_config,video_player_controller,video_watch_tracker}.dart lib/src/sync/remote_video_client.dart
           lib/src/media/video/{video_live_stats,video_live_stats_overlay,video_portrait_live_overlay}.dart
           lib/src/pages/implementations/video_fushi_page.dart lib/src/pages/implementations/video_library_shell.dart
           lib/src/pages/implementations/media_library_shell.dart lib/src/pages/implementations/browse_online_sources_view.dart
@@ -319,7 +322,7 @@ jobs:
           lib/src/pages/shared/default_subtab_preferences.dart lib/src/settings/settings_schema_navigation.dart
           lib/src/pages/implementations/home_page.dart test/pages/video_library_shell_twitch_test.dart
           test/media/video/video_live_{chat_emote_store,chat_emotes,stats,stats_overlay,stats_sampling,play_pause}_test.dart
-          test/media/video/{subtitle_transcript_text,video_background_media_session,video_portrait_live_overlay}_test.dart
+          test/media/video/{subtitle_transcript_text,video_background_media_session,video_mpv_config,video_portrait_live_overlay}_test.dart
           test/helpers/fake_live_chat_emotes.dart test/diagnostics/video_chat_load_test.dart test/utils/net/app_image_file_service_retry_test.dart
           lib/src/media/video/{video_live_mini_player,video_live_mini_player_host}.dart
           lib/src/media/playback_route_marks.dart lib/src/anki/source_review_navigation.dart
@@ -340,7 +343,7 @@ jobs:
           test/lookup/{latin_word_lookup,hyphenated_compound_lookup}_test.dart
           test/media/video/{strm_stream_launch,subtitle_lookup_term,subtitle_transcript_text,video_live_chat_panel,youtube_live_chat_replay}_test.dart
           test/media/video/video_live_{chat_emote_store,chat_emotes,stats,stats_overlay,stats_sampling,play_pause}_test.dart
-          test/media/video/{video_background_media_session,video_portrait_live_overlay}_test.dart
+          test/media/video/{video_background_media_session,video_mpv_config,video_portrait_live_overlay}_test.dart
           test/diagnostics/{video_diag_wiring_guard,video_chat_load}_test.dart test/utils/net/app_image_file_service_retry_test.dart
           test/pages/{video_play_pause_tap_arena_guard,video_mobile_controls_guard,video_controls_size_parity_static}_test.dart
           test/pages/video_library_shell_test.dart test/pages/video_library_shell_twitch_test.dart

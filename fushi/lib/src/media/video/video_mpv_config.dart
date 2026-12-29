@@ -962,6 +962,37 @@ Future<void> applyNetworkCachePropertiesToPlayer(
   await setMpvPropertiesInOrder(player, buildNetworkCacheProperties());
 }
 
+/// What media_kit gives `demuxer-lavf-o` when it creates a player. libmpv replaces
+/// the whole list on a write, so whoever adds an option has to repeat these: the
+/// retries of a failed segment and the allowed protocols are among them.
+final String kMediaKitDemuxerLavfOptions = <String>[
+  'seg_max_retry=5',
+  'strict=experimental',
+  'allowed_extensions=ALL',
+  'protocol_whitelist=[${const PlayerConfiguration().protocolWhitelist.join(',')}]',
+].join(',');
+
+/// The mpv.conf lines for a live stream played with [latencyProfile], to be put
+/// before the user's own ones, which win. Empty for a profile that changes nothing.
+///
+/// FFmpeg starts a live playlist three segments before its end. `low_latency` starts
+/// at the last one and probes and buffers as little as playback can do with: less
+/// delay, and less to live on when the network stalls. `low_bandwidth` keeps that
+/// distance and waits longer before it goes on after a stall.
+///
+/// Call it for live streams only: libmpv keeps the `demuxer-lavf-*` values for
+/// whatever the same player opens next.
+String liveMpvLatencyConf(String? latencyProfile) => switch (latencyProfile) {
+  'low_latency' =>
+    'demuxer-lavf-o=$kMediaKitDemuxerLavfOptions,live_start_index=-1\n'
+        'cache-secs=1.5\n'
+        'cache-pause-wait=0.1\n'
+        'demuxer-lavf-probesize=65536\n'
+        'demuxer-lavf-analyzeduration=0.5\n',
+  'low_bandwidth' => 'cache-secs=6\ncache-pause-wait=0.5\n',
+  _ => '',
+};
+
 /// 构建「彻底关闭 libmpv 内置字幕渲染 + 禁止自动重选字幕轨」的属性 map。纯函数。
 ///
 /// 根治 TODO-080/092 的双层竞态根因（BUG-190）：[VideoPlayerController.load] 只调一次

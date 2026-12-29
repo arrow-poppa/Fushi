@@ -7843,10 +7843,11 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
         );
     VideoMpvConfig mpvConfig = VideoMpvConfig.decode(appModel.videoMpvConfig);
     // Apply defaults before user options, so explicit mpv.conf values win.
-    if (_mediaCapabilities?.isLive == true &&
-        _mediaCapabilities?.latencyProfile == 'low_latency') {
+    if (_mediaCapabilities?.isLive == true) {
       mpvConfig = mpvConfig.copyWith(
-        rawConf: 'cache-secs=3\ncache-pause-wait=0.15\n${mpvConfig.rawConf}',
+        rawConf:
+            liveMpvLatencyConf(_mediaCapabilities?.latencyProfile) +
+            mpvConfig.rawConf,
       );
     }
     // 解析启用的 mpv 着色器为绝对路径（桌面 libmpv 生效，移动端最终静默）。

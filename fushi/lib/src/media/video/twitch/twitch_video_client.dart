@@ -44,16 +44,19 @@ bool isValidTwitchPlaybackSource(
       (String key) => !_kAllowedPlaybackHeaders.contains(key.toLowerCase()),
     );
 
-/// Segments between where libmpv starts and the end of a live playlist (the
-/// `live_start_index` of FFmpeg's HLS demuxer, which Fushi leaves alone).
-const int _kLiveStartSegments = 3;
+/// Segments between where libmpv starts and the end of a live playlist: the
+/// `live_start_index` of FFmpeg's HLS demuxer, which `liveMpvLatencyConf` sets for
+/// [latencyProfile] and which is three without it.
+int twitchLiveStartSegments(String latencyProfile) =>
+    latencyProfile == 'low_latency' ? 1 : 3;
 
 /// Where a player that opens [media] now starts in the broadcast, or null when
 /// its newest segment has no date.
 RemoteVideoLiveTimingHint? _liveTimingOf(
   HlsPlaylistInfo media,
-  DateTime fetchedAt,
-) {
+  DateTime fetchedAt, {
+  required String latencyProfile,
+}) {
   if (!media.isLive || media.segments.isEmpty) return null;
   final HlsSegment last = media.segments.last;
   final DateTime? start = DateTime.tryParse(last.programDateTime ?? '');
@@ -63,7 +66,7 @@ RemoteVideoLiveTimingHint? _liveTimingOf(
     serverTime: media.serverTime,
     edgeTime: start.add(last.duration),
     startOffset: media.segments.reversed
-        .take(_kLiveStartSegments)
+        .take(twitchLiveStartSegments(latencyProfile))
         .fold(
           Duration.zero,
           (Duration total, HlsSegment segment) => total + segment.duration,
@@ -349,7 +352,11 @@ final class TwitchVideoClient
         inspected != null && inspected.isLive && inspected.supportsDvr;
     _timing = inspected == null
         ? null
-        : _liveTimingOf(inspected, DateTime.now());
+        : _liveTimingOf(
+            inspected,
+            DateTime.now(),
+            latencyProfile: latencyProfile,
+          );
     // The source's expiry covers its own address and what signed it, such as a
     // token that only the master playlist needs. A variant that was looked at
     // answers for itself, even when the answer is that it does not say.

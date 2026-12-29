@@ -240,9 +240,35 @@ fn emotes_of(response: &Value, kind: &str, owner: Option<&str>) -> TwResult<Vec<
         .collect())
 }
 
-/// One reply out of the three answers. Every emote is in it once: a global one under `global`,
-/// one that the account can use under `user` with this channel's first, and what the channel has
-/// beyond that under `channel`. The error is the first one, and only when nothing answered.
+/// What a reply has already.
+#[derive(Default)]
+struct Seen<'a> {
+    ids: HashSet<&'a str>,
+    names: HashSet<&'a str>,
+}
+
+impl<'a> Seen<'a> {
+    /// The `emotes` that are new by id and by name. A message carries only the name, so of the
+    /// smiley sets of Turbo and Prime, which all have a `:)`, one is enough.
+    fn unseen(&mut self, emotes: impl Iterator<Item = &'a ChatEmote>) -> Vec<&'a ChatEmote> {
+        emotes
+            .filter(|emote| {
+                let (id, name) = (emote.id.as_str(), emote.name.as_str());
+                let unseen = !self.ids.contains(id) && !self.names.contains(name);
+                if unseen {
+                    self.ids.insert(id);
+                    self.names.insert(name);
+                }
+                unseen
+            })
+            .collect()
+    }
+}
+
+/// One reply out of the three answers. Every emote and every name is in it once: a global one
+/// under `global`, one that the account can use under `user` with this channel's first, and what
+/// the channel has beyond that under `channel`. The error is the first one, and only when nothing
+/// answered.
 fn catalog(
     broadcaster: &str,
     has_scope: bool,
@@ -259,21 +285,14 @@ fn catalog(
     if let Some(error) = first_error.filter(|_| !answered) {
         return Err(error);
     }
-    let mut seen: HashSet<&str> = HashSet::new();
-    let global: Vec<&ChatEmote> = global
-        .iter()
-        .filter(|emote| seen.insert(emote.id.as_str()))
-        .collect();
     let (own, others): (Vec<&ChatEmote>, Vec<&ChatEmote>) = user
         .emotes
         .iter()
-        .filter(|emote| seen.insert(emote.id.as_str()))
         .partition(|emote| emote.owner_id.as_deref() == Some(broadcaster));
-    let channel: Vec<&ChatEmote> = channel
-        .iter()
-        .filter(|emote| seen.insert(emote.id.as_str()))
-        .collect();
-    let usable: Vec<&ChatEmote> = own.into_iter().chain(others).collect();
+    let mut seen = Seen::default();
+    let global = seen.unseen(global.iter());
+    let usable = seen.unseen(own.into_iter().chain(others));
+    let channel = seen.unseen(channel.iter());
     Ok(json!({
         "hasUserScope": has_scope,
         "userComplete": user.complete,
@@ -521,6 +540,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_is_listed_once_whatever_the_ids_are() {
+        let mock = Mock::start(|request: &Recorded| {
+            let rows = match request.path() {
+                "/helix/chat/emotes/global" => json!([row("1", ":)"), row("25", "Kappa")]),
+                "/helix/chat/emotes" => {
+                    json!([row("c2", ":D"), row("25", "late"), row("c3", "late")])
+                }
+                "/helix/chat/emotes/user" => json!([
+                    user_row("555555559", ":)", "smilies", "0"),
+                    user_row("1900", ":D", "smilies", "0"),
+                    user_row("555555560", ":D", "smilies", "0"),
+                    user_row("o1", "hi", "subscriptions", "200"),
+                    user_row("c1", "hi", "subscriptions", "100"),
+                ]),
+                _ => return Reply::json(404, &json!({})),
+            };
+            Reply::json(200, &answer(rows))
+        });
+        let reply = ask(&helix(&[USER_EMOTES_SCOPE]), &mock, 0).await.unwrap();
+        let found = |list: &str| -> Vec<String> {
+            let emotes = reply[list].as_array().unwrap().iter();
+            emotes
+                .map(|emote| format!("{} {}", vs(emote, "id"), vs(emote, "name")))
+                .collect()
+        };
+        assert_eq!(found("global"), ["1 :)", "25 Kappa"]);
+        assert_eq!(found("user"), ["c1 hi", "1900 :D"], "this channel's first");
+        assert_eq!(
+            found("channel"),
+            ["c3 late"],
+            "an emote left out for its id does not take its name"
+        );
+    }
+
+    #[tokio::test]
     async fn global_emotes_are_kept_for_a_while_and_a_failure_is_not() {
         let down = Arc::new(AtomicBool::new(true));
         let mock = Mock::start({
@@ -580,7 +634,8 @@ mod tests {
                     if path == refused {
                         return Reply::json(403, &json!({"message": "no"}));
                     }
-                    Reply::json(200, &answer(json!([row(&path.len().to_string(), "One")])))
+                    let list = path.rsplit('/').next().unwrap_or_default();
+                    Reply::json(200, &answer(json!([row(list, list)])))
                 }
             });
             let reply = ask(&helix(&[USER_EMOTES_SCOPE]), &mock, 0).await.unwrap();

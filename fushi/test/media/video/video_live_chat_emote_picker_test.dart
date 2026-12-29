@@ -347,6 +347,74 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a name is there once for each service', (
+    WidgetTester tester,
+  ) async {
+    LiveChatEmote face(String picture) =>
+        LiveChatEmote(name: ':)', url: _url(picture));
+    final LiveChatEmote hi = LiveChatEmote(name: 'Hi', url: _url('hi'));
+    final LiveChatEmoteStore store = (await _pictures(tester, <String>[
+      'robot',
+      'monkey',
+      'plain',
+      '7tv',
+      'hi',
+    ])).$2;
+    final _Chat chat = _Chat(
+      emotePicker: FakeEmotePicker(<LiveChatEmoteGroup>[
+        LiveChatEmoteGroup(
+          name: 'Twitch',
+          sections: <LiveChatEmoteSection>[
+            LiveChatEmoteSection(
+              title: 'Mine',
+              emotes: <LiveChatEmote>[face('robot'), hi, face('monkey')],
+            ),
+            LiveChatEmoteSection(
+              title: 'Everyone',
+              emotes: <LiveChatEmote>[face('plain')],
+            ),
+          ],
+        ),
+        LiveChatEmoteGroup(
+          name: '7TV',
+          sections: <LiveChatEmoteSection>[
+            LiveChatEmoteSection(
+              title: 'Here',
+              emotes: <LiveChatEmote>[face('7tv')],
+            ),
+          ],
+        ),
+      ]),
+    );
+    await _pump(tester, chat, store);
+    await _tap(tester, _toggle);
+    List<String> pictures() => <String>[
+      for (final LiveChatEmotePicture picture
+          in tester.widgetList<LiveChatEmotePicture>(
+            find.descendant(
+              of: _picker,
+              matching: find.byType(LiveChatEmotePicture),
+            ),
+          ))
+        picture.emote.url,
+    ];
+    // Twice in one section is once, the first of them. Another section has its own.
+    expect(_tiles(tester), <String>[':)', 'Hi', ':)']);
+    expect(pictures(), <String>[_url('robot'), _url('hi'), _url('plain')]);
+
+    // A search puts the sections of a service together, but not the services.
+    await tester.enterText(_search, ':');
+    await _settle(tester);
+    expect(find.text('Twitch'), findsOneWidget);
+    expect(find.text('7TV'), findsOneWidget);
+    expect(_tiles(tester), <String>[':)', ':)']);
+    expect(pictures(), <String>[_url('robot'), _url('7tv')]);
+    await _tap(tester, _tile(':)').first);
+    await _tap(tester, _tile(':)').last);
+    expect(chat.draft, ':) :) ');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('a tap writes the name, and what is written can be sent', (
     WidgetTester tester,
   ) async {

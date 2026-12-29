@@ -44,6 +44,16 @@ TextEditingValue insertLiveChatEmote(
   );
 }
 
+/// The first of [emotes] for each name. A tap writes the name, so another emote with it
+/// would write the same, and its tile is found by the name, too.
+List<LiveChatEmote> _oncePerName(Iterable<LiveChatEmote> emotes) {
+  final Set<String> names = <String>{};
+  return <LiveChatEmote>[
+    for (final LiveChatEmote emote in emotes)
+      if (names.add(emote.name)) emote,
+  ];
+}
+
 /// The face on the button that opens the picker, drawn like the app's other icons: a
 /// line of 1.75 in a box of 24, in the size and colour of the [IconTheme]. The icon
 /// font has no such glyph. Every design system shows the same one.
@@ -203,15 +213,16 @@ class _LiveChatEmotePickerState extends State<LiveChatEmotePicker> {
     if (mounted) setState(() {});
   }
 
-  /// The emotes of every service with [_query] in their name, by service.
+  /// The emotes of every service with [_query] in their name, by service. A name that
+  /// two services have is there for both.
   List<LiveChatEmoteSection> _matches(List<LiveChatEmoteGroup> groups) =>
       <LiveChatEmoteSection>[
         for (final LiveChatEmoteGroup group in groups)
-          if (<LiveChatEmote>[
+          if (_oncePerName(<LiveChatEmote>[
                 for (final LiveChatEmoteSection section in group.sections)
                   for (final LiveChatEmote emote in section.emotes)
                     if (emote.name.toLowerCase().contains(_query)) emote,
-              ]
+              ])
               case final List<LiveChatEmote> emotes when emotes.isNotEmpty)
             LiveChatEmoteSection(title: group.name, emotes: emotes),
       ];
@@ -370,17 +381,20 @@ class _LiveChatEmotePickerState extends State<LiveChatEmotePicker> {
     ),
   );
 
-  Widget _buildEmotes(List<LiveChatEmote> emotes) => SliverPadding(
-    padding: const EdgeInsets.symmetric(horizontal: 8),
-    sliver: SliverGrid.builder(
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 52,
+  Widget _buildEmotes(List<LiveChatEmote> emotes) {
+    final List<LiveChatEmote> tiles = _oncePerName(emotes);
+    return SliverPadding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      sliver: SliverGrid.builder(
+        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+          maxCrossAxisExtent: 52,
+        ),
+        itemCount: tiles.length,
+        itemBuilder: (BuildContext context, int index) =>
+            _buildEmote(context, tiles[index]),
       ),
-      itemCount: emotes.length,
-      itemBuilder: (BuildContext context, int index) =>
-          _buildEmote(context, emotes[index]),
-    ),
-  );
+    );
+  }
 
   Widget _buildEmote(BuildContext context, LiveChatEmote emote) => FushiTooltip(
     key: ValueKey<String>('video-live-chat-emote-${emote.name}'),

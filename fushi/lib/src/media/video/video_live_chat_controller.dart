@@ -63,6 +63,9 @@ abstract class VideoLiveChatController extends ChangeNotifier {
   VoidCallback? get onReSignIn => null;
   bool get canSend => false;
   Future<bool> send(String text) async => false;
+
+  /// The emotes there are to write with, or null when the chat has no picker.
+  LiveChatEmotePickerSource? get emotePicker => null;
   void freeze(Object owner, bool frozen) {}
 
   /// What is typed and not sent yet. A plain field, so that typing rebuilds
@@ -138,6 +141,72 @@ final class LiveChatEmote {
         uri.host.isNotEmpty &&
         uri.userInfo.isEmpty;
   }
+}
+
+/// What a chat offers its emote picker. A [Listenable] of its own: the chat notifies
+/// for every batch of messages, and none of them changes this.
+abstract interface class LiveChatEmotePickerSource implements Listenable {
+  LiveChatEmotePickerText get text;
+
+  /// One for each service, never empty, the one shown first at the start. A new list
+  /// whenever something in it changed.
+  List<LiveChatEmoteGroup> get groups;
+
+  /// The picker is on screen: load what is not there yet. Nothing is before that.
+  void open();
+}
+
+/// The wording of a picker that depends on whose emotes it shows.
+typedef LiveChatEmotePickerText = ({
+  /// What the button that opens it does, and the one that goes back to typing.
+  String tooltip,
+  String keyboard,
+
+  /// In place of the emotes, when a service has none and when a search finds none.
+  String empty,
+  String noMatches,
+});
+
+/// The emotes of one service.
+@immutable
+final class LiveChatEmoteGroup {
+  const LiveChatEmoteGroup({
+    required this.name,
+    required this.sections,
+    this.loading = false,
+    this.notice,
+  });
+
+  /// What the service is called. No two groups have the same.
+  final String name;
+
+  /// In the order shown, none of them empty.
+  final List<LiveChatEmoteSection> sections;
+  final bool loading;
+  final LiveChatEmoteNotice? notice;
+}
+
+/// Emotes under one title.
+@immutable
+final class LiveChatEmoteSection {
+  const LiveChatEmoteSection({required this.title, required this.emotes});
+
+  final String title;
+  final List<LiveChatEmote> emotes;
+}
+
+/// Why emotes are missing from a group, and the button that helps.
+@immutable
+final class LiveChatEmoteNotice {
+  const LiveChatEmoteNotice({
+    required this.text,
+    required this.action,
+    required this.onAction,
+  });
+
+  final String text;
+  final String action;
+  final VoidCallback onAction;
 }
 
 /// One piece of a message. The [text] of all of them, joined, is the message.

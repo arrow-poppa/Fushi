@@ -320,6 +320,9 @@ void main() {
     final FakeHubClient worker = rig.client;
     expect(worker.count('chat_join:demo'), 1);
     expect(worker.count('chat_emotes:99'), 1);
+    // Twitch's own are for the picker, which nobody opened.
+    expect(worker.count('twitch_chat_emotes:99'), 0);
+    expect(chat.emotePicker, isNotNull);
     expect(worker.countPrefix('resolve:'), 0);
 
     worker.sessions.add(_connected('fake', 1));

@@ -25,6 +25,15 @@ final class TwitchChatEmotes {
       _runs[entry] ??= build();
 }
 
+/// [emote] as the chat and its picker show it.
+LiveChatEmote liveChatEmoteOf(ThirdPartyEmote emote) => LiveChatEmote(
+  name: emote.name,
+  url: emote.url,
+  width: emote.width,
+  height: emote.height,
+  animated: emote.animated,
+);
+
 final RegExp _word = RegExp(r'\S+');
 final RegExp _spaces = RegExp(r'^ +$');
 
@@ -63,13 +72,7 @@ List<LiveChatRun> twitchChatRuns(
       plain.write(word);
       return;
     }
-    final LiveChatEmote emote = LiveChatEmote(
-      name: found.name,
-      url: found.url,
-      width: found.width,
-      height: found.height,
-      animated: found.animated,
-    );
+    final LiveChatEmote emote = liveChatEmoteOf(found);
     final LiveChatRun? before = runs.lastOrNull;
     final LiveChatEmote? base = before?.emote;
     final String between = plain.toString();

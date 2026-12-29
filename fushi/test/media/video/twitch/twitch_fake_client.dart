@@ -382,6 +382,15 @@ final class FakeHubClient extends Fake implements TwitchClient {
     return emotes;
   }
 
+  /// Twitch's own emotes for every channel.
+  TwitchEmoteCatalog twitchEmotes = const TwitchEmoteCatalog();
+
+  @override
+  Future<TwitchEmoteCatalog> twitchChatEmotes(String broadcasterId) async {
+    _record('twitch_chat_emotes:$broadcasterId');
+    return twitchEmotes;
+  }
+
   @override
   Future<void> leaveChat({ChatSession? only}) async {
     if (only != null && !identical(joined, only)) return;

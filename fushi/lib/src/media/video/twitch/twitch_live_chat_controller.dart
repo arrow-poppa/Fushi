@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 import 'package:fushi/src/media/video/twitch/twitch_chat_emotes.dart';
 import 'package:fushi/src/media/video/twitch/twitch_chat_trace.dart';
+import 'package:fushi/src/media/video/twitch/twitch_emote_picker.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/utils/misc/error_log_service.dart';
 import 'package:fushi_twitch/fushi_twitch.dart';
@@ -203,7 +204,10 @@ abstract interface class TwitchChatEmoteSource {
 }
 
 final class ClientChatTransport
-    implements TwitchChatTransport, TwitchChatEmoteSource {
+    implements
+        TwitchChatTransport,
+        TwitchChatEmoteSource,
+        TwitchEmoteCatalogSource {
   const ClientChatTransport(this.client, {required this.ensureSession});
   final Future<void> Function() ensureSession;
   final TwitchClient client;
@@ -233,6 +237,11 @@ final class ClientChatTransport
   @override
   Future<ChannelEmotes> channelEmotes(String broadcaster) =>
       client.channelEmotes(broadcaster);
+  @override
+  Future<TwitchEmoteCatalog> twitchChatEmotes(String broadcaster) =>
+      client.twitchChatEmotes(broadcaster);
+  @override
+  bool get readsUserEmotes => client.auth.scopes.contains('user:read:emotes');
   @override
   Future<String> refresh(String channel) async {
     final TwitchChannelProfile profile = await client.channelProfile(
@@ -288,6 +297,15 @@ final class TwitchLiveChatController extends VideoLiveChatController {
   final LiveChatNotice? Function()? blockedBy;
   @override
   final VoidCallback? onReSignIn;
+  late final TwitchEmotePicker? _emotePicker = switch (transport) {
+    final TwitchEmoteCatalogSource source => TwitchEmotePicker(
+      source,
+      onReSignIn: onReSignIn,
+    ),
+    _ => null,
+  };
+  @override
+  LiveChatEmotePickerSource? get emotePicker => _emotePicker;
   int? _refreshing;
   int? _loadingEmotes;
   @override
@@ -375,6 +393,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
 
   @override
   void retry() {
+    _emotePicker?.signInMayHaveChanged();
     if (_viewers > 0 && status == LiveChatStatus.failed) {
       _stop();
       unawaited(_join());
@@ -501,6 +520,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       // Empty is also what an outage looks like: keep the ones there are.
       if (_disposed || epoch != _epoch || emotes.byName.isEmpty) return;
       _window.emotes.byName = emotes.byName;
+      _emotePicker?.showThirdParty(emotes);
       notifyListeners();
     } on TwitchException {
       // Nothing is missing from the chat without them.
@@ -582,6 +602,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
       }
       _session = session;
       joined = true;
+      _emotePicker?.joined(session.broadcasterId);
       unawaited(_loadEmotes(session.broadcasterId, epoch));
       for (final ChatSessionEvent event in pendingSessions) {
         _handleSession(event);
@@ -649,6 +670,7 @@ final class TwitchLiveChatController extends VideoLiveChatController {
     _disposed = true;
     _viewers = 0;
     _stop();
+    _emotePicker?.dispose();
     super.dispose();
   }
 }

@@ -442,6 +442,25 @@ abstract final class TwitchText {
     _ => errorFor(code),
   };
 
+  // ── emote picker ─────────────────────────────────────────────────────────
+
+  static const String emotes = 'Emotes';
+  static const String emotesKeyboard = 'Keyboard';
+  static const String emotesNone = 'No emotes here';
+  static const String emotesNoMatches = 'No emotes found';
+  static const String emotesYours = 'Your emotes';
+  static const String emotesChannel = 'This channel';
+  static const String emotesChannelLocked = 'This channel, not unlocked';
+  static const String emotesGlobal = 'Global';
+  static const String emotesFailed = 'Not all Twitch emotes could be loaded.';
+
+  /// The sign-in is from before Fushi asked for `user:read:emotes`. The settings
+  /// offer signing in only to someone who is signed out.
+  static const String emotesNeedSignIn =
+      'To see the emotes you have from subscriptions, sign out of Twitch and '
+      'sign in again.';
+  static const String emotesSignIn = 'Twitch settings';
+
   // ── official embedded player & fallback ──────────────────────────────────
 
   static const String embedToggleChat = 'Toggle live chat';

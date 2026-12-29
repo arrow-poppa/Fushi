@@ -546,20 +546,21 @@ void main() {
       expect(tester.getSize(picker).height, greaterThan(140));
 
       // Down to the emotes, past the search box and the chips.
-      await tester.drag(picker, const Offset(0, -250));
-      await tester.pumpAndSettle();
-      final Finder tiles = find.byWidgetPredicate(
-        (Widget widget) => switch (widget.key) {
-          ValueKey<String>(:final String value) => value.startsWith(
-            'video-live-chat-emote-Twitch',
-          ),
-          _ => false,
-        },
+      final Finder tile = find.byKey(
+        const ValueKey<String>('video-live-chat-emote-TwitchALongEmoteName0'),
       );
-      expect(tester.getSize(tiles.first).width, greaterThanOrEqualTo(44));
-      await tester.tapAt(tester.getCenter(picker));
+      await tester.scrollUntilVisible(
+        tile,
+        60,
+        scrollable: find
+            .descendant(of: picker, matching: find.byType(Scrollable))
+            .first,
+      );
       await tester.pumpAndSettle();
-      expect(chat.draft, startsWith('TwitchALongEmoteName'));
+      expect(tester.getSize(tile).width, greaterThanOrEqualTo(44));
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(chat.draft, 'TwitchALongEmoteName0 ');
 
       // With the keyboard of the search there is hardly anything left.
       await tester.drag(picker, const Offset(0, 900));

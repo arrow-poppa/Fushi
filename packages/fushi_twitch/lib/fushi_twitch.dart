@@ -1733,3 +1733,60 @@ interface class TwitchClient {
     }
   }
 }
+
+/// A local manifest belongs to one playback generation. Its URL is a private
+/// capability and must never be persisted, logged or shared.
+final class TwitchLivePlaylist {
+  TwitchLivePlaylist(this.url, this._release);
+
+  final String url;
+  final void Function() _release;
+  bool _closed = false;
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _release();
+  }
+}
+
+/// Uses the existing cancellable playlist probe, including its time budget.
+/// Older libraries omit livePlaylistUrl and retain normal HLS playback.
+extension TwitchLivePrefetch on TwitchClient {
+  Future<HlsPlaylistInfo> fetchLivePlaylist(String url, {Duration? timeout}) =>
+      _read(
+        'hls_fetch',
+        {
+          'url': url,
+          'prefetch': true,
+          if (timeout != null) 'timeoutMs': timeout.inMilliseconds,
+        },
+        (data) {
+          final String? address = _so(data['livePlaylistUrl']);
+          final bool local =
+              address != null &&
+              RegExp(
+                r'^http://127\.0\.0\.1:[0-9]{1,5}/[a-f0-9]{48}/live\.m3u8$',
+              ).hasMatch(address);
+          return HlsPlaylistInfo.fromJson(
+            data,
+            livePlaylist: local
+                ? TwitchLivePlaylist(
+                    address,
+                    () => unawaited(_releaseLivePlaylist(address)),
+                  )
+                : null,
+          );
+        },
+      );
+
+  Future<void> _releaseLivePlaylist(String address) async {
+    try {
+      await _schedule<void>('hls_release', () async {
+        await _call('hls_release', {'url': address});
+      });
+    } on TwitchException {
+      // The native worker also ends leases on inactivity and worker shutdown.
+    }
+  }
+}

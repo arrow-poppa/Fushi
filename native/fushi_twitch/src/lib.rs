@@ -86,6 +86,7 @@ pub mod gql;
 pub mod helix;
 pub mod hls;
 pub mod lifecycle;
+mod live_playlist;
 pub mod net;
 pub mod notifier;
 pub mod resolver;
@@ -517,6 +518,7 @@ pub struct Core {
     fetcher: Arc<dyn Fetcher>,
     hub: Arc<EventHub>,
     resolvers: Arc<ResolverHub>,
+    live_playlists: live_playlist::Playlists,
     chat: ChatController,
     emotes: EmoteService,
     /// The wakeup gate of the `DartPort` event transport. The hub and the auth manager ring it
@@ -560,6 +562,7 @@ impl Core {
             fetcher,
             hub,
             resolvers,
+            live_playlists: live_playlist::Playlists::default(),
             chat,
             emotes,
             notifier,
@@ -714,7 +717,24 @@ impl Core {
                     hls_fetch_timeout(get_u64(req, "timeoutMs"), ctx.cfg.request_timeout_ms),
                 )
                 .await?;
-                Ok(json!(parse_playlist(&text, Some(&url))?))
+                let info = parse_playlist(&text, Some(&url))?;
+                let mut result = json!(info);
+                if get_bool(req, "prefetch") == Some(true) && info.is_live {
+                    if let Some(address) = self
+                        .live_playlists
+                        .open(url, &text, self.fetcher.clone(), self.filter.clone())
+                        .await
+                    {
+                        result["livePlaylistUrl"] = json!(address);
+                    }
+                }
+                Ok(result)
+            }
+            "hls_release" => {
+                if let Some(address) = get_str(req, "url") {
+                    self.live_playlists.release(&address);
+                }
+                Ok(json!({}))
             }
             // ---- resolvers
             "resolver_configure" => self.resolvers.configure(req, ctx.allow_local()),

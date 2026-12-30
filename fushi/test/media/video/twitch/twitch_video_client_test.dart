@@ -282,6 +282,64 @@ void main() {
       return video;
     }
 
+    test(
+      'prefetch changes only the low latency URL and counts completed time',
+      () async {
+        int releases = 0;
+        int probes = 0;
+        const String local = 'http://127.0.0.1:1234/test/live.m3u8';
+        for (final profile in ['standard', 'low_bandwidth', 'low_latency']) {
+          final video = TwitchVideoClient(
+            chat: _noChat,
+            channel: 'test',
+            title: 'Test',
+            latencyProfile: profile,
+            resolve: () async => signed(),
+            probe: (url, {timeout}) async => playlist(edge: DateTime.utc(2030)),
+            prefetchProbe: (url, {timeout}) async {
+              probes++;
+              return HlsPlaylistInfo.fromJson(
+                {
+                  'kind': 'media',
+                  'isLive': true,
+                  'supportsDvr': true,
+                  'segments': [
+                    {'durationSecs': 2.0},
+                    {
+                      'durationSecs': 1.9,
+                      'programDateTime': '2030-01-01T00:00:00Z',
+                    },
+                  ],
+                },
+                livePlaylist: TwitchLivePlaylist(local, () {
+                  releases++;
+                }),
+              );
+            },
+          );
+          final opened = await video.remoteVideoStreamUrls(video.info.id);
+          if (profile == 'low_latency') {
+            expect(opened.streamUrl, local);
+            expect(video.supportsDvr, isTrue);
+            expect(
+              video.liveTimingHint!.startOffset,
+              const Duration(milliseconds: 1900),
+            );
+            expect(video.liveBufferTargetSeconds, 1.9);
+            await video.remoteVideoStreamUrls(video.info.id);
+            expect(releases, 1);
+          } else {
+            expect(opened.streamUrl, 'https://example.org/720.m3u8');
+            expect(video.liveBufferTargetSeconds, isNull);
+          }
+          video.close();
+          video.close();
+        }
+        expect(probes, 2);
+        expect(releases, 2);
+      },
+    );
+
     test('the delay comes from the playlist, dated by one clock', () async {
       // The device's clock is years away from the server's here.
       final DateTime edge = DateTime.utc(2040, 1, 1, 12);

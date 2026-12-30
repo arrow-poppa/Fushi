@@ -279,16 +279,18 @@ void main() {
       expect(stream.latency, 9);
     });
 
-    test('starts from the buffer when the playlist has no dates', () {
+    test('keeps cache separate when the playlist has no dates', () {
       final _Stream stream = _Stream();
       stream.tracker.addSample(_sample(buffered: 1));
-      expect(stream.latency, 1, reason: 'nothing better is known yet');
+      expect(stream.latency, isNull);
+      expect(stream.tracker.view().bufferedSeconds, 1);
       stream.start();
       stream.tracker.addSample(_sample(buffered: 4));
       stream
         ..playing = false
         ..hold(5);
-      expect(stream.latency, closeTo(9, 0.001));
+      expect(stream.latency, isNull);
+      expect(stream.tracker.view().bufferedSeconds, 4);
     });
 
     test('is unknown before the first picture and the first sample', () {

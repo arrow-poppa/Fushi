@@ -975,15 +975,10 @@ final String kMediaKitDemuxerLavfOptions = <String>[
 /// The mpv.conf lines for a live stream played with [latencyProfile], to be put
 /// before the user's own ones, which win.
 ///
-/// FFmpeg starts a live playlist three segments before its end. Twitch lists a
-/// segment only once it is complete (its `#EXT-X-TWITCH-PREFETCH` ones are not
-/// read), so a player that starts at the very last one has nothing to spare:
-/// every playlist reload that comes a little late is a stall. `low_latency`
-/// therefore starts two segments back, about four seconds on Twitch, and waits
-/// half a second of data before it goes on after a stall. `low_bandwidth` keeps
-/// FFmpeg's distance and waits longer. Every other profile only waits a whole
-/// second after a stall (the network cache default of 0.35 s lets a live stream
-/// stop again a moment later, and each stop adds to the delay).
+/// FFmpeg counts backwards from the playlist tail. At -2, Twitch starts
+/// with one complete segment plus one in progress when the native adapter
+/// supplies a prefetch entry. Without a hint it retains two full segments.
+/// Keep the recovery threshold independent of the forward cache capacity.
 ///
 /// Call it for live streams only: libmpv keeps the `demuxer-lavf-*` values for
 /// whatever the same player opens next.

@@ -373,7 +373,7 @@ import 'package:fushi/src/media/video/twitch/twitch_strings.dart';
 import 'package:fushi/src/media/video/twitch/twitch_theme.dart';
 import 'package:fushi/src/media/video/twitch/twitch_video_client.dart';
 import 'package:fushi_twitch/fushi_twitch.dart'
-    show ResolvedPlaybackSource, TwitchClient;
+    show ResolvedPlaybackSource, TwitchClient, TwitchLivePrefetch;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/media/video/video_live_chat_panel.dart';
 import 'package:fushi/src/media/video/video_split_handle.dart';
@@ -1186,6 +1186,7 @@ Future<void> playTwitchLive(
                 hub.playbackSource == TwitchPlaybackSource.customEndpoint,
           ),
           probe: client.fetchPlaylist,
+          prefetchProbe: client.fetchLivePlaylist,
           chat: (ValueListenable<int?> position) =>
               buildLiveChat(position, TwitchChatPlayer.native),
         );

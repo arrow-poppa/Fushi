@@ -6304,6 +6304,8 @@ class VideoPlayerController extends ChangeNotifier
     final int loadToken = _loadToken;
     _notePlaybackIntent(true);
     _liveEdgeReopenRevision++;
+    _edgeSeekGeneration = _seekGeneration;
+    _liveControl.reset();
     // 重开后位置从头计：旧时间轴上的在途 seek、恢复守护与统计基线都作废（同 [load]）。
     _clearSeekTargetSnap();
     _setPendingSeekLanding(null);
@@ -6681,6 +6683,7 @@ class VideoPlayerController extends ChangeNotifier
   /// 样本不能写进新片的 notifier（与黑闪采样、章节读取同一条防 UAF 纪律）。
   void _startCacheSpeedSampling(Player player, int loadToken) {
     _stopCacheSpeedSampling();
+    _edgeSeekGeneration = _seekGeneration;
     _seekStreamIsHls = false;
     _seekableRangesSnapshot = const <MpvSeekableRange>[];
     _appliedHrSeekDemuxerOffset = null;
@@ -6694,6 +6697,7 @@ class VideoPlayerController extends ChangeNotifier
       _cacheSpeedSampleInFlight = true;
       unawaited(() async {
         try {
+          final int revision = _liveEdgeReopenRevision;
           final String raw = await _getMpvProperty('cache-speed');
           if (!_isCurrentLoad(player, loadToken)) return;
           final double? speed = double.tryParse(raw);
@@ -6704,7 +6708,8 @@ class VideoPlayerController extends ChangeNotifier
           if (!_isCurrentLoad(player, loadToken)) return;
           final double? cached = double.tryParse(cacheRaw);
           if (cached != null) networkCacheSeconds.value = cached;
-          if (cached != null) await _catchUpLive(player, loadToken, cached);
+          if (revision != _liveEdgeReopenRevision) return;
+          await _catchUpLive(player, loadToken, cached);
           if (!_isCurrentLoad(player, loadToken)) return;
           // BUG-3618：HLS 往缓冲外 seek 要给 demuxer 前移量，判据要知道容器与缓冲段。
           if (!formatKnown) {
@@ -6727,43 +6732,69 @@ class VideoPlayerController extends ChangeNotifier
     });
   }
 
-  /// A live stream is being played faster to win back delay (see
-  /// `video_live_catch_up.dart`). The speed the viewer sees stays [_lastSpeed].
-  bool _liveCatchingUp = false;
+  final LiveLatencyControl _liveControl = LiveLatencyControl();
+  final Stopwatch _liveClock = Stopwatch()..start();
+  int _edgeSeekGeneration = 0;
+  double _liveRateFactor = 1;
 
-  /// Plays a live stream that has fallen behind a little faster, and back at
-  /// [_lastSpeed] once it is near where its latency profile wants it. Never
-  /// while paused or waiting for data, and never with audio passthrough, which
-  /// cannot change speed.
   Future<void> _catchUpLive(
     Player player,
     int loadToken,
-    double cached,
+    double? cached,
   ) async {
-    final bool live =
-        mediaCapabilities?.isLive == true &&
-        mediaCapabilities?.hasLiveEdge == true;
-    final bool passthrough = (_appliedAudioSpdif ?? '').isNotEmpty;
-    final bool want =
-        live &&
-        !passthrough &&
+    final media = mediaCapabilities;
+    final bool following =
+        media?.isLive == true &&
+        media?.hasLiveEdge == true &&
+        _edgeSeekGeneration == _seekGeneration &&
+        (_appliedAudioSpdif ?? '').isEmpty &&
         player.state.playing &&
+        !_liveReopenUnconfirmed;
+    double rate = 1;
+    bool jump = false;
+    if (media?.latencyProfile == 'low_latency') {
+      final double? target = media is LiveBufferTarget
+          ? (media as LiveBufferTarget).liveBufferTargetSeconds
+          : null;
+      final decision = _liveControl.sample(
+        now: _liveClock.elapsed,
+        cached: cached,
+        target: target ?? liveCatchUpTargetSeconds('low_latency'),
+        followingLive: following,
+        buffering: player.state.buffering,
+      );
+      rate = decision.rate;
+      jump = decision.jump;
+    } else if (following &&
         !player.state.buffering &&
+        cached != null &&
         shouldCatchUpLive(
           cachedSeconds: cached,
-          targetSeconds: liveCatchUpTargetSeconds(
-            mediaCapabilities?.latencyProfile,
-          ),
-          catchingUp: _liveCatchingUp,
-        );
-    if (want == _liveCatchingUp) return;
-    _liveCatchingUp = want;
-    if (!_isCurrentLoad(player, loadToken)) return;
-    await player.setRate(want ? _lastSpeed * kLiveCatchUpRate : _lastSpeed);
+          targetSeconds: liveCatchUpTargetSeconds(media?.latencyProfile),
+          catchingUp: _liveRateFactor > 1,
+        )) {
+      rate = kLiveCatchUpRate;
+    }
+    final int revision = _liveEdgeReopenRevision;
+    if (rate != _liveRateFactor) {
+      await player.setRate(_lastSpeed * rate);
+      if (!_isCurrentLoad(player, loadToken)) return;
+      _liveRateFactor = rate;
+    }
+    if (jump &&
+        _isCurrentLoad(player, loadToken) &&
+        _liveEdgeReopenRevision == revision &&
+        _edgeSeekGeneration == _seekGeneration &&
+        player.state.playing &&
+        !player.state.buffering &&
+        _resumesAtLiveEdge) {
+      await reopenLiveEdge();
+    }
   }
 
   void _stopCacheSpeedSampling() {
-    _liveCatchingUp = false;
+    _liveRateFactor = 1;
+    _liveControl.reset(newLoad: true);
     _cacheSpeedTimer?.cancel();
     _cacheSpeedTimer = null;
     networkReadBytesPerSecond.value = null;

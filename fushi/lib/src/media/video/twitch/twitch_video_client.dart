@@ -1,9 +1,10 @@
-import 'dart:async' show TimeoutException;
+import 'dart:async' show TimeoutException, unawaited;
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:fushi/src/media/video/twitch/twitch_prefs.dart'
     show TwitchPlaybackSource;
+import 'package:fushi/src/media/video/video_live_catch_up.dart';
 import 'package:fushi/src/media/video/video_live_chat_controller.dart';
 import 'package:fushi/src/sync/remote_video_client.dart';
 import 'package:fushi_engine/sync/fushi_library_host_service.dart'
@@ -50,6 +51,18 @@ bool isValidTwitchPlaybackSource(
 int twitchLiveStartSegments(String latencyProfile) =>
     latencyProfile == 'low_latency' ? 2 : 3;
 
+/// The speculative entry does not belong to the dated, completed window.
+Duration _completedOffset(HlsPlaylistInfo media, String profile) {
+  final int count =
+      twitchLiveStartSegments(profile) - (media.livePlaylist == null ? 0 : 1);
+  return media.segments.reversed
+      .take(count)
+      .fold(
+        Duration.zero,
+        (Duration total, HlsSegment segment) => total + segment.duration,
+      );
+}
+
 /// Where a player that opens [media] now starts in the broadcast, or null when
 /// its newest segment has no date.
 RemoteVideoLiveTimingHint? _liveTimingOf(
@@ -65,12 +78,7 @@ RemoteVideoLiveTimingHint? _liveTimingOf(
     fetchedAt: fetchedAt,
     serverTime: media.serverTime,
     edgeTime: start.add(last.duration),
-    startOffset: media.segments.reversed
-        .take(twitchLiveStartSegments(latencyProfile))
-        .fold(
-          Duration.zero,
-          (Duration total, HlsSegment segment) => total + segment.duration,
-        ),
+    startOffset: _completedOffset(media, latencyProfile),
   );
 }
 
@@ -101,6 +109,7 @@ final class TwitchVideoClient
         RemoteVideoStreamNotice,
         RemoteVideoPlaybackCapabilities,
         RemoteVideoLiveStreamMetadata,
+        LiveBufferTarget,
         RemoteVideoClientConnections,
         VideoLiveChatSource {
   /// [noticeFor] says what the player should tell the viewer about a source it
@@ -118,6 +127,7 @@ final class TwitchVideoClient
     required String latencyProfile,
     required Future<ResolvedPlaybackSource> Function() resolve,
     TwitchPlaylistProbe? probe,
+    TwitchPlaylistProbe? prefetchProbe,
     required VideoLiveChatController Function(ValueListenable<int?>) chat,
     ResolvedPlaybackSource? initialSource,
     String? Function(ResolvedPlaybackSource source)? noticeFor,
@@ -130,6 +140,7 @@ final class TwitchVideoClient
          latencyProfile: latencyProfile,
          resolve: resolve,
          probe: probe,
+         prefetchProbe: prefetchProbe,
          chat: chat,
          initialSource: initialSource,
          noticeFor: noticeFor,
@@ -170,6 +181,7 @@ final class TwitchVideoClient
     required this.latencyProfile,
     required this.resolve,
     required this.probe,
+    this.prefetchProbe,
     required this.chat,
     ResolvedPlaybackSource? initialSource,
     this.noticeFor,
@@ -199,6 +211,11 @@ final class TwitchVideoClient
   final RemoteVideoInfo info;
   final Future<ResolvedPlaybackSource> Function() resolve;
   final TwitchPlaylistProbe? probe;
+  final TwitchPlaylistProbe? prefetchProbe;
+  TwitchLivePlaylist? _livePlaylist;
+  double? _bufferTarget;
+  @override
+  double? get liveBufferTargetSeconds => _bufferTarget;
   final VideoLiveChatController Function(ValueListenable<int?>)? chat;
   final String? Function(ResolvedPlaybackSource source)? noticeFor;
 
@@ -321,20 +338,46 @@ final class TwitchVideoClient
     final String uri = index < 0 ? source.sourceUri : variants[index].uri;
     HlsPlaylistInfo? inspected;
     if (generation != _generation) throw const TwitchException('cancelled');
+    // The low-latency probe can add one speculative segment. Keep the
+    // original remote URI for all other profiles and header-bearing sources.
+    final TwitchPlaylistProbe? inspect =
+        latencyProfile == 'low_latency' &&
+            kind == TwitchVideoKind.live &&
+            source.capabilities.hasLiveEdge
+        ? prefetchProbe ?? probe
+        : probe;
     // Master playlists alone cannot establish a DVR window. The native probe
     // cannot send endpoint-specific headers, so skip it when those are needed.
     if (source.isLive &&
         uri != source.sourceUri &&
-        probe != null &&
+        inspect != null &&
         source.headers.isEmpty) {
       try {
         // The probe gives up by itself. The timeout here also covers the time
         // that it waits behind other commands.
-        final HlsPlaylistInfo media = await probe!(
+        final Future<HlsPlaylistInfo> pending = inspect(
           uri,
           timeout: probeTimeout,
-        ).timeout(probeTimeout);
-        if (media.kind == 'media') inspected = media;
+        );
+        final HlsPlaylistInfo media = await pending.timeout(
+          probeTimeout,
+          onTimeout: () {
+            // A probe queued behind another command can complete after its
+            // caller has fallen back to the original address.
+            unawaited(
+              pending.then<void>(
+                (lateMedia) => lateMedia.livePlaylist?.close(),
+                onError: (Object _) {},
+              ),
+            );
+            throw TimeoutException('Twitch media playlist');
+          },
+        );
+        if (media.kind == 'media') {
+          inspected = media;
+        } else {
+          media.livePlaylist?.close();
+        }
       } on TwitchException catch (error) {
         if (error.code == 'blocked_by_filter' || error.code == 'cancelled') {
           rethrow;
@@ -344,7 +387,19 @@ final class TwitchVideoClient
         // Never delay libmpv startup waiting on optional DVR metadata.
       }
     }
-    if (generation != _generation) throw const TwitchException('cancelled');
+    if (generation != _generation) {
+      inspected?.livePlaylist?.close();
+      throw const TwitchException('cancelled');
+    }
+    _livePlaylist?.close();
+    _livePlaylist = inspected?.livePlaylist;
+    _bufferTarget = null;
+    if (latencyProfile == 'low_latency' &&
+        inspected != null &&
+        inspected.segments.isNotEmpty) {
+      final Duration offset = _completedOffset(inspected, latencyProfile);
+      _bufferTarget = (offset.inMilliseconds / 1000).clamp(1.5, 6.0).toDouble();
+    }
     _source = source;
     _variants = variants;
     _selected = index;
@@ -362,7 +417,7 @@ final class TwitchVideoClient
     // answers for itself, even when the answer is that it does not say.
     _expiresAt = inspected == null ? source.expiresAt : inspected.expiresAt;
     return RemoteVideoStreamUrls(
-      streamUrl: uri,
+      streamUrl: _livePlaylist?.url ?? uri,
       streamIsOriginalContainer: false,
     );
   }
@@ -398,6 +453,9 @@ final class TwitchVideoClient
   @override
   void close() {
     _closed = true;
+    _livePlaylist?.close();
+    _livePlaylist = null;
+    _bufferTarget = null;
     _generation++;
     _pendingInitialSource = null;
     _variants = const [];

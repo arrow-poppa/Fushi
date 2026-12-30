@@ -537,7 +537,7 @@ final class HlsSegment {
 }
 
 final class HlsPlaylistInfo {
-  HlsPlaylistInfo.fromJson(Map<String, dynamic> data)
+  HlsPlaylistInfo.fromJson(Map<String, dynamic> data, {this.livePlaylist})
     : kind = _s(data['kind']),
       variants = List.unmodifiable(
         _rows(data['variants']).map(HlsVariant.fromJson),
@@ -563,6 +563,10 @@ final class HlsPlaylistInfo {
   final String kind;
   final List<HlsVariant> variants;
   final List<HlsSegment> segments;
+
+  /// Present only when the local native worker created a live manifest.
+  /// Never decoded from a playlist or from resolver-supplied metadata.
+  final TwitchLivePlaylist? livePlaylist;
   final int segmentCount, mediaSequence;
   final Duration targetDuration, totalDuration;
   final bool isLive, isVod, ended, supportsDvr;

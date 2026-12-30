@@ -129,12 +129,8 @@ final class VideoLiveStatsTracker {
       _bitrateSamples++;
       _bitrateMean += (bitrate - _bitrateMean) / _bitrateSamples;
     }
-    final double? buffered = sample.demuxerCacheSeconds;
-    // Without a dated playlist the buffer is all that is known to lie between
-    // the player and the broadcast.
-    if (_anchor == null && _delivering && buffered != null) {
-      _anchorAt(buffered, _now());
-    }
+    // A cache size is useful on its own, but cannot establish the clock
+    // of the broadcast. Leave latency unknown until we have a dated anchor.
   }
 
   VideoLiveStatsView view({String? quality}) {
@@ -176,7 +172,7 @@ final class VideoLiveStatsTracker {
   double? _latencySeconds() {
     final double? buffered = _sample?.demuxerCacheSeconds;
     final _LatencyAnchor? anchor = _anchor;
-    if (anchor == null) return buffered;
+    if (anchor == null) return null;
     // What is buffered has been broadcast, so the delay cannot be less.
     return math.max(_delayAt(anchor, _now()), buffered ?? 0);
   }

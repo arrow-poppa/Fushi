@@ -32,3 +32,63 @@ bool shouldCatchUpLive({
 }) => catchingUp
     ? cachedSeconds > targetSeconds + kLiveCatchUpStopMargin
     : cachedSeconds > targetSeconds + kLiveCatchUpStartMargin;
+
+/// A live source can report the cushion it actually started with.
+abstract interface class LiveBufferTarget {
+  double? get liveBufferTargetSeconds;
+}
+
+/// One sample per second. A large cache alone cannot justify skipping video.
+/// Only an observed playback stall permits a single return to live, with
+/// consecutive samples and a cooldown to reject noisy demuxer estimates.
+final class LiveLatencyControl {
+  int _highSamples = 0;
+  bool _delivering = false;
+  bool _stalled = false;
+  Duration? _lastJump;
+  double _factor = 1;
+
+  void reset({bool newLoad = false}) {
+    _highSamples = 0;
+    _delivering = false;
+    _stalled = false;
+    _factor = 1;
+    if (newLoad) _lastJump = null;
+  }
+
+  ({double rate, bool jump}) sample({
+    required Duration now,
+    required double? cached,
+    required double target,
+    required bool followingLive,
+    required bool buffering,
+  }) {
+    if (!followingLive) {
+      reset();
+      return (rate: 1.0, jump: false);
+    }
+    if (buffering && _delivering) _stalled = true;
+    if (buffering || cached == null || !cached.isFinite || cached < 0) {
+      _factor = 1;
+      _highSamples = 0;
+      return (rate: 1.0, jump: false);
+    }
+    _delivering = true;
+    final double excess = cached - target;
+    if (excess < 1) _stalled = false;
+    _highSamples = _stalled && excess > 6 ? _highSamples + 1 : 0;
+    if (_highSamples >= 3 &&
+        (_lastJump == null || now - _lastJump! >= const Duration(minutes: 1))) {
+      reset();
+      _lastJump = now;
+      return (rate: 1.0, jump: true);
+    }
+    _factor = switch (excess) {
+      > 4 => 1.18,
+      > 1.5 => 1.08,
+      > 0.5 when _factor > 1 => 1.04,
+      _ => 1.0,
+    };
+    return (rate: _factor, jump: false);
+  }
+}

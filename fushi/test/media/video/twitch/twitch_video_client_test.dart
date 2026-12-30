@@ -340,6 +340,70 @@ void main() {
       },
     );
 
+    test(
+      'one fresh address bypasses the stalled prefetch route for this session',
+      () async {
+        int resolves = 0;
+        int releases = 0;
+        int prefetches = 0;
+        const String local = 'http://127.0.0.1:1234/test/live.m3u8';
+        final TwitchVideoClient video = TwitchVideoClient(
+          chat: _noChat,
+          channel: 'test',
+          title: 'Test',
+          latencyProfile: kTwitchLatencyLow,
+          initialSource: signed(),
+          resolve: () async {
+            resolves++;
+            return signed();
+          },
+          probe: (_, {timeout}) async => playlist(edge: DateTime.utc(2030)),
+          prefetchProbe: (_, {timeout}) async {
+            prefetches++;
+            return HlsPlaylistInfo.fromJson(
+              {'kind': 'media', 'isLive': true},
+              livePlaylist: TwitchLivePlaylist(local, () {
+                releases++;
+              }),
+            );
+          },
+        );
+        addTearDown(video.close);
+        expect(
+          (await video.remoteVideoStreamUrls(video.info.id)).streamUrl,
+          local,
+        );
+        expect(video.livePlaylistRoute, 'Prefetch');
+        video.streamVariantIndex = 0;
+        expect(video.preparePlaylistRecovery(), isTrue);
+        expect(video.preparePlaylistRecovery(), isFalse);
+        expect(releases, 0);
+        final renewed = await video.remoteVideoStreamUrls(video.info.id);
+        expect(renewed.streamUrl, 'https://example.org/720.m3u8');
+        expect(video.livePlaylistRoute, 'HLS (refreshed)');
+        expect(video.liveBufferTargetSeconds, 4);
+        expect(video.liveTimingHint!.startOffset, const Duration(seconds: 4));
+        expect(resolves, 1);
+        expect(prefetches, 1);
+        expect(releases, 1);
+        expect(video.preparePlaylistRecovery(), isFalse);
+        await video.remoteVideoStreamUrls(video.info.id);
+        expect(prefetches, 1);
+        expect(releases, 1);
+      },
+    );
+
+    test('plain HLS also renews only once', () async {
+      final TwitchVideoClient video = await opened(
+        (_, {timeout}) async => playlist(edge: DateTime.utc(2030)),
+      );
+      expect(video.livePlaylistRoute, 'HLS');
+      expect(video.preparePlaylistRecovery(), isTrue);
+      await video.remoteVideoStreamUrls(video.info.id);
+      expect(video.livePlaylistRoute, 'HLS (refreshed)');
+      expect(video.preparePlaylistRecovery(), isFalse);
+    });
+
     test('the delay comes from the playlist, dated by one clock', () async {
       // The device's clock is years away from the server's here.
       final DateTime edge = DateTime.utc(2040, 1, 1, 12);

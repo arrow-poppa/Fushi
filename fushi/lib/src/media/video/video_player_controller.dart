@@ -1230,9 +1230,8 @@ class VideoPlayerController extends ChangeNotifier
   /// means the address in play is still good.
   Future<bool> Function()? onResumeLive;
 
-  /// The address [reopenLiveEdge] went back to did not play, so a new one is
-  /// needed. Called at most once per reopen, and never again until the viewer
-  /// resumes the new stream, so it cannot loop.
+  /// Request a new live address on failed reopen or confirmed starvation.
+  /// Failed opens are consumed once. Mid-playback recovery is source-limited.
   VoidCallback? onLiveReopenFailed;
 
   /// Goes up with every [reopenLiveEdge]. Together with the load token it says
@@ -6306,6 +6305,7 @@ class VideoPlayerController extends ChangeNotifier
     _liveEdgeReopenRevision++;
     _edgeSeekGeneration = _seekGeneration;
     _liveControl.reset();
+    _liveStall.reset();
     // 重开后位置从头计：旧时间轴上的在途 seek、恢复守护与统计基线都作废（同 [load]）。
     _clearSeekTargetSnap();
     _setPendingSeekLanding(null);
@@ -6733,6 +6733,7 @@ class VideoPlayerController extends ChangeNotifier
   }
 
   final LiveLatencyControl _liveControl = LiveLatencyControl();
+  final LiveStallGuard _liveStall = LiveStallGuard();
   final Stopwatch _liveClock = Stopwatch()..start();
   int _edgeSeekGeneration = 0;
   double _liveRateFactor = 1;
@@ -6750,6 +6751,23 @@ class VideoPlayerController extends ChangeNotifier
         (_appliedAudioSpdif ?? '').isEmpty &&
         player.state.playing &&
         !_liveReopenUnconfirmed;
+    final Object? source = media;
+    final VoidCallback? renew = onLiveReopenFailed;
+    if (source is LivePlaylistRecovery &&
+        renew != null &&
+        _liveStall.sample(
+          now: _liveClock.elapsed,
+          followingLive:
+              following && _resumesAtLiveEdge && _liveResumeLoadToken == null,
+          buffering: player.state.buffering,
+          positionMs: player.state.position.inMilliseconds,
+          cached: cached,
+        ) &&
+        source.preparePlaylistRecovery()) {
+      _forgetLiveReopen();
+      renew();
+      return;
+    }
     double rate = 1;
     bool jump = false;
     if (media?.latencyProfile == 'low_latency') {
@@ -6795,6 +6813,7 @@ class VideoPlayerController extends ChangeNotifier
   void _stopCacheSpeedSampling() {
     _liveRateFactor = 1;
     _liveControl.reset(newLoad: true);
+    _liveStall.reset();
     _cacheSpeedTimer?.cancel();
     _cacheSpeedTimer = null;
     networkReadBytesPerSecond.value = null;

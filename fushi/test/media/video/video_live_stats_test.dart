@@ -99,6 +99,14 @@ void main() {
       });
     });
 
+    test('the selected playlist route is independent of measured latency', () {
+      final tracker = VideoLiveStatsTracker();
+      final rows = _rows(tracker.view(playlist: 'Prefetch'));
+      expect(rows['Playlist'], 'Prefetch');
+      expect(rows['HLS Latency'], '-');
+      expect(_rows(tracker.view()).containsKey('Playlist'), isFalse);
+    });
+
     test('every number carries its unit', () {
       expect(
         _rows(

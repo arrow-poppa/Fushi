@@ -38,6 +38,57 @@ abstract interface class LiveBufferTarget {
   double? get liveBufferTargetSeconds;
 }
 
+/// A source that can replace a stalled live playlist with a fresh one.
+/// The source owns the recovery budget across player reloads.
+abstract interface class LivePlaylistRecovery {
+  bool preparePlaylistRecovery();
+}
+
+/// A stalled live edge is separate from latency correction, which needs
+/// packets to play. Only uninterrupted, stationary buffering after startup
+/// qualifies. Progress in either playback or forward cache restarts the wait.
+final class LiveStallGuard {
+  static const Duration _stallWindow = Duration(seconds: 8);
+  static const Duration _maxInterval = Duration(seconds: 3);
+  Duration? _since;
+  Duration? _last;
+  int? _positionMs;
+  double _highWater = 0;
+
+  void reset() {
+    _since = _last = null;
+    _positionMs = null;
+    _highWater = 0;
+  }
+
+  bool sample({
+    required Duration now,
+    required bool followingLive,
+    required bool buffering,
+    required int positionMs,
+    required double? cached,
+  }) {
+    if (!followingLive || !buffering || positionMs <= 0) {
+      reset();
+      return false;
+    }
+    final double cache = cached != null && cached.isFinite && cached > 0
+        ? cached
+        : 0;
+    final Duration? previous = _last;
+    if (previous == null ||
+        now - previous > _maxInterval ||
+        positionMs != _positionMs ||
+        cache > _highWater + 0.1) {
+      _since = now;
+      _highWater = cache;
+    }
+    _positionMs = positionMs;
+    _last = now;
+    return now - _since! >= _stallWindow;
+  }
+}
+
 /// One sample per second. A large cache alone cannot justify skipping video.
 /// Only an observed playback stall permits a single return to live, with
 /// consecutive samples and a cooldown to reject noisy demuxer estimates.

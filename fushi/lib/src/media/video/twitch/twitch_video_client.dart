@@ -110,6 +110,7 @@ final class TwitchVideoClient
         RemoteVideoPlaybackCapabilities,
         RemoteVideoLiveStreamMetadata,
         LiveBufferTarget,
+        LivePlaylistRecovery,
         RemoteVideoClientConnections,
         VideoLiveChatSource {
   /// [noticeFor] says what the player should tell the viewer about a source it
@@ -213,6 +214,25 @@ final class TwitchVideoClient
   final TwitchPlaylistProbe? probe;
   final TwitchPlaylistProbe? prefetchProbe;
   TwitchLivePlaylist? _livePlaylist;
+  bool _recoveryRequested = false;
+  bool _usingRecoveredPlaylist = false;
+
+  /// Report the route handed to the player without disclosing a signed URL.
+  String get livePlaylistRoute => _livePlaylist != null
+      ? 'Prefetch'
+      : _usingRecoveredPlaylist
+      ? 'HLS (refreshed)'
+      : 'HLS';
+
+  @override
+  bool preparePlaylistRecovery() {
+    if (_closed || !isLive || !hasLiveEdge || _recoveryRequested) return false;
+    // Keep the old lease until its replacement is ready. A new player load
+    // must not enable the same failing speculative route or a reload loop.
+    _recoveryRequested = true;
+    return true;
+  }
+
   double? _bufferTarget;
   @override
   double? get liveBufferTargetSeconds => _bufferTarget;
@@ -341,7 +361,8 @@ final class TwitchVideoClient
     // The low-latency probe can add one speculative segment. Keep the
     // original remote URI for all other profiles and header-bearing sources.
     final TwitchPlaylistProbe? inspect =
-        latencyProfile == 'low_latency' &&
+        !_recoveryRequested &&
+            latencyProfile == 'low_latency' &&
             kind == TwitchVideoKind.live &&
             source.capabilities.hasLiveEdge
         ? prefetchProbe ?? probe
@@ -393,6 +414,7 @@ final class TwitchVideoClient
     }
     _livePlaylist?.close();
     _livePlaylist = inspected?.livePlaylist;
+    _usingRecoveredPlaylist = _recoveryRequested;
     _bufferTarget = null;
     if (latencyProfile == 'low_latency' &&
         inspected != null &&

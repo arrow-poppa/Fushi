@@ -133,11 +133,12 @@ final class VideoLiveStatsTracker {
     // of the broadcast. Leave latency unknown until we have a dated anchor.
   }
 
-  VideoLiveStatsView view({String? quality}) {
+  VideoLiveStatsView view({String? quality, String? playlist}) {
     final VideoMpvStatsSnapshot? sample = _sample;
     final double? measured = sample?.estimatedVfFps;
     return VideoLiveStatsView(
       quality: quality,
+      playlist: playlist,
       width: sample?.videoWidth,
       height: sample?.videoHeight,
       framesPerSecond: measured != null && measured > 0
@@ -195,6 +196,7 @@ final class VideoLiveStatsTracker {
 final class VideoLiveStatsView {
   const VideoLiveStatsView({
     this.quality,
+    this.playlist,
     this.width,
     this.height,
     this.framesPerSecond,
@@ -211,6 +213,7 @@ final class VideoLiveStatsView {
   static const String unknown = '-';
 
   final String? quality;
+  final String? playlist;
   final int? width;
   final int? height;
   final double? framesPerSecond;
@@ -229,6 +232,7 @@ final class VideoLiveStatsView {
   List<({String label, String value})> get rows =>
       <({String label, String value})>[
         (label: 'Quality', value: quality ?? unknown),
+        if (playlist != null) (label: 'Playlist', value: playlist!),
         (label: 'Resolution', value: _resolution()),
         (label: 'Est. Bitrate', value: _formatBitrate(bitrate)),
         (label: 'Avg Bitrate', value: _formatBitrate(averageBitrate)),

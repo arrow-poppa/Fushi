@@ -165,10 +165,14 @@ extension _VideoLiveStats on _VideoFushiPageState {
           (BuildContext context, VideoMpvStatsSnapshot? sample, Widget? _) {
             _observeLiveVideoStats();
             _liveVideoStatsTracker.addSample(sample);
+            final Object? client = _effectiveRemoteClient;
             return VideoLiveStatsOverlay(
               key: const ValueKey<String>('video-live-stats'),
               view: _liveVideoStatsTracker.view(
                 quality: _liveVideoStatsQuality,
+                playlist: client is TwitchVideoClient
+                    ? client.livePlaylistRoute
+                    : null,
               ),
               margin: margin,
             );

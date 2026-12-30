@@ -22,6 +22,8 @@ name: Android arm64 artifact (unsigned)
 #   （GitHub 要求 workflow_dispatch 的定义位于默认分支）。用 `types: [labeled]`
 #   而不是裸 `pull_request`，是为了不给每一条无关 PR 都挂上一次 Android 全量构建。
 on:
+  push:
+    branches: ['build/twitch-arm64-323a767']
   workflow_dispatch:
     inputs:
       stremio:
@@ -48,7 +50,8 @@ jobs:
     # 与 release.yml 的 Android release 构建同一上限；卡死时不占槽位到 360 分钟。
     timeout-minutes: 90
     if: >-
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'push'
+      || github.event_name == 'workflow_dispatch'
       || github.event.label.name == 'build-arm64'
     steps:
       - uses: actions/checkout@v6
@@ -239,7 +242,7 @@ jobs:
           bash native/fushi_stremio/verify_abi.sh native/fushi_stremio/prebuilt/android/arm64-v8a/libfushi_stremio.so
 
       - name: Bundle optional Twitch library
-        if: inputs.twitch
+        if: github.event_name == 'push' || inputs.twitch
         run: |
           bash native/fushi_twitch/build_android_so.sh "$ANDROID_NDK_LATEST_HOME" arm64-v8a
           bash native/fushi_twitch/verify_abi.sh native/fushi_twitch/prebuilt/android/arm64-v8a/libfushi_twitch.so
@@ -249,7 +252,7 @@ jobs:
       # in the repository variable FUSHI_TWITCH_CLIENT_ID. Without it the app
       # still builds, and the Twitch tab explains that sign-in is not set up.
       - name: Check the Twitch application Client ID
-        if: inputs.twitch
+        if: github.event_name == 'push' || inputs.twitch
         env:
           FUSHI_TWITCH_CLIENT_ID: ${{ vars.FUSHI_TWITCH_CLIENT_ID }}
         run: |
@@ -263,11 +266,11 @@ jobs:
       - name: Build arm64-v8a release APK
         working-directory: fushi
         env:
-          FUSHI_TWITCH_CLIENT_ID: ${{ inputs.twitch && vars.FUSHI_TWITCH_CLIENT_ID || '' }}
+          FUSHI_TWITCH_CLIENT_ID: ${{ (github.event_name == 'push' || inputs.twitch) && vars.FUSHI_TWITCH_CLIENT_ID || '' }}
         run: >-
           flutter build apk --release
           --dart-define=FUSHI_STREMIO=${{ inputs.stremio || false }}
-          --dart-define=FUSHI_TWITCH=${{ inputs.twitch || false }}
+          --dart-define=FUSHI_TWITCH=${{ github.event_name == 'push' || inputs.twitch || false }}
           --dart-define=FUSHI_TWITCH_CLIENT_ID="$FUSHI_TWITCH_CLIENT_ID"
           --target-platform android-arm64 --split-per-abi
           --build-number "$RELEASE_SEQUENCE"
@@ -282,7 +285,7 @@ jobs:
           done
 
       - name: Verify Twitch is present in the arm64 APK
-        if: inputs.twitch
+        if: github.event_name == 'push' || inputs.twitch
         working-directory: fushi
         run: |
           set -euo pipefail

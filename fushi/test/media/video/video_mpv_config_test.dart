@@ -742,30 +742,37 @@ keep-open=yes
           ),
         );
 
-    test('low latency starts at the last segment and buffers little', () {
+    test('low latency starts two segments back and keeps some data', () {
       final Map<String, String> m = built('low_latency');
       expect(
         m['demuxer-lavf-o'],
-        '$kMediaKitDemuxerLavfOptions,live_start_index=-1',
+        '$kMediaKitDemuxerLavfOptions,live_start_index=-2',
       );
-      expect(m['cache-secs'], '1.5');
-      expect(m['cache-pause-wait'], '0.1');
-      expect(m['demuxer-lavf-probesize'], '65536');
-      expect(m['demuxer-lavf-analyzeduration'], '0.5');
+      expect(m['cache-pause-wait'], '0.5');
+      expect(m['demuxer-lavf-analyzeduration'], '1');
+      // A short cache or a small probe left nothing to live on (stalls).
+      expect(m, isNot(contains('cache-secs')));
+      expect(m, isNot(contains('demuxer-lavf-probesize')));
     });
 
     test('low bandwidth waits longer and starts where FFmpeg does', () {
       final Map<String, String> m = built('low_bandwidth');
       expect(m['cache-secs'], '6');
-      expect(m['cache-pause-wait'], '0.5');
+      expect(m['cache-pause-wait'], '1.5');
       expect(m, isNot(contains('demuxer-lavf-o')));
     });
 
-    test('any other profile changes nothing', () {
+    test('any other profile only waits a second after a stall', () {
       for (final String? profile in <String?>['standard', null, 'other']) {
-        expect(liveMpvLatencyConf(profile), isEmpty, reason: '$profile');
+        expect(
+          liveMpvLatencyConf(profile),
+          'cache-pause-wait=1\n',
+          reason: '$profile',
+        );
       }
-      expect(built('standard'), buildMpvProperties(VideoMpvConfig.defaults));
+      final Map<String, String> m = built('standard');
+      expect(m['cache-pause-wait'], '1');
+      expect(m, isNot(contains('demuxer-lavf-o')));
     });
 
     test('the user\'s own mpv.conf wins, line by line', () {
@@ -775,7 +782,7 @@ keep-open=yes
       );
       expect(m['demuxer-lavf-o'], 'live_start_index=-2');
       expect(m['cache-secs'], '10');
-      expect(m['cache-pause-wait'], '0.1');
+      expect(m['cache-pause-wait'], '0.5');
     });
 
     // A write to demuxer-lavf-o replaces the list media_kit made at creation. An

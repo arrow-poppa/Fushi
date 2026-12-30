@@ -973,24 +973,27 @@ final String kMediaKitDemuxerLavfOptions = <String>[
 ].join(',');
 
 /// The mpv.conf lines for a live stream played with [latencyProfile], to be put
-/// before the user's own ones, which win. Empty for a profile that changes nothing.
+/// before the user's own ones, which win.
 ///
-/// FFmpeg starts a live playlist three segments before its end. `low_latency` starts
-/// at the last one and probes and buffers as little as playback can do with: less
-/// delay, and less to live on when the network stalls. `low_bandwidth` keeps that
-/// distance and waits longer before it goes on after a stall.
+/// FFmpeg starts a live playlist three segments before its end. Twitch lists a
+/// segment only once it is complete (its `#EXT-X-TWITCH-PREFETCH` ones are not
+/// read), so a player that starts at the very last one has nothing to spare:
+/// every playlist reload that comes a little late is a stall. `low_latency`
+/// therefore starts two segments back, about four seconds on Twitch, and waits
+/// half a second of data before it goes on after a stall. `low_bandwidth` keeps
+/// FFmpeg's distance and waits longer. Every other profile only waits a whole
+/// second after a stall (the network cache default of 0.35 s lets a live stream
+/// stop again a moment later, and each stop adds to the delay).
 ///
 /// Call it for live streams only: libmpv keeps the `demuxer-lavf-*` values for
 /// whatever the same player opens next.
 String liveMpvLatencyConf(String? latencyProfile) => switch (latencyProfile) {
   'low_latency' =>
-    'demuxer-lavf-o=$kMediaKitDemuxerLavfOptions,live_start_index=-1\n'
-        'cache-secs=1.5\n'
-        'cache-pause-wait=0.1\n'
-        'demuxer-lavf-probesize=65536\n'
-        'demuxer-lavf-analyzeduration=0.5\n',
-  'low_bandwidth' => 'cache-secs=6\ncache-pause-wait=0.5\n',
-  _ => '',
+    'demuxer-lavf-o=$kMediaKitDemuxerLavfOptions,live_start_index=-2\n'
+        'cache-pause-wait=0.5\n'
+        'demuxer-lavf-analyzeduration=1\n',
+  'low_bandwidth' => 'cache-secs=6\ncache-pause-wait=1.5\n',
+  _ => 'cache-pause-wait=1\n',
 };
 
 /// 构建「彻底关闭 libmpv 内置字幕渲染 + 禁止自动重选字幕轨」的属性 map。纯函数。

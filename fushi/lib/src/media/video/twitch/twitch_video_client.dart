@@ -48,7 +48,7 @@ bool isValidTwitchPlaybackSource(
 /// `live_start_index` of FFmpeg's HLS demuxer, which `liveMpvLatencyConf` sets for
 /// [latencyProfile] and which is three without it.
 int twitchLiveStartSegments(String latencyProfile) =>
-    latencyProfile == 'low_latency' ? 1 : 3;
+    latencyProfile == 'low_latency' ? 2 : 3;
 
 /// Where a player that opens [media] now starts in the broadcast, or null when
 /// its newest segment has no date.

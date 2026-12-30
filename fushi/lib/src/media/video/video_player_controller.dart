@@ -29,6 +29,7 @@ import 'package:fushi_engine/sync/fushi_library_host_service.dart'
 import 'package:fushi/src/startup/media_handle_registry.dart';
 import 'package:fushi/src/media/video/video_lua_script_manager.dart';
 import 'package:fushi/src/media/video/video_hdr_output.dart';
+import 'package:fushi/src/media/video/video_live_catch_up.dart';
 import 'package:fushi/src/media/video/video_mpv_config.dart';
 import 'package:fushi/src/media/video/video_playable_end.dart';
 import 'package:fushi/src/media/video/mpv_cache_snapshot.dart';
@@ -6703,6 +6704,8 @@ class VideoPlayerController extends ChangeNotifier
           if (!_isCurrentLoad(player, loadToken)) return;
           final double? cached = double.tryParse(cacheRaw);
           if (cached != null) networkCacheSeconds.value = cached;
+          if (cached != null) await _catchUpLive(player, loadToken, cached);
+          if (!_isCurrentLoad(player, loadToken)) return;
           // BUG-3618：HLS 往缓冲外 seek 要给 demuxer 前移量，判据要知道容器与缓冲段。
           if (!formatKnown) {
             final String format = await _getMpvProperty('file-format');
@@ -6724,7 +6727,43 @@ class VideoPlayerController extends ChangeNotifier
     });
   }
 
+  /// A live stream is being played faster to win back delay (see
+  /// `video_live_catch_up.dart`). The speed the viewer sees stays [_lastSpeed].
+  bool _liveCatchingUp = false;
+
+  /// Plays a live stream that has fallen behind a little faster, and back at
+  /// [_lastSpeed] once it is near where its latency profile wants it. Never
+  /// while paused or waiting for data, and never with audio passthrough, which
+  /// cannot change speed.
+  Future<void> _catchUpLive(
+    Player player,
+    int loadToken,
+    double cached,
+  ) async {
+    final bool live =
+        mediaCapabilities?.isLive == true &&
+        mediaCapabilities?.hasLiveEdge == true;
+    final bool passthrough = (_appliedAudioSpdif ?? '').isNotEmpty;
+    final bool want =
+        live &&
+        !passthrough &&
+        player.state.playing &&
+        !player.state.buffering &&
+        shouldCatchUpLive(
+          cachedSeconds: cached,
+          targetSeconds: liveCatchUpTargetSeconds(
+            mediaCapabilities?.latencyProfile,
+          ),
+          catchingUp: _liveCatchingUp,
+        );
+    if (want == _liveCatchingUp) return;
+    _liveCatchingUp = want;
+    if (!_isCurrentLoad(player, loadToken)) return;
+    await player.setRate(want ? _lastSpeed * kLiveCatchUpRate : _lastSpeed);
+  }
+
   void _stopCacheSpeedSampling() {
+    _liveCatchingUp = false;
     _cacheSpeedTimer?.cancel();
     _cacheSpeedTimer = null;
     networkReadBytesPerSecond.value = null;

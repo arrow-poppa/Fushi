@@ -298,10 +298,10 @@ void main() {
       expect(hint.startDelay, const Duration(milliseconds: 7500));
     });
 
-    test('low latency starts one segment before the edge', () async {
+    test('low latency starts two segments before the edge', () async {
       final DateTime edge = DateTime.utc(2040);
       for (final (String profile, int seconds) in <(String, int)>[
-        (kTwitchLatencyLow, 2),
+        (kTwitchLatencyLow, 4),
         (kTwitchLatencyLowBandwidth, 6),
         (kTwitchLatencyStandard, 6),
       ]) {

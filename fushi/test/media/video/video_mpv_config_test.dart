@@ -748,11 +748,24 @@ keep-open=yes
         m['demuxer-lavf-o'],
         '$kMediaKitDemuxerLavfOptions,live_start_index=-2',
       );
-      expect(m['cache-pause-wait'], '0.5');
+      expect(m['cache-pause-wait'], '1.5');
       expect(m['demuxer-lavf-analyzeduration'], '1');
       // A short cache or a small probe left nothing to live on (stalls).
       expect(m, isNot(contains('cache-secs')));
       expect(m, isNot(contains('demuxer-lavf-probesize')));
+    });
+
+    test('the speculative tail adds one slot only to low latency', () {
+      expect(
+        liveMpvLatencyConf('low_latency', hasPrefetchSegment: true),
+        contains('live_start_index=-3\n'),
+      );
+      for (final String profile in ['standard', 'low_bandwidth']) {
+        expect(
+          liveMpvLatencyConf(profile, hasPrefetchSegment: true),
+          liveMpvLatencyConf(profile),
+        );
+      }
     });
 
     test('low bandwidth waits longer and starts where FFmpeg does', () {
@@ -782,7 +795,7 @@ keep-open=yes
       );
       expect(m['demuxer-lavf-o'], 'live_start_index=-2');
       expect(m['cache-secs'], '10');
-      expect(m['cache-pause-wait'], '0.5');
+      expect(m['cache-pause-wait'], '1.5');
     });
 
     // A write to demuxer-lavf-o replaces the list media_kit made at creation. An

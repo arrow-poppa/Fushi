@@ -17,11 +17,15 @@ const double kLiveCatchUpStartMargin = 3;
 /// Buffered seconds past the target below which catching up stops.
 const double kLiveCatchUpStopMargin = 1;
 
+/// Number of *completed* HLS segments to reserve at open. FFmpeg also
+/// counts an in-progress entry, so only its start index needs adjustment.
+int liveCompletedSegments(String? profile) => profile == 'low_latency' ? 2 : 3;
+
 /// How many seconds behind the newest downloaded segment a live stream played
 /// with [latencyProfile] is meant to be: the segments FFmpeg starts at, about
 /// two seconds each on Twitch.
 double liveCatchUpTargetSeconds(String? latencyProfile) =>
-    latencyProfile == 'low_latency' ? 4 : 6;
+    liveCompletedSegments(latencyProfile) * 2.0;
 
 /// Whether to play faster now. [cachedSeconds] is libmpv's
 /// `demuxer-cache-duration`, [catchingUp] whether the last answer was yes.
@@ -94,13 +98,15 @@ final class LiveStallGuard {
 /// consecutive samples and a cooldown to reject noisy demuxer estimates.
 final class LiveLatencyControl {
   int _highSamples = 0;
+  int _excessSamples = 0;
+  int _lowSamples = 0;
   bool _delivering = false;
   bool _stalled = false;
   Duration? _lastJump;
   double _factor = 1;
 
   void reset({bool newLoad = false}) {
-    _highSamples = 0;
+    _highSamples = _excessSamples = _lowSamples = 0;
     _delivering = false;
     _stalled = false;
     _factor = 1;
@@ -121,7 +127,7 @@ final class LiveLatencyControl {
     if (buffering && _delivering) _stalled = true;
     if (buffering || cached == null || !cached.isFinite || cached < 0) {
       _factor = 1;
-      _highSamples = 0;
+      _highSamples = _excessSamples = _lowSamples = 0;
       return (rate: 1.0, jump: false);
     }
     _delivering = true;
@@ -134,12 +140,18 @@ final class LiveLatencyControl {
       _lastJump = now;
       return (rate: 1.0, jump: true);
     }
-    _factor = switch (excess) {
-      > 4 => 1.18,
-      > 1.5 => 1.08,
-      > 0.5 when _factor > 1 => 1.04,
-      _ => 1.0,
-    };
+    // A segment arrival is a burst, not evidence of sustained drift.
+    // Require two readings before changing direction. Rebuild a depleted
+    // reserve gradually, without pausing or seeking on a low reading.
+    _lowSamples = cached < target * 0.5 ? _lowSamples + 1 : 0;
+    _excessSamples = excess > 1.5 ? _excessSamples + 1 : 0;
+    if (_lowSamples >= 2 || (_factor < 1 && excess < -0.75)) {
+      _factor = 0.98;
+    } else if (_excessSamples >= 2 || (_factor > 1 && excess > 0.5)) {
+      _factor = excess > 4 ? 1.08 : 1.04;
+    } else {
+      _factor = 1;
+    }
     return (rate: _factor, jump: false);
   }
 }

@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:fushi/src/media/video/video_live_catch_up.dart'
+    show liveCompletedSegments;
 import 'package:fushi/src/media/video/windows_hwdec_capability.dart';
 import 'package:fushi_engine/media/video/bluray/bluray_source.dart'
     show decodeEdlSources;
@@ -975,17 +977,20 @@ final String kMediaKitDemuxerLavfOptions = <String>[
 /// The mpv.conf lines for a live stream played with [latencyProfile], to be put
 /// before the user's own ones, which win.
 ///
-/// FFmpeg counts backwards from the playlist tail. At -2, Twitch starts
-/// with one complete segment plus one in progress when the native adapter
-/// supplies a prefetch entry. Without a hint it retains two full segments.
+/// FFmpeg counts backwards from the playlist tail, including a speculative
+/// entry when present. Leave two completed segments on either route.
 /// Keep the recovery threshold independent of the forward cache capacity.
 ///
 /// Call it for live streams only: libmpv keeps the `demuxer-lavf-*` values for
 /// whatever the same player opens next.
-String liveMpvLatencyConf(String? latencyProfile) => switch (latencyProfile) {
+String liveMpvLatencyConf(
+  String? latencyProfile, {
+  bool hasPrefetchSegment = false,
+}) => switch (latencyProfile) {
   'low_latency' =>
-    'demuxer-lavf-o=$kMediaKitDemuxerLavfOptions,live_start_index=-2\n'
-        'cache-pause-wait=0.5\n'
+    'demuxer-lavf-o=$kMediaKitDemuxerLavfOptions,'
+        'live_start_index=-${liveCompletedSegments(latencyProfile) + (hasPrefetchSegment ? 1 : 0)}\n'
+        'cache-pause-wait=1.5\n'
         'demuxer-lavf-analyzeduration=1\n',
   'low_bandwidth' => 'cache-secs=6\ncache-pause-wait=1.5\n',
   _ => 'cache-pause-wait=1\n',

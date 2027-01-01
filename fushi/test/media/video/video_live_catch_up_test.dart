@@ -81,14 +81,38 @@ void main() {
 
     test('rate tapers and a missing sample restores normal playback', () {
       expect(tick(2).rate, 1);
-      expect(tick(7).rate, 1.18);
-      expect(tick(4).rate, 1.08);
+      expect(tick(7).rate, 1);
+      expect(tick(7).rate, 1.08);
+      expect(tick(4).rate, 1.04);
       expect(tick(3).rate, 1.04);
       expect(tick(2.4).rate, 1);
       expect(tick(3).rate, 1);
-      expect(tick(12).rate, 1.18);
+      expect(tick(12).rate, 1);
+      expect(tick(12).rate, 1.08);
       expect(tick(null).rate, 1);
       expect(tick(double.nan).rate, 1);
+    });
+
+    test('single segment spikes cannot start catch-up', () {
+      for (final double cache in <double>[4, 2, 4, 2, 5, 1, 9, 2]) {
+        expect(tick(cache), (rate: 1.0, jump: false));
+      }
+    });
+
+    test('rebuild a low reserve gently and stop before catching up', () {
+      expect(tick(0.7).rate, 1);
+      expect(tick(0.6), (rate: 0.98, jump: false));
+      expect(tick(1.1).rate, 0.98);
+      expect(tick(1.5).rate, 1);
+      expect(tick(0.8).rate, 1);
+      expect(tick(0.4).rate, 0.98);
+      expect(tick(0, stall: true).rate, 1);
+      expect(tick(0.4).rate, 1);
+      expect(tick(null).rate, 1);
+      expect(tick(0.4).rate, 1);
+      expect(tick(0.4).rate, 0.98);
+      expect(tick(0.4, following: false).rate, 1);
+      expect(tick(0.4).rate, 1);
     });
 
     test('a large cache alone never jumps and DVR cancels recovery', () {

@@ -7844,10 +7844,16 @@ class _VideoFushiPageState extends ConsumerState<VideoFushiPage>
         );
     VideoMpvConfig mpvConfig = VideoMpvConfig.decode(appModel.videoMpvConfig);
     // Apply defaults before user options, so explicit mpv.conf values win.
-    if (_mediaCapabilities?.isLive == true) {
+    final RemoteVideoPlaybackCapabilities? liveSource = _mediaCapabilities;
+    if (liveSource?.isLive == true) {
       mpvConfig = mpvConfig.copyWith(
         rawConf:
-            liveMpvLatencyConf(_mediaCapabilities?.latencyProfile) +
+            liveMpvLatencyConf(
+              liveSource?.latencyProfile,
+              hasPrefetchSegment:
+                  liveSource is TwitchVideoClient &&
+                  liveSource.hasPrefetchSegment,
+            ) +
             mpvConfig.rawConf,
       );
     }

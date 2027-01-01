@@ -45,16 +45,9 @@ bool isValidTwitchPlaybackSource(
       (String key) => !_kAllowedPlaybackHeaders.contains(key.toLowerCase()),
     );
 
-/// Segments between where libmpv starts and the end of a live playlist: the
-/// `live_start_index` of FFmpeg's HLS demuxer, which `liveMpvLatencyConf` sets for
-/// [latencyProfile] and which is three without it.
-int twitchLiveStartSegments(String latencyProfile) =>
-    latencyProfile == 'low_latency' ? 2 : 3;
-
-/// The speculative entry does not belong to the dated, completed window.
+/// Timing is based solely on dated, completed segments, even on Prefetch.
 Duration _completedOffset(HlsPlaylistInfo media, String profile) {
-  final int count =
-      twitchLiveStartSegments(profile) - (media.livePlaylist == null ? 0 : 1);
+  final int count = liveCompletedSegments(profile);
   return media.segments.reversed
       .take(count)
       .fold(
@@ -216,6 +209,9 @@ final class TwitchVideoClient
   TwitchLivePlaylist? _livePlaylist;
   bool _recoveryRequested = false;
   bool _usingRecoveredPlaylist = false;
+
+  /// A native playlist appends one speculative entry to the completed tail.
+  bool get hasPrefetchSegment => _livePlaylist != null;
 
   /// Report the route handed to the player without disclosing a signed URL.
   String get livePlaylistRoute => _livePlaylist != null
@@ -420,7 +416,7 @@ final class TwitchVideoClient
         inspected != null &&
         inspected.segments.isNotEmpty) {
       final Duration offset = _completedOffset(inspected, latencyProfile);
-      _bufferTarget = (offset.inMilliseconds / 1000).clamp(1.5, 6.0).toDouble();
+      _bufferTarget = (offset.inMilliseconds / 1000).clamp(3.0, 6.0).toDouble();
     }
     _source = source;
     _variants = variants;

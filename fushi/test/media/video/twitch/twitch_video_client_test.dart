@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fushi/src/media/video/mpv_cache_snapshot.dart';
+import 'package:fushi/src/media/video/video_live_catch_up.dart'
+    show liveCompletedSegments;
 import 'package:fushi/src/media/video/video_live_chat_controller.dart'
     show VideoLiveChatController;
 import 'package:fushi/src/media/video/video_mpv_config.dart'
@@ -323,9 +325,10 @@ void main() {
             expect(video.supportsDvr, isTrue);
             expect(
               video.liveTimingHint!.startOffset,
-              const Duration(milliseconds: 1900),
+              const Duration(milliseconds: 3900),
             );
-            expect(video.liveBufferTargetSeconds, 1.9);
+            expect(video.liveBufferTargetSeconds, 3.9);
+            expect(video.hasPrefetchSegment, isTrue);
             await video.remoteVideoStreamUrls(video.info.id);
             expect(releases, 1);
           } else {
@@ -373,6 +376,11 @@ void main() {
           (await video.remoteVideoStreamUrls(video.info.id)).streamUrl,
           local,
         );
+        String config() => liveMpvLatencyConf(
+          video.latencyProfile,
+          hasPrefetchSegment: video.hasPrefetchSegment,
+        );
+        expect(config(), contains('live_start_index=-3\n'));
         expect(video.livePlaylistRoute, 'Prefetch');
         video.streamVariantIndex = 0;
         expect(video.preparePlaylistRecovery(), isTrue);
@@ -381,6 +389,7 @@ void main() {
         final renewed = await video.remoteVideoStreamUrls(video.info.id);
         expect(renewed.streamUrl, 'https://example.org/720.m3u8');
         expect(video.livePlaylistRoute, 'HLS (refreshed)');
+        expect(config(), contains('live_start_index=-2\n'));
         expect(video.liveBufferTargetSeconds, 4);
         expect(video.liveTimingHint!.startOffset, const Duration(seconds: 4));
         expect(resolves, 1);
@@ -390,6 +399,24 @@ void main() {
         await video.remoteVideoStreamUrls(video.info.id);
         expect(prefetches, 1);
         expect(releases, 1);
+      },
+    );
+
+    test(
+      'short playlists retain real timing but protect the buffer target',
+      () async {
+        final video = await opened(
+          (_, {timeout}) async => HlsPlaylistInfo.fromJson({
+            'kind': 'media',
+            'isLive': true,
+            'segments': [
+              {'durationSecs': 1.0, 'programDateTime': '2030-01-01T00:00:00Z'},
+            ],
+          }),
+          latencyProfile: kTwitchLatencyLow,
+        );
+        expect(video.liveTimingHint!.startOffset, const Duration(seconds: 1));
+        expect(video.liveBufferTargetSeconds, 3);
       },
     );
 
@@ -443,7 +470,7 @@ void main() {
       expect(
         liveMpvLatencyConf(kTwitchLatencyLow),
         contains(
-          'live_start_index=-${twitchLiveStartSegments(kTwitchLatencyLow)}\n',
+          'live_start_index=-${liveCompletedSegments(kTwitchLatencyLow)}\n',
         ),
       );
       for (final String profile in <String>[
@@ -451,7 +478,7 @@ void main() {
         kTwitchLatencyLowBandwidth,
       ]) {
         // FFmpeg's own default.
-        expect(twitchLiveStartSegments(profile), 3);
+        expect(liveCompletedSegments(profile), 3);
         expect(
           liveMpvLatencyConf(profile),
           isNot(contains('live_start_index')),

@@ -22,6 +22,8 @@ name: Android arm64 artifact (unsigned)
 #   （GitHub 要求 workflow_dispatch 的定义位于默认分支）。用 `types: [labeled]`
 #   而不是裸 `pull_request`，是为了不给每一条无关 PR 都挂上一次 Android 全量构建。
 on:
+  push:
+    branches: ['build/twitch-arm64-65bd735']
   workflow_dispatch:
     inputs:
       stremio:
@@ -48,7 +50,8 @@ jobs:
     # 与 release.yml 的 Android release 构建同一上限；卡死时不占槽位到 360 分钟。
     timeout-minutes: 90
     if: >-
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'push'
+      || github.event_name == 'workflow_dispatch'
       || github.event.label.name == 'build-arm64'
     steps:
       - uses: actions/checkout@v6
@@ -239,7 +242,7 @@ jobs:
           bash native/fushi_stremio/verify_abi.sh native/fushi_stremio/prebuilt/android/arm64-v8a/libfushi_stremio.so
 
       - name: Bundle optional Twitch library
-        if: inputs.twitch
+        if: github.event_name == 'push' || inputs.twitch
         run: |
           bash native/fushi_twitch/build_android_so.sh "$ANDROID_NDK_LATEST_HOME" arm64-v8a
           bash native/fushi_twitch/verify_abi.sh native/fushi_twitch/prebuilt/android/arm64-v8a/libfushi_twitch.so
@@ -249,7 +252,7 @@ jobs:
       # in the repository variable FUSHI_TWITCH_CLIENT_ID. Without it the app
       # still builds, and the Twitch tab explains that sign-in is not set up.
       - name: Check the Twitch application Client ID
-        if: inputs.twitch
+        if: github.event_name == 'push' || inputs.twitch
         env:
           FUSHI_TWITCH_CLIENT_ID: ${{ vars.FUSHI_TWITCH_CLIENT_ID }}
         run: |
@@ -263,11 +266,11 @@ jobs:
       - name: Build arm64-v8a release APK
         working-directory: fushi
         env:
-          FUSHI_TWITCH_CLIENT_ID: ${{ inputs.twitch && vars.FUSHI_TWITCH_CLIENT_ID || '' }}
+          FUSHI_TWITCH_CLIENT_ID: ${{ (github.event_name == 'push' || inputs.twitch) && vars.FUSHI_TWITCH_CLIENT_ID || '' }}
         run: >-
           flutter build apk --release
           --dart-define=FUSHI_STREMIO=${{ inputs.stremio || false }}
-          --dart-define=FUSHI_TWITCH=${{ inputs.twitch || false }}
+          --dart-define=FUSHI_TWITCH=${{ github.event_name == 'push' || inputs.twitch || false }}
           --dart-define=FUSHI_TWITCH_CLIENT_ID="$FUSHI_TWITCH_CLIENT_ID"
           --target-platform android-arm64 --split-per-abi
           --build-number "$RELEASE_SEQUENCE"
@@ -282,7 +285,7 @@ jobs:
           done
 
       - name: Verify Twitch is present in the arm64 APK
-        if: inputs.twitch
+        if: github.event_name == 'push' || inputs.twitch
         working-directory: fushi
         run: |
           set -euo pipefail
@@ -304,3 +307,33 @@ jobs:
           path: fushi/build/app/outputs/flutter-apk/*arm64-v8a*.apk
           if-no-files-found: error
           retention-days: 7
+
+  buffer-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+      - name: Resolve pinned Flutter workspace
+        run: |
+          flutter pub get --enforce-lockfile
+          bash ci/apply-patches.sh
+      - uses: ./.github/actions/gen-i18n
+      # The app's native cores are hard dependencies with no Dart fallback, so every job
+      # that runs `flutter test` builds them first (fushi_*_hard_dependency_guard_test).
+      - uses: ./.github/actions/setup-fushi-compute
+      - uses: ./.github/actions/setup-fushi-rwkv
+      - uses: ./.github/actions/setup-fushi-music
+      - uses: ./.github/actions/setup-fushi-corpus
+      - name: Test Twitch buffer and playback profiles
+        working-directory: fushi
+        run: >-
+          flutter test --no-pub --reporter expanded
+          test/media/video/twitch/twitch_video_client_test.dart
+          test/media/video/video_live_catch_up_test.dart
+          test/media/video/video_mpv_config_test.dart
